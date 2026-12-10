@@ -1,0 +1,130 @@
+package rule
+
+import (
+	"net/netip"
+	"regexp"
+	"strings"
+)
+
+// DomainKind 是域名匹配方式，取值与 v2ray/xray geosite.dat 的 Domain.Type 一一对应：
+//
+//	0 Plain      → 子串匹配（mihomo 的 DOMAIN-KEYWORD）
+//	1 Regex      → 正则
+//	2 RootDomain → 后缀匹配（DOMAIN-SUFFIX）
+//	3 Full       → 精确匹配（DOMAIN）
+type DomainKind uint8
+
+const (
+	DKeyword DomainKind = iota // Plain
+	DRegex                     // Regex
+	DSuffix                    // RootDomain
+	DExact                     // Full
+)
+
+// Domain 是集合里的一条域名。
+type Domain struct {
+	Kind  DomainKind
+	Value string
+}
+
+// Set 是一组可展开的匹配项，GEOSITE 与 RULE-SET 共用同一种表示。
+//
+// 之所以不把集合展开成"很多条规则"：规则下标（Idx）是全局顺序的唯一标识，
+// 一条 GEOSITE,cn 展开成几千条规则会打乱后续下标，还会让 9263 条规则变成几万条。
+// 所以集合只往索引里塞同一个 Idx —— 顺序语义不变，匹配仍然 O(1)。
+type Set struct {
+	Domains  []Domain
+	Prefixes []netip.Prefix
+}
+
+// Len 返回集合里的匹配项总数。
+func (s *Set) Len() int {
+	if s == nil {
+		return 0
+	}
+	return len(s.Domains) + len(s.Prefixes)
+}
+
+// Sources 为规则引擎提供外部集合。GEOSITE 来自 geosite.dat，
+// RULE-SET 来自 rule-providers（本地缓存/远端拉取）。
+type Sources interface {
+	// GeoSite 返回 GEOSITE,<code> 对应的域名集合；未收录返回 nil。
+	GeoSite(code string) *Set
+	// RuleSet 返回 RULE-SET,<tag> 对应的集合；未收录返回 nil。
+	RuleSet(tag string) *Set
+}
+
+// setMatcher 是集合的预编译形态，只给 AND/OR/NOT 的子表达式用。
+//
+// 顶层规则把集合展开进索引（domainExact / suffix trie / radix trie），
+// 但子表达式没有索引可用，只能直接扫；预编译把正则编译、域名小写这些
+// 一次性做完，匹配期不再分配。
+type setMatcher struct {
+	exact    map[string]struct{}
+	suffix   []string
+	keyword  []string
+	regex    []*regexp.Regexp
+	prefixes []netip.Prefix
+}
+
+func newSetMatcher(s *Set) *setMatcher {
+	if s == nil || s.Len() == 0 {
+		return nil
+	}
+	m := &setMatcher{prefixes: s.Prefixes}
+	for _, d := range s.Domains {
+		v := strings.ToLower(strings.TrimPrefix(d.Value, "."))
+		switch d.Kind {
+		case DExact:
+			if m.exact == nil {
+				m.exact = make(map[string]struct{}, len(s.Domains))
+			}
+			m.exact[v] = struct{}{}
+		case DSuffix:
+			m.suffix = append(m.suffix, v)
+		case DKeyword:
+			m.keyword = append(m.keyword, strings.ToLower(d.Value))
+		case DRegex:
+			if re, err := regexp.Compile(d.Value); err == nil {
+				m.regex = append(m.regex, re)
+			}
+		}
+	}
+	return m
+}
+
+func (m *setMatcher) match(c *Ctx) bool {
+	if m == nil {
+		return false
+	}
+	if h := strings.ToLower(c.Host); h != "" {
+		if _, ok := m.exact[h]; ok {
+			return true
+		}
+		for _, p := range m.suffix {
+			if h == p || strings.HasSuffix(h, "."+p) {
+				return true
+			}
+		}
+		for _, k := range m.keyword {
+			if strings.Contains(h, k) {
+				return true
+			}
+		}
+		for _, re := range m.regex {
+			if re.MatchString(h) {
+				return true
+			}
+		}
+	}
+	if len(c.DstIP) == 4 || len(c.DstIP) == 16 {
+		if addr, ok := netip.AddrFromSlice(c.DstIP); ok {
+			for _, p := range m.prefixes {
+				if p.Contains(addr) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}

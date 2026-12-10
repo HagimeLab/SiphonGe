@@ -1,0 +1,152 @@
+package rule
+
+import (
+	"fmt"
+	"os"
+	"strings"
+	"sync"
+)
+
+// GeoSite 是 v2ray/xray 的 geosite.dat 的只读索引。
+//
+// 与 GeoIP 同样的取舍：geosite.dat 约 10MB、收录两百多个分类，全量解码成字符串
+// 常驻内存要多几十 MB，而规则里真正引用的分类通常只有两三个（cn / geolocation-!cn / ads）。
+// 所以只记下每条域名的"类型 + 在文件中的偏移/长度"（每条 12 字节），等编译时
+// 只解码被引用的那几个 code。
+type GeoSite struct {
+	data  []byte
+	parts map[string][]siteSpan // code(大写) -> 该分类的域名位置
+
+	mu    sync.Mutex
+	cache map[string]*Set // 解码结果缓存：热重载会反复编译同一份规则
+}
+
+type siteSpan struct {
+	typ DomainKind
+	off uint32
+	n   uint32
+}
+
+// LoadGeoSite 读取 geosite.dat。文件缺失返回 (nil, nil)，调用方按"不支持 GEOSITE"处理。
+func LoadGeoSite(path string) (*GeoSite, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	g := &GeoSite{
+		data:  b,
+		parts: make(map[string][]siteSpan, 256),
+		cache: make(map[string]*Set, 16),
+	}
+	// GeoSiteList { repeated GeoSite entry = 1 }
+	err = pbEach(b, 0, func(num int, wire int, _ uint64, val []byte, off int) error {
+		if num != 1 || wire != 2 {
+			return nil
+		}
+		// GeoSite { string country_code = 1; repeated Domain domain = 2; }
+		code := ""
+		var spans []siteSpan
+		if err := pbEach(val, off, func(n int, w int, vv uint64, sub []byte, soff int) error {
+			switch {
+			case n == 1 && w == 2:
+				code = string(sub)
+			case n == 2 && w == 2:
+				// Domain { Type type = 1; string value = 2; repeated Attribute attribute = 3; }
+				var typ uint64
+				has := false
+				var voff, vlen int
+				_ = pbEach(sub, soff, func(nn int, ww int, v uint64, s2 []byte, o2 int) error {
+					switch {
+					case nn == 1 && ww == 0:
+						typ = v
+					case nn == 2 && ww == 2:
+						voff, vlen, has = o2, len(s2), true
+					}
+					return nil
+				})
+				if !has || vlen == 0 {
+					return nil
+				}
+				spans = append(spans, siteSpan{typ: DomainKind(typ), off: uint32(voff), n: uint32(vlen)})
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		if code != "" && len(spans) > 0 {
+			g.parts[strings.ToUpper(code)] = spans
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("geosite.dat 解析失败: %w", err)
+	}
+	return g, nil
+}
+
+// Go 里跳过没用的字段：attribute 字段（num=3）在 pbEach 里自然被忽略。
+
+// Domains 解码某个分类的全部域名。未收录返回 nil。
+func (g *GeoSite) Domains(code string) []Domain {
+	if g == nil {
+		return nil
+	}
+	spans, ok := g.parts[strings.ToUpper(code)]
+	if !ok {
+		return nil
+	}
+	out := make([]Domain, 0, len(spans))
+	for _, sp := range spans {
+		if int(sp.off)+int(sp.n) > len(g.data) {
+			continue
+		}
+		v := string(g.data[sp.off : sp.off+sp.n])
+		switch sp.typ {
+		case 0: // Plain → 子串
+			out = append(out, Domain{Kind: DKeyword, Value: strings.ToLower(v)})
+		case 1: // Regex
+			out = append(out, Domain{Kind: DRegex, Value: v})
+		case 2: // RootDomain → 后缀
+			out = append(out, Domain{Kind: DSuffix, Value: strings.ToLower(v)})
+		case 3: // Full → 精确
+			out = append(out, Domain{Kind: DExact, Value: strings.ToLower(v)})
+		}
+	}
+	return out
+}
+
+// GeoSite 实现 Sources 接口的一半：返回可直接塞进索引的集合。
+func (g *GeoSite) GeoSite(code string) *Set {
+	if g == nil {
+		return nil
+	}
+	key := strings.ToUpper(code)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if s, ok := g.cache[key]; ok {
+		return s
+	}
+	list := g.Domains(key)
+	if len(list) == 0 {
+		g.cache[key] = nil
+		return nil
+	}
+	s := &Set{Domains: list}
+	g.cache[key] = s
+	return s
+}
+
+// Codes 返回文件里出现的分类（调试用）。
+func (g *GeoSite) Codes() []string {
+	out := make([]string, 0, len(g.parts))
+	for k := range g.parts {
+		out = append(out, k)
+	}
+	return out
+}
+
+// RuleSet 让 GeoSite 单独也能满足 Sources（无 rule-providers 时）。
+func (g *GeoSite) RuleSet(string) *Set { return nil }

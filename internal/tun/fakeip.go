@@ -1,0 +1,135 @@
+package tun
+
+import (
+	"net/netip"
+	"strings"
+	"sync"
+	"time"
+)
+
+// fake-ip 池。
+//
+// 为什么要它：TUN 抓到的是 IP 包，规则里那 538 条 DOMAIN + 8485 条 DOMAIN-SUFFIX
+// 在 TUN 路径上一条都用不上，只剩 IP/GEOIP 规则。fake-ip 的做法是：
+// 应用来问 DNS 时，我们立刻回一个"假 IP"（不动真格去解析），并把这个假 IP 和域名对上；
+// 应用拿着假 IP 建连接时，我们从假 IP 反查出域名，用**域名**去匹配规则、去拨号。
+// 这样 TUN 和 Mixed 入站就共用同一套规则精度了。
+//
+// 坑与约束：
+//   - 假 IP 段必须避开 TUN 自己的网段（dstOf 会把落在 TUN 网段的目的地址当成自环拒掉）；
+//   - 映射必须稳定：同一个域名在 TTL 内必须拿到同一个假 IP，否则同一站点的多条连接会乱序；
+//   - 池要封顶：域名是无限长的集合，靠过期+整表回卷兜底，绝不无界增长。
+
+type fakeEnt struct {
+	domain string
+	ip     netip.Addr
+	exp    time.Time
+}
+
+type fakePool struct {
+	mu         sync.Mutex
+	base       netip.Addr
+	size       uint32
+	next       uint32
+	ttl        time.Duration
+	maxDomains int
+	byDomain   map[string]*fakeEnt
+	byAddr     map[netip.Addr]*fakeEnt
+}
+
+func newFakePool(prefix netip.Prefix) *fakePool {
+	p := &fakePool{
+		ttl:        30 * time.Minute,
+		maxDomains: 16384,
+		byDomain:   make(map[string]*fakeEnt, 256),
+		byAddr:     make(map[netip.Addr]*fakeEnt, 256),
+	}
+	if !prefix.IsValid() || !prefix.Addr().Is4() {
+		prefix = netip.MustParsePrefix("198.19.0.0/16")
+	}
+	p.base = prefix.Masked().Addr()
+	bits := prefix.Bits()
+	total := uint32(1) << uint(32-bits)
+	// 留掉网络地址与广播地址
+	p.size = total - 2
+	if p.size == 0 {
+		p.size = 1
+	}
+	p.next = 1
+	return p
+}
+
+func normDomain(d string) string {
+	d = strings.ToLower(strings.TrimSpace(d))
+	return strings.TrimSuffix(d, ".")
+}
+
+func (p *fakePool) addrAt(off uint32) netip.Addr {
+	b := p.base.As4()
+	v := uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3])
+	v += off
+	return netip.AddrFrom4([4]byte{byte(v >> 24), byte(v >> 16), byte(v >> 8), byte(v)})
+}
+
+// Get 给域名分配（或复用）一个假 IP。
+func (p *fakePool) Get(domain string) netip.Addr {
+	d := normDomain(domain)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	now := time.Now()
+	if e, ok := p.byDomain[d]; ok && now.Before(e.exp) {
+		e.exp = now.Add(p.ttl) // 滑动续期
+		return e.ip
+	}
+	if len(p.byDomain) >= p.maxDomains {
+		// 直接回卷：假 IP 本来就是可丢弃的缓存，清掉比维护 LRU 便宜
+		p.byDomain = make(map[string]*fakeEnt, 256)
+		p.byAddr = make(map[netip.Addr]*fakeEnt, 256)
+	}
+	for i := uint32(0); i < p.size; i++ {
+		off := p.next
+		p.next++
+		if p.next > p.size {
+			p.next = 1
+		}
+		ip := p.addrAt(off)
+		if old, ok := p.byAddr[ip]; ok {
+			if now.Before(old.exp) {
+				continue // 还被别人占着，往后找
+			}
+			delete(p.byDomain, old.domain)
+		}
+		e := &fakeEnt{domain: d, ip: ip, exp: now.Add(p.ttl)}
+		p.byDomain[d] = e
+		p.byAddr[ip] = e
+		return ip
+	}
+	// 池满：清表重来
+	p.byDomain = make(map[string]*fakeEnt, 256)
+	p.byAddr = make(map[netip.Addr]*fakeEnt, 256)
+	e := &fakeEnt{domain: d, ip: p.addrAt(1), exp: now.Add(p.ttl)}
+	p.byDomain[d] = e
+	p.byAddr[e.ip] = e
+	p.next = 2
+	return e.ip
+}
+
+// Lookup 反查：这个假 IP 属于哪个域名。
+func (p *fakePool) Lookup(ip netip.Addr) (string, bool) {
+	ip = ip.Unmap()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.byAddr[ip]
+	if !ok || !time.Now().Before(e.exp) {
+		return "", false
+	}
+	return e.domain, true
+}
+
+// Len 返回当前映射数量（统计用）。
+func (p *fakePool) Len() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.byDomain)
+}

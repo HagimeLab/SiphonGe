@@ -1,0 +1,21 @@
+# 构建产物与第三方二进制
+*.exe
+*.dll
+bin/
+
+# 运行日志与运行期状态
+*.log
+sysproxy-state.json
+tun-state.json
+
+# Go 临时产物
+*.test
+*.out
+
+# 编辑器 / 系统
+.vs/
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+desktop.ini

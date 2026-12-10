@@ -1,0 +1,473 @@
+// Package inbound 实现本地入站：同一端口同时接受 SOCKS5 与 HTTP 代理。
+package inbound
+
+import (
+	"bufio"
+	"context"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"pv/internal/netx"
+	"pv/internal/outbound"
+	"pv/internal/rule"
+	"pv/internal/track"
+)
+
+// RouteFunc 根据匹配上下文选出一个出站，并返回带引用计数的租约与这次选路的决策。
+// 调用方必须在连接收尾时 Release，否则热重载时旧配置快照无法回收。
+// 决策只用于连接追踪展示，可以为 nil。
+type RouteFunc func(c *rule.Ctx) (*outbound.Lease, *track.Decision)
+
+// Mixed 是混合入站服务器。
+//
+// 监听器可以在运行期换（PATCH /configs 改端口/allow-lan）：换的时候只替换 listener
+// 并关掉旧的，**在途连接不受影响**——它们各自持有自己的 conn，跟 listener 没关系。
+type Mixed struct {
+	mu   sync.Mutex
+	ln   net.Listener
+	gen  uint64 // 每次 Rebind 自增，Accept 循环据此判断"是我被换掉了"还是"真出错了"
+	dead bool
+
+	route   RouteFunc
+	timeout time.Duration
+
+	active atomic.Int64
+	total  atomic.Int64
+	up     atomic.Int64
+	down   atomic.Int64
+}
+
+func NewMixed(ln net.Listener, route RouteFunc) *Mixed {
+	return &Mixed{ln: ln, route: route, timeout: 10 * time.Second}
+}
+
+func (m *Mixed) Addr() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.ln == nil {
+		return ""
+	}
+	return m.ln.Addr().String()
+}
+
+// Rebind 换监听地址：先在新地址监听成功，再替换并关掉旧的。
+// 新地址起不来（端口被占用/权限不足）时返回错误，**旧监听器继续服务**。
+func (m *Mixed) Rebind(addr string) error {
+	nl, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	old := m.ln
+	m.ln = nl
+	m.gen++
+	m.mu.Unlock()
+	if old != nil {
+		_ = old.Close() // Accept 循环会看到错误并比对 gen，然后转去 accept 新监听器
+	}
+	return nil
+}
+
+func (m *Mixed) Stats() (active, total, up, down int64) {
+	return m.active.Load(), m.total.Load(), m.up.Load(), m.down.Load()
+}
+
+// Snapshot 满足 api.Traffic 接口。
+func (m *Mixed) Snapshot() (up, down, active int64) {
+	return m.up.Load(), m.down.Load(), m.active.Load()
+}
+
+func (m *Mixed) Close() error {
+	m.mu.Lock()
+	m.dead = true
+	ln := m.ln
+	m.mu.Unlock()
+	if ln != nil {
+		return ln.Close()
+	}
+	return nil
+}
+
+// Serve 阻塞地接受连接。
+func (m *Mixed) Serve() error {
+	for {
+		m.mu.Lock()
+		ln, gen, dead := m.ln, m.gen, m.dead
+		m.mu.Unlock()
+		if ln == nil {
+			return fmt.Errorf("入站监听器未初始化")
+		}
+		c, err := ln.Accept()
+		if err != nil {
+			if dead {
+				return err
+			}
+			// 换过端口：旧 listener 是主动关的，换新的继续，不要退出
+			m.mu.Lock()
+			swapped := m.gen != gen
+			m.mu.Unlock()
+			if swapped {
+				continue
+			}
+			return err
+		}
+		m.total.Add(1)
+		m.active.Add(1)
+		go func() {
+			defer m.active.Add(-1)
+			m.handle(c)
+		}()
+	}
+}
+
+func (m *Mixed) handle(c net.Conn) {
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(m.timeout))
+	br := bufio.NewReaderSize(c, 4096)
+
+	head, err := br.Peek(1)
+	if err != nil {
+		return
+	}
+	// 握手阶段结束后清除超时，隧道阶段由 keep-alive 与半关闭管理
+	_ = c.SetReadDeadline(time.Time{})
+	_ = c.SetWriteDeadline(time.Time{})
+
+	var up, down int64
+	if head[0] == 0x05 {
+		up, down, _ = m.serveSOCKS5(c, br)
+	} else {
+		up, down, _ = m.serveHTTP(c, br)
+	}
+	m.up.Add(up)
+	m.down.Add(down)
+}
+
+// bufferedConn 让隧道优先消费 bufio 中已预读的字节，避免握手后首批数据丢失。
+type bufferedConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (b *bufferedConn) Read(p []byte) (int, error) { return b.r.Read(p) }
+
+// leasedConn 把一次 Dial 的租约绑定到连接生命周期上。
+type leasedConn struct {
+	net.Conn
+	ls *outbound.Lease
+	tc *track.Conn
+}
+
+func (c *leasedConn) Close() error {
+	err := c.Conn.Close()
+	c.ls.Release()
+	if c.tc != nil {
+		c.tc.Done()
+	}
+	return err
+}
+
+// metaFromCtx 把匹配上下文 + 决策转成连接追踪用的静态信息。
+func metaFromCtx(ctx *rule.Ctx, typ string, d *track.Decision) track.Meta {
+	m := track.Meta{
+		Network: ctx.Network,
+		Type:    typ,
+		SrcPort: ctx.SrcPort,
+		DstPort: ctx.DstPort,
+		Host:    ctx.Host,
+	}
+	if len(ctx.SrcIP) > 0 {
+		m.SrcIP = net.IP(ctx.SrcIP).String()
+	}
+	if len(ctx.DstIP) > 0 {
+		m.DstIP = net.IP(ctx.DstIP).String()
+	}
+	if d != nil {
+		m.Decision = *d
+	}
+	return m
+}
+
+func (m *Mixed) serveSOCKS5(c net.Conn, br *bufio.Reader) (int64, int64, error) {
+	hdr := make([]byte, 2)
+	if _, err := io.ReadFull(br, hdr); err != nil {
+		return 0, 0, err
+	}
+	if hdr[0] != 0x05 {
+		return 0, 0, fmt.Errorf("socks5: 版本非法 %d", hdr[0])
+	}
+	methods := make([]byte, int(hdr[1]))
+	if _, err := io.ReadFull(br, methods); err != nil {
+		return 0, 0, err
+	}
+	if _, err := c.Write([]byte{0x05, 0x00}); err != nil {
+		return 0, 0, err
+	}
+
+	req := make([]byte, 4)
+	if _, err := io.ReadFull(br, req); err != nil {
+		return 0, 0, err
+	}
+	if req[0] != 0x05 {
+		return 0, 0, fmt.Errorf("socks5: 请求版本非法")
+	}
+	cmd := req[1]
+
+	var host string
+	var ip []byte
+	switch req[3] {
+	case 0x01:
+		b := make([]byte, 4)
+		if _, err := io.ReadFull(br, b); err != nil {
+			return 0, 0, err
+		}
+		ip = b
+		host = net.IP(b).String()
+	case 0x03:
+		l := make([]byte, 1)
+		if _, err := io.ReadFull(br, l); err != nil {
+			return 0, 0, err
+		}
+		b := make([]byte, int(l[0]))
+		if _, err := io.ReadFull(br, b); err != nil {
+			return 0, 0, err
+		}
+		host = string(b)
+	case 0x04:
+		b := make([]byte, 16)
+		if _, err := io.ReadFull(br, b); err != nil {
+			return 0, 0, err
+		}
+		ip = b
+		host = net.IP(b).String()
+	default:
+		return 0, 0, fmt.Errorf("socks5: 未知地址类型 %d", req[3])
+	}
+	pb := make([]byte, 2)
+	if _, err := io.ReadFull(br, pb); err != nil {
+		return 0, 0, err
+	}
+	port := binary.BigEndian.Uint16(pb)
+
+	if cmd == 0x03 {
+		// UDP ASSOCIATE。请求里的地址是客户端"预期"发 UDP 的来源，多数实现填 0.0.0.0:0，
+		// 我们不依赖它，改为锁定第一个真正发来 UDP 的源地址。
+		return m.serveUDPAssociate(c)
+	}
+	if cmd != 0x01 {
+		_, _ = c.Write([]byte{0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		return 0, 0, fmt.Errorf("socks5: 不支持的命令 %d", cmd)
+	}
+
+	ctx := &rule.Ctx{Network: "tcp", DstPort: port}
+	if ip != nil {
+		ctx.DstIP = ip
+	}
+	if req[3] == 0x03 {
+		ctx.Host = host
+	}
+	m.fillSource(ctx, c.RemoteAddr())
+
+	ob, d := m.route(ctx)
+	if ob == nil {
+		return 0, 0, fmt.Errorf("没有可用出站")
+	}
+	defer ob.Release()
+	up, down, err := m.tunnel(c, br, ob.OB, net.JoinHostPort(host, strconv.Itoa(int(port))), true, metaFromCtx(ctx, "Socks5", d))
+	return up, down, err
+}
+
+func (m *Mixed) serveHTTP(c net.Conn, br *bufio.Reader) (int64, int64, error) {
+	req, err := http.ReadRequest(br)
+	if err != nil {
+		return 0, 0, err
+	}
+
+	if req.Method == http.MethodConnect {
+		host, portStr, err := net.SplitHostPort(req.Host)
+		if err != nil {
+			host, portStr = req.Host, "443"
+		}
+		port, _ := strconv.Atoi(portStr)
+
+		ctx := &rule.Ctx{Network: "tcp", DstPort: uint16(port)}
+		if ip := net.ParseIP(host); ip != nil {
+			if v4 := ip.To4(); v4 != nil {
+				ctx.DstIP = v4
+			} else {
+				ctx.DstIP = ip.To16()
+			}
+		} else {
+			ctx.Host = host
+		}
+		m.fillSource(ctx, c.RemoteAddr())
+
+		ob, d := m.route(ctx)
+		if ob == nil {
+			return 0, 0, fmt.Errorf("没有可用出站")
+		}
+		defer ob.Release()
+		up, down, err := m.tunnel(c, br, ob.OB, net.JoinHostPort(host, portStr), false, metaFromCtx(ctx, "HTTP", d))
+		return up, down, err
+	}
+
+	if req.URL == nil {
+		return 0, 0, fmt.Errorf("http: 非法请求")
+	}
+	if req.URL.Scheme == "" {
+		req.URL.Scheme = "http"
+	}
+	if req.URL.Host == "" {
+		req.URL.Host = req.Host
+	}
+	req.RequestURI = ""
+	removeHopByHop(req.Header)
+
+	tr := &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, portStr, _ := net.SplitHostPort(addr)
+			port, _ := strconv.Atoi(portStr)
+			rc := &rule.Ctx{Network: "tcp", DstPort: uint16(port)}
+			if ip := net.ParseIP(host); ip != nil {
+				if v4 := ip.To4(); v4 != nil {
+					rc.DstIP = v4
+				} else {
+					rc.DstIP = ip.To16()
+				}
+			} else {
+				rc.Host = host
+			}
+			m.fillSource(rc, c.RemoteAddr())
+			ob, d := m.route(rc)
+			if ob == nil {
+				return nil, fmt.Errorf("没有可用出站")
+			}
+			conn, err := ob.OB.Dial(ctx, network, addr)
+			if err != nil {
+				ob.Release()
+				return nil, err
+			}
+			// 明文 HTTP 一条请求一个连接（DisableKeepAlives），所以每个请求一条追踪条目。
+			tc := track.Default().Add(metaFromCtx(rc, "HTTP", d), func() error { return conn.Close() })
+			// 远端侧：写 = 上行，读 = 下行。
+			// 连接到关闭才归还租约：普通 HTTP 请求会在 RoundTrip 结束后关连接。
+			return &leasedConn{Conn: track.WrapRemote(conn, tc), ls: ob, tc: tc}, nil
+		},
+	}
+	defer tr.CloseIdleConnections()
+
+	// 明文 HTTP 也要计入上下行：请求体走上行、响应体走下行。
+	var body *countReadCloser
+	if req.Body != nil {
+		body = &countReadCloser{ReadCloser: req.Body}
+		req.Body = body
+	}
+
+	resp, err := tr.RoundTrip(req)
+	if err != nil {
+		_, _ = io.WriteString(c, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+		return 0, 0, err
+	}
+	defer resp.Body.Close()
+
+	cw := &countWriter{w: c}
+	werr := resp.Write(cw)
+	var up int64
+	if body != nil {
+		up = body.n
+	}
+	return up, cw.n, werr
+}
+
+// countWriter / countReadCloser 只为统计明文 HTTP 的字节数。
+type countWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (c *countWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n += int64(n)
+	return n, err
+}
+
+type countReadCloser struct {
+	io.ReadCloser
+	n int64
+}
+
+func (c *countReadCloser) Read(p []byte) (int, error) {
+	n, err := c.ReadCloser.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+// tunnel 建立出站连接并把客户端与目标对接。socks 为 true 时回 SOCKS5 应答，否则回 HTTP 200。
+// 返回上下行字节数：两个方向都要计数，早先只返回上行，API /traffic 的 down 恒为 0。
+// meta 只用于连接追踪：隧道建好之后才登记条目，拨号失败的连接不会留在面板上。
+func (m *Mixed) tunnel(c net.Conn, br *bufio.Reader, ob outbound.Outbound, target string, socks bool, meta track.Meta) (int64, int64, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), m.timeout)
+	defer cancel()
+
+	remote, err := ob.Dial(ctx, "tcp", target)
+	if err != nil {
+		if socks {
+			_, _ = c.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		} else {
+			_, _ = io.WriteString(c, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+		}
+		return 0, 0, err
+	}
+	defer remote.Close()
+
+	if socks {
+		if _, err := c.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
+			return 0, 0, err
+		}
+	} else {
+		if _, err := io.WriteString(c, "HTTP/1.1 200 Connection established\r\n\r\n"); err != nil {
+			return 0, 0, err
+		}
+	}
+
+	// 面板上的"关闭这条连接"要立刻断流，所以两边都关：只关远端的话，
+	// 上行方向会一直挂着等客户端自己收尾。
+	tc := track.Default().Add(meta, func() error {
+		err := remote.Close()
+		_ = c.Close()
+		return err
+	})
+	defer tc.Done()
+
+	// 客户端侧：读 = 上行，写 = 下行。
+	up, down := netx.Bidirectional(track.WrapClient(&bufferedConn{Conn: c, r: br}, tc), remote)
+	return up, down, nil
+}
+
+func (m *Mixed) fillSource(ctx *rule.Ctx, addr net.Addr) {
+	if ta, ok := addr.(*net.TCPAddr); ok {
+		ctx.SrcPort = uint16(ta.Port)
+		if v4 := ta.IP.To4(); v4 != nil {
+			ctx.SrcIP = v4
+		} else {
+			ctx.SrcIP = ta.IP.To16()
+		}
+	}
+}
+
+func removeHopByHop(h http.Header) {
+	for _, k := range []string{
+		"Connection", "Proxy-Connection", "Keep-Alive", "Proxy-Authenticate",
+		"Proxy-Authorization", "Te", "Trailer", "Transfer-Encoding", "Upgrade",
+	} {
+		h.Del(k)
+	}
+}

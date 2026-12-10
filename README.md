@@ -1,0 +1,2122 @@
+# pv-core — Windows 代理内核
+
+对标 Clash Verge Rev 的替代实现，**只做内核**，不带 UI。
+语言：Go。目标：常驻内存 < 50MB、崩溃不留脏状态、重载不断连。
+
+---
+
+## 1. 现状快照
+
+| 项 | 值 |
+|---|---|
+| 二进制 | **pv-core 16.32 MB / pv-svc 7.30 MB / pv-xraycfg 3.23 MB**（`-trimpath -ldflags "-s -w"`；pv-svc 从 3.48 MB 涨到 7.30 MB 是 IPC + 服务端 HTTP 栈；pv-core 涨 0.05 MB 是 mrs 解码 + zstd） |
+| 依赖 | yaml.v3、x/crypto、**utls**、**gorilla/websocket**、**quic-go（含 http3）**、**wireguard/wintun + gVisor netstack（仅 TUN）**，无 CGO |
+| 常驻内存 | 非 TUN：**WorkingSet 30 MB**（不带 geoip）/ **64 MB**（带 geoip 的 19242 条 CN 前缀）；TUN：**79 → 102 MB**；TUN + fake-ip：**68.6 → 106 MB**；provider + geosite 全开（127,698 项展开）：**RSS 42 MB / heap 23 MB**（见 §4.2 / §4.7 / §4.8 / §4.9） |
+| 线程数 | 18（非 TUN）/ 25（TUN） |
+| 配置解析 | 12–15 ms |
+| 规则编译 | 4–6 ms / 9263 条（含 GEOIP 展开 44–53 ms；含 GEOSITE 两分类展开 **43 ms / 127,698 项**） |
+| 规则匹配 | **665 ns/次**（线性扫描 10576 ns，**15.9×**） |
+| 单元测试 | **18 个包全通过**（config / provider / rule / router / tun / outbound / inbound / netx / api / sub / track / logbuf 有测试），含 Vision 帧回环、fake-ip、provider 注入与幂等、GEOSITE 真实数据、换网重绑、SOCKS5（含认证与 UDP ASSOCIATE）、HTTP CONNECT（含认证与头后残留字节）、TUN 运行期起停、端口热改换绑、`-api` 地址归一化 |
+| 协议 | **VLESS + REALITY + Vision ✅ / VLESS WS+TLS ✅ / SS AEAD-2017 ✅ / Hysteria2 ✅ / Trojan ✅ / VMess(AEAD) ✅**，TCP + **UDP（含 XUDP）** |
+| 出站 | **SOCKS5（CONNECT + 用户名密码 + 可选 TLS + UDP ASSOCIATE）/ HTTP（CONNECT + Basic 认证 + 可选 TLS）**，可直接做链式代理的下一跳（见 §4.11） |
+| 订阅形态 | **`proxies` 直写 / `proxy-providers`（http+file）/ `use`·`include-all` / `rule-providers`(domain·ipcidr·classical) / `GEOSITE`(geosite.dat) / `RULE-SET`** |
+| 服务化 | **pv-svc：守护内核、崩溃自愈、关机/停服/崩溃自动还原系统代理；AF_UNIX 套接字 IPC 给 GUI（见 §16）** |
+| 热重载 | **快照 + 租约引用计数，换配置/换订阅不重置连接（8–17 ms）** |
+| 全局接管 | **WinTun + `/1` 路由拆分 + fake-ip + 换网自愈**，gstatic 204 / 0.36–0.88s、5MB 2.9–4.5 MB/s、10MB 5.1 MB/s，崩溃后路由/网卡自动消失 |
+
+内存对比：Clash Verge Rev 实测 200–700 MB（WebView + Tauri + mihomo + service 四层）。
+本内核单进程 30 MB（非 TUN）/ 102 MB（TUN）工作集。
+
+---
+
+## 2. 协议实现矩阵
+
+| 协议 / 形态 | 状态 | 说明 |
+|---|---|---|
+| **VLESS + REALITY** | ✅ | 按 Xray 算法复刻，含 HMAC-SHA512 服务端真伪校验 |
+| **VLESS + Vision (`xtls-rprx-vision`)** | ✅ | 完整帧封装/解封装，首块长 padding 掩盖 VLESS 头 |
+| **VLESS WS + TLS** | ✅ | gorilla 自适配 `net.Conn`，Host 头按 `ws-opts` 覆盖 |
+| Shadowsocks AEAD-2017 | ✅ | aes-128/192/256-gcm、chacha20-ietf-poly1305 |
+| **Hysteria2** | ✅ | QUIC + HTTP/3 认证、Salamander 混淆、端口跳跃、证书钉；**UDP 走 QUIC 数据报 ✅** |
+| **UDP 中继（SOCKS5 UDP ASSOCIATE）** | ✅ | 混合入站支持 CMD=0x03，按目标地址路由，一条关联内复用会话 |
+| **VLESS UDP（普通节点）** | ✅ | 命令 2 + uint16 分帧 |
+| **VLESS UDP（Vision → XUDP）** | ✅ | 请求头改命令 3（MUX），真实目标在 XUDP 元数据里 |
+| VMess / Trojan / TUIC | ✅ | TCP 全部可用；VMess UDP + MUX.Cool、Trojan UDP、TUIC v5（TCP+UDP + 0-RTT）已实现，见 §4.12 / §4.13 |
+| VLESS / VMess 的 grpc / h2 / xhttp 传输 | ✅ | 本地 xray 实机验证；xhttp 含 XMUX / h3 / obfs padding / header-cookie 上行数据，见 §4.12 / §4.13 |
+
+### Hysteria2 的实现要点（照官方规范，勿凭记忆）
+
+1. 传输：QUIC（RFC 9000），ALPN 只报 `h3`
+2. 认证：**在同一条 QUIC 连接上**发 HTTP/3 `POST https://hysteria/auth`，头 `Hysteria-Auth` / `Hysteria-CC-RX` / `Hysteria-Padding`，**返回 233 才算通过**，否则必须断开
+3. TCP 请求（每条连接一条双向流）：
+   `[varint 0x401][varint 地址长度][host:port][varint padding 长度][padding]`
+   响应：`[uint8 状态 0=OK][varint msg 长度][msg][varint padding 长度][padding]`，读完响应头剩下的字节才是业务数据（所以流外面套了 `bufio.Reader`）
+4. Salamander 混淆：每个 QUIC 报文加 8 字节随机 salt，`hash=BLAKE2b-256(key||salt)`，payload 按 `hash[i%32]` 循环异或。**注意是 key 在前、salt 在后**，写反了服务端直接丢包（表现为握手超时，很容易误判成网络问题）
+5. 端口跳跃：`ports: 35000-39000` 每次新建 QUIC 连接随机取端口，失败换端口重试 3 次
+6. 证书钉：订阅里的 `fingerprint` 是服务端证书链首张的 SHA256。因为普遍同时带 `skip-cert-verify: true`，默认**软校验**（不匹配只记日志）；要强制拦住设环境变量 `PV_HY2_PIN=strict`
+7. 拥塞控制：quic-go 的 CUBIC/BBR 全量支持；Hysteria2 另接 **Brutal 固定速率**（`up` 即目标速率，
+   空 cc + 有 `up` 自动走 brutal），见 §17。TUIC 的 `congestion-controller` 仍受 quic-go v0.66 无插拔点限制
+8. QUIC 连接是复用的：一个节点一条 QUIC 连接承载所有 TCP 流；会话失效（idle 或出错）自动丢弃重拨
+
+### UDP 链路的实现要点
+
+三层要一起改，少一层都不通：
+
+1. **出站抽象**：`UDPSession`（`WriteTo(p, addr)` / `ReadFrom`）+ `UDPOutbound`。没有这个接口的出站，入站直接丢包并记日志，绝不静默失败。
+2. **入站**：SOCKS5 `CMD=0x03`（UDP ASSOCIATE）。先回一个 UDP 中继端口，之后按 `[RSV 2][FRAG 1][ATYP][ADDR][PORT][DATA]` 解包。**安全点：只认第一个发来 UDP 的源 IP**，防止同机进程伪造；TCP 控制连接一断，整条关联立刻拆除。
+3. **协议侧**：
+   - Hy2：QUIC 数据报，`[sid u32][pid u16][fragID u8][fragCount u8][addrLen varint][addr][payload]`。**会话 ID 必须一个目标一个**（服务端按它映射本机 UDP 端口），超过 1100 字节自己分片、接收端重组、5 秒没凑齐就丢。
+   - VLESS：命令字节改 2，请求头之后是 `[uint16 长度][payload]`。**一条连接只绑一个目标**，多目标就是"一个目标一条 VLESS 连接"（Xray 同款做法）。
+   - 直连：一个 `net.ListenUDP` 复用，按目标地址缓存解析结果。
+
+**实测证据**：
+
+```
+Hy2  🇸🇬新加坡|高速专线-hy2 → 1.1.1.1:53   RTT 214ms  61B  答案数=2  rcode=0
+Hy2  🇸🇬新加坡3|高速专线-hy2 → 8.8.8.8:53   RTT 128ms  61B  答案数=2  rcode=0
+VLESS 本地 xray(非 Vision) → 1.1.1.1:53    RTT 229ms  61B  答案数=2  rcode=0
+      服务端日志：received request for udp:1.1.1.1:53 → freedom opened to udp:1.1.1.1:53
+入站  单测 TestSocks5UDPAssociate：客户端 → 混合入站 → DIRECT → 本地 UDP 回声，回程地址与内容全对
+```
+
+回归：重构 VLESS 传输层（把 TCP/UDP 共用的 TCP→REALITY/TLS→WS 抽成 `dialTransport`）后重跑全量 TCP 探测，
+连通数与重构前一致（33/64），说明不影响 REALITY/Vision 主链路。
+
+### XUDP（Vision 节点的 UDP）
+
+Vision 节点的 UDP 不能用命令 2，必须走 XUDP。两个最容易踩的点：
+
+1. **VLESS 请求头要写命令 3（MUX），而且不能带端口和地址。**
+   Xray 的解码器对 `RequestCommandMux` 直接自己填 `v1.mux.cool:0`（`encoding.go` 里的 switch），
+   多写 `666 + 地址` 那几个字节，服务端会把它们当成 mux 元数据长度，报
+   `common/mux: invalid metalen 666`。这个报错看起来像协议不兼容，其实是多写了 15 个字节。
+2. **XUDP 包格式**：`[2B 元数据长度][元数据][2B 载荷长度][载荷]`，
+   元数据 = `[2B 会话ID][1B 命令][1B 选项][1B 0x02][2B 端口][ATYP+地址]`，首包还要追加 8 字节 globalID。
+   命令：1=New（首包）、2=Keep（后续）、4=Discard（读侧丢弃）。
+   地址是**端口在前**（`PortThenAddress`），和普通 VLESS 头保持一致。
+
+实测（本地 xray Vision 服务端 + 订阅里三个真实 Vision 节点）：
+
+```
+本地 vision  1.1.1.1:53   RTT 227ms   答案数=2  rcode=0
+🇯🇵JP-01   1.1.1.1:53   RTT 338ms   答案数=2  rcode=0
+🇺🇸圣何塞04    1.1.1.1:53   RTT 964ms   答案数=2  rcode=0
+🇸🇬AWS新加坡02 1.1.1.1:53   RTT 1.012s  答案数=2  rcode=0
+```
+
+---
+
+## 4.3 服务化（pv-svc）
+
+**架构：服务守护一个 `pv-core.exe` 子进程，而不是把内核编进服务里。**
+理由是崩溃隔离 —— 内核挂了服务还活着，能立刻清代理、拉起子进程；反过来如果内核崩在服务进程内，服务本身也没了，没人能善后。
+
+三道防线，对应三种"上不了网"的场景：
+
+| 场景 | 机制 |
+|---|---|
+| 服务被强杀（任务管理器结束进程） | **Job Object（KILL_ON_JOB_CLOSE）** 把子进程一起带走，不留孤儿占端口 |
+| 下次启动 | 读 `sysproxy-state.json` 快照，若系统代理还指着我们，**先还原再接管** |
+| 关机 / 停服 | `SERVICE_ACCEPT_PRESHUTDOWN` + `SERVICE_ACCEPT_SHUTDOWN`，**先还原代理再杀子进程**（宁可内核没关干净，不能让用户断网） |
+| 内核自己崩（端口冲突、配置坏） | 守护 2 秒后重启；连续 3 次失败则还原代理并停止重试，避免无限重启 |
+
+另外两个必须处理的 Windows 细节：
+
+- **HKCU 归属**：服务以 SYSTEM 运行时，`HKCU` 是 SYSTEM 的配置单元。必须 `WTSQueryUserToken` + `ImpersonateLoggedOnUser`
+  切到登录用户再写注册表，否则改的是一份用户根本读不到的配置。
+- **改完要广播**：只写注册表不生效，还要 `InternetSetOption(INTERNET_OPTION_SETTINGS_CHANGED / REFRESH)`；
+  只调 API 不写注册表，重启后又回到旧值。两边都要做。
+
+**本机实测（这台机器上跑通的）**：
+
+```
+启动：  ProxyEnable 1 → 127.0.0.1:17895，端口监听正常，内核 23.1MB
+强杀：  pv-svc 与 pv-core 同时消失（作业对象生效），代理仍指着死端口 ← 这就是用户遇到的故障现场
+清理：  pv-svc -cleanup → ProxyEnable 0 / 127.0.0.1:9000 / <-loopback>（与接管前完全一致）
+自愈：  单独杀掉内核 → 6 秒内新 pid 起来，端口仍在监听，代理未中断
+```
+
+安装/卸载（**需要管理员权限，本机是普通用户，这一步没有验证过**）：
+
+```powershell
+# 以管理员身份运行
+.\bin\pv-svc.exe -install -f <profile.yaml> -mixed 17895 -api 127.0.0.1:19095
+sc start pvproxy
+sc query pvproxy
+.\bin\pv-svc.exe -uninstall
+```
+
+前台调试（不需要管理员，会真的改系统代理，退出时还原）：
+
+```powershell
+.\bin\pv-svc.exe -run -f <profile.yaml> -mixed 17895
+```
+
+---
+
+## 4.4 配置热重载（换节点/换订阅不断流）
+
+### 为什么不能"关掉再起"
+
+mihomo 那一档的做法是重建内核对象，等价于把所有连接推倒重来：正在跑的下载断掉、TLS 会话作废、QUIC 要重新握手。用户感知就是"一换节点就断一下"。
+
+这里改成**不可变快照 + 租约引用计数**：
+
+```
+一份配置  →  一个 Snapshot（规则引擎 + 节点 + 分组 + 顺序），构建完才原子换指针
+一条连接  →  路由时 acquire 一份租约（Lease），连接收尾时 Release
+旧快照    →  标记 retired，引用计数归零才真正 Close 出站
+```
+
+结果：重载只是 `atomic.Pointer` 换一次指针。**老连接继续跑在老节点上**（出站没被关），**新连接走新配置**，在途的 TCP/QUIC 一个都不会被重置。
+
+三个必须成对的细节，漏一个就会漏内存或者断流：
+
+1. 租约必须在**每条路径**上归还——SOCKS5 CONNECT、HTTP CONNECT、HTTP 明文（`leasedConn` 绑到连接 Close 上）、UDP 关联（会话池保存租约）。
+2. `acquire` 要防 ABA：`refs+1` 之后再确认 `cur` 没被换走，换了就退回去重取。
+3. 旧快照回收要幂等：`sync.Once` 包住出站关闭，`retire` 与 `Release` 可能同时判定归零。
+
+### 触发方式
+
+| 方式 | 用法 | 适用 |
+|---|---|---|
+| 文件变化（默认开） | 改 `-f` 指向的文件，2 秒内自动生效 | 订阅更新、手改规则 |
+| API | `PUT /configs` | 面板/脚本触发 |
+| API 指定文件 | `PUT /configs {"path":"x.yaml"}` | 试别的配置（一次性，不改监听目标） |
+
+```powershell
+# 重载当前配置
+curl -X PUT -H "Authorization: Bearer <secret>" http://127.0.0.1:19095/configs
+# 换成另一份并强制（跳过规模塌缩检查）
+curl -X PUT ".../configs?force=true" -d '{"path":"D:\\other.yaml"}'
+```
+
+文件监听**不看 mtime**，而是算内容 CRC32。原因是 `Copy-Item` / `robocopy` 覆盖时会把时间戳一起复制，mtime 完全不变——用时间戳判断会在"订阅被覆盖"这个最常见的场景下漏掉。500KB 的订阅在 PageCache 命中时一次哈希约 0.1ms，两秒一次可以忽略。
+
+### 两道保险，防止"能用变成不能用"
+
+- **空节点拒绝**：`proxies` 为空或全部构建失败 → 直接拒绝替换。订阅拉挂最典型的产物就是空 nodes。
+- **规模塌缩拒绝**：规则数或节点数掉到原来的 1/10 以下 → 拒绝，报错里带 `force=true` 的出路。半截 YAML、缩进写错、provider 拉取失败都会产出"语法合法但内容残缺"的配置，它们能解析能启动，然后把 9263 条规则悄悄变成 1 条——这比直接报错危险得多（本机实测踩到过）。
+
+失败时旧快照继续服务，API 返回 400 并说明原因。
+
+### 实测（本机，64 节点 / 9263 规则 / 512KB 配置）
+
+```
+重载耗时            8–17 ms（解析 + 编译 + 建 64 个出站 + 原子切换）
+长连接存活          同一条 TCP 上连做 3 次重载，第 4 次请求仍返回 204
+规则即时生效       插入 DOMAIN-SUFFIX,example.com,REJECT → 下一拍 1 ms 走 REJECT
+                   （原来要 1.5 s 去拨号）
+分组选择保留        重载 3 次后 /proxies 的 now 仍是重载前选的节点
+坏配置            截断 YAML → 400「疑似被截断」，规则仍然 9263 条，curl 经代理照常 204
+内存              连续 5 次重载 WorkingSet 21.6 / 21.7 / 21.9 / 22.1 / 22.1 MB，retained 恒为 0
+```
+
+`GET /memory` 多了一个 `retained` 字段：已退休但仍被在途连接占用的旧快照数。正常情况下应当很快回到 0，长期不归零说明有连接没归还租约。
+
+### 顺手修掉的两个真 bug
+
+1. **半关闭后连接一直挂在 CloseWait**（内存与句柄泄漏，和重载无关但被重载暴露）。
+   `netx.Bidirectional` 原先等两个方向都结束才返回。代理面对的绝大多数是 keep-alive 的 HTTP 服务：客户端走了、对端不关，服务端两个 goroutine 就一直挂着，`Get-NetTCPConnection` 里能看到 CloseWait 不消失，出站引用也一起泄漏。
+   现在任一方向结束后只 `CloseWrite` 对端，并起 15 秒看门狗（`netx.Grace`）；宽限期一到强制拆掉整条隧道。实测：客户端断开后 16 秒内 CloseWait 归零、retained 归零。单测 `TestBidirectionalWatchdog` 锁这个行为。
+2. **API 用 path 重载会把文件监听目标带跑**。原来 `w.setPath(path)` 在成功重载后切走监听对象，一次试验之后订阅更新就全部失联。现在监听固定为 `-f` 的文件，`path` 重载是一次性的。
+
+### 已知限制
+
+- 不支持 `payload`（把配置内容直接塞进请求体）热加载，请先落盘再 `path` 重载。
+- 监听的是 `-f` 指向的那一个文件；换成另一份 profile 要重启服务（或者把新 profile 覆盖到同一路径）。
+- 重载会重建全部出站对象（新 QUIC transport 等），切换瞬间 CPU 有一次小尖峰，8–17 ms 量级。
+
+
+
+
+## 4.5 健康检查（url-test 的真实实现）
+
+`♻️自动选择` 这类 url-test 组不是摆设：启动后立刻对组内节点做一轮并发探测，之后每 3 分钟一轮，只把**探活成功**的节点按实测时延排序，选最靠前的那个作为当前出站。
+
+- 并发 12、单节点 8s 超时；探测目标是 `cp.cloudflare.com:80` 的 `/generate_204`（明文，不把目标站的 TLS 握手算进节点时延）
+- 实测：61 个节点一轮 6.7–8.1s，活 36 / 死 25
+- 结果写回节点的 `history[0].delay`，`GET /proxies` 里能直接看到每组 `now` 和当前时延
+- 手动钉住（切节点）之后该组不再被自动改写；`DELETE /proxies/{组名}` 解除钉住
+- **已知限制**：冷启动到首轮探测完成之间约 7–9 秒，url-test 可能先挑到 `Members[0]`（可能是死节点）。补救方向是"首个探测成功的节点立即提为当前选择"，尚未做。
+- 健康检查开着常驻 RSS 32–36MB，每轮结束后会 `debug.FreeOSMemory()` 压回。`GET /memory` 可看 `retained` / `goroutines` / `inuse`。
+
+---
+
+### REALITY 握手的实现要点（照抄 Xray，勿"优化"）
+
+1. uTLS 按 `client-fingerprint` 生成 ClientHello（chrome / ios / safari / firefox / edge / android）
+2. `SessionId` 32 字节填：`[版本 3B][保留 1B][unix 时间 4B][shortId]`
+3. 取 ClientHello 里自己的 X25519 临时私钥，与服务端公钥做 ECDH
+4. `HKDF-SHA256(secret, salt=ClientHello.Random[:20], info="REALITY")` → 32 字节
+5. `AES-256-GCM` 加密 `SessionId[:16]`，nonce=`Random[20:]`（12B），**AAD = 整个 ClientHello**
+6. 密文写回 `Raw[39:71]` 再发出
+7. 握手后校验服务端：`HMAC-SHA512(authKey, 证书公钥) == 证书签名` —— 不匹配说明是真证书 MITM 或被重定向，直接报错
+
+第 7 步是自己加的：Xray 靠 `unsafe` 反射拿 `peerCertificates`，我们用 `ConnectionState()` 就够。
+
+---
+
+## 3. 三个把链卡死的坑（都已在代码里修掉，写在注释里防复发）
+
+### 坑 1：VLESS 头必须和 Vision 首块**同批发出**
+
+服务端的 `VisionReader` 在初始态判断首块身份：
+
+```go
+if b.Len() >= 21 && bytes.Equal(s.UserUUID, b.BytesTo(16)) { ... } else { return b } // 当裸流放行
+```
+
+头 57 字节单独成一个 TLS 记录时，服务端首次读取只拿到 `firstLen = 58`，Vision 块只剩 1 字节 → 不满足 `>= 21` → 整段被判成裸流 → UUID 和 padding 被当业务数据发给目标站 → 双方互等 → 服务端 5s 超时断开。
+
+**表现极具迷惑性**：同一份代码，日本/新加坡节点全通，美国集群全挂 —— 纯粹取决于 TCP 是否把两个 write 合并成一个段。
+
+修法：把 VLESS 头挂成 Vision writer 的 `prefix`，首个 `Write` 一次性吐出 `头 + UUID + 块头 + 内容 + padding`。
+本地 xray 服务端日志可验证：`firstLen` 从 **58 → 1107**。
+
+### 坑 2：响应头不能同步读
+
+`Dial` 返回前同步读响应头，会撞上与"等首包才回响应头"的服务端互相等待。改成首次 `Read` 时惰性读。
+
+### 坑 3：拨号要重试
+
+Xray 客户端是 `retry.ExponentialBackoff(5, 200)`。REALITY 节点在拥塞/被旁路干扰时单次拨号很容易吃 RST/EOF。已对齐为 3 次、250ms 起指数退避。
+
+### 附带修正：global 模式路由
+
+原来 global 走 `order[0]`（通常是 url-test，可能自动挑到已被阻断的节点），改为走主选择器（名字含"选择"的 selector）。
+
+---
+
+## 3.1 Vision 的收尾（Direct）与剥层：HTTPS 一直挂死的真正原因
+
+现象：`http://` 经 Vision 节点 204 正常，`https://` 100% 挂死（普通站点 6s 超时、cloudflare/gstatic 直接快速失败）。同一节点用 `xray.exe` 客户端 204/0.45s。这条排查线耗了很久，四个叠加的错，缺一个都不通。
+
+### 错 1：Direct 挂错了块
+
+Xray 的收尾条件是"**完整**的应用数据记录"（`IsCompleteRecord`），而 TLS1.3 客户端会连发两块 `0x17`：第一块是 Finished（握手的一部分），第二块才是真正的 HTTP 请求。
+
+挂在 Finished 上时，服务端还没走到自己的 peel，后面跟出来的裸包会被它的 Vision 解析器当成**帧头**（`17 03 03 00 6c` → cmd=0x17 / 内容 771 / padding 108），于是它一直等那 879 字节，我们一直等响应 —— 死锁，表现为超时而不是报错。
+
+`xray.exe` 的 debug 日志给了铁证：`XtlsPadding 80 1306 0`（CCS+Finished，Continue）→ `XtlsPadding 113 880 2`（GET，**Direct**）。所以 Direct 必须挂在 `appSeen >= 2` 的那一块上，请求体随之一起送达。
+
+### 错 2：写侧剥层时机
+
+发了 Direct 之后必须**立刻**改裸 TCP（`peelUp`），不能"等对端先发 Direct"再切——有的服务端只在它有数据要写时才发 Direct，等它就先死锁。这也和 Xray / mihomo 实现一致（`mihomo transport/vless/vision/conn.go`：`command == commandPaddingDirect` 之后直接 `NewExtendedWriter(vc.netConn)`）。
+
+### 错 3（最难，值得单独记）：TLS 层预读把切流后的字节吃掉了
+
+外层 REALITY/TLS 之下的 TCP 是"加密记录 + 明文裸流"两段拼接。切换点必须精确落在记录边界上。但 `crypto/tls` 读底层 `conn` 时是"能读多少读多少"塞进自己的 `rawInput`，一旦预读越过 Direct 那条记录，紧随其后的明文字节就被它吞进内部缓冲 —— 客户端切到裸 TCP 后从半个记录开始读，收到的是噪声（实测 `1d35d83a…`），然后永久卡住。
+
+`mihomo` 是用 `unsafe` 反射偷 `tls.Conn` 的 `input/rawInput` 两个内部缓冲来还债的，我们没那么做，而是**从源头不让它预读**：
+
+`internal/outbound/peelconn.go` 的 `peelConn` 夹在原生 TCP 和外层 TLS 之间，每次 `Read` 只交付**一条完整 TLS 记录**（头 5 字节 + 声明长度）。于是 TLS 层永远不可能读到下一个记录之外，切流时字节流必然停在记录边界，`SetPeeled()` 一开就直接透传，一个字节不丢。只在 `reality != nil || tls` 时才套这层（明文裸 TCP 不能套，否则会把业务字节当记录头）。
+
+### 错 4：writer 并发
+
+`Read` 路径在"对端先要数据"时会补发首块（`emitEmpty`），它和 `Write` 在不同 goroutine 上无锁并发，实测同一连接出现过两次"首块"→ 重复 UUID → 服务端 400。现在 `visionWriter` 全程 `mu` 串行。
+
+### 验收（真实节点 `node-a.example.net`，同一台机器）
+
+| 项目 | 本内核 | xray.exe（同节点） |
+| --- | --- | --- |
+| `gstatic/generate_204` | 204 / 0.43s | 204 / 0.44s |
+| 5MB 下行（speed.cloudflare） | 2.57s / 1.95 MB/s | 2.42s / 2.07 MB/s |
+| `youtube.com` 首页 | 200 / 958KB / 1.37s | — |
+| 本地 REALITY 实验服 | 204 / 0.62s | 204 / — |
+
+订阅全量 61 节点：活 36 / 死 25（死的是服务侧问题，Clash 同样连不上），自动选择落到 🇯🇵JP-02，常驻 RSS 32.9MB。
+
+调试旋钮（只在排查时用，默认全关）：`PV_VISION_TRACE=1` 打印帧级轨迹、`PV_VISION_CMD=end` 强制走 End 不剥层、`PV_VISION_PEEL=up|down|both|none`、`PV_VISION_RAW=1` 完全不封装 Vision。
+
+---
+
+## 4. 实测（真实订阅，64 节点 / 9263 规则）
+
+**完整链路**（mixed 入站 → 规则 → VLESS+REALITY → 外网）：
+
+```
+节点  🇺🇸美国圣何塞04 | 三网推荐
+明文 HTTP  204  4.22s
+HTTPS      204  1.90s
+出口 IP    162.251.162.201   ← 流量确实走了节点
+```
+
+**本地 xray 互操作**（自建 TLS+Vision 服务端，排除公网变量）：
+
+```
+HTTP 隧道 204  503ms
+明文 HTTP 204  1.43s
+服务端日志：firstLen = 1107, received request for tcp:cp.cloudflare.com:80
+```
+
+**全节点探测**（52 个代理节点，并发 4，超时 12s）：**14 通 / 38 不通**。
+
+不通的 38 个里：
+- **24 个是链路层被阻断** —— 用 curl 独立验证同一 SNI/端口也是 `Connection was reset`，与客户端实现无关（都是 Cloudflare 前置的 `0.1倍` 节点）
+- 若干 AWS 节点在 22:30 前后出现 i/o timeout，同节点换个时间探又是通的（机场侧拥塞）
+- 3 个是订阅里的"剩余流量 / 到期时间"伪节点，本来就不可连
+
+---
+
+## 4.1 对等性验收（正式口径）
+
+验收标准不是"能连多少"，而是 **官方客户端能连的节点，我们必须一个不漏**。为此做了可重复的自动化对比，不靠肉眼。
+
+工具 `cmd/pv-xraycfg` 把 Clash 配置翻译成"一个节点一个 socks 入口"的基线配置，一条命令起一个进程就能全量测：
+
+```powershell
+# A. xray 基线（VLESS/SS，不支持 Hysteria2）
+.\bin\pv-xraycfg.exe -f <profile.yaml> -out parity.json -base-port 20000 > map.tsv
+.\xray.exe run -c parity.json            # 然后 curl socks5h://127.0.0.1:端口
+
+# B. mihomo 基线（全协议，含 Hysteria2）
+.\bin\pv-xraycfg.exe -f <profile.yaml> -fmt listeners -out listeners.yaml -base-port 21000 > mapall.tsv
+# 把 listeners.yaml 拼到一个只含 proxies + listeners 的最小配置后面，
+# 用 verge-mihomo.exe -f 跑；目录里必须有 Country.mmdb / geoip.dat / geosite.dat，否则会卡在下载
+```
+
+自测侧输出机器可读结果，直接和基线逐节点 join：
+
+```powershell
+.\bin\pv-core.exe -f <profile.yaml> -probe-all -probe-conc 8 -probe-timeout 12s `
+  -probe-target 'http://cp.cloudflare.com/generate_204' -probe-tsv ours.tsv
+```
+
+**2026-12-09 22:40 实测（Hysteria2 实现前）**：
+
+| 基线 | 连通 | 说明 |
+|---|---|---|
+| xray（52 个 vless/ss） | 22 / 52 | 官方核心的真实水平 |
+| mihomo（全 64 节点） | 34 / 64 | 其中 Hysteria2 11、VLESS 23 |
+| 我们（52 个 vless/ss） | 23 / 52 | 比 xray 多 1 个 |
+
+**对等性结果：xray 能连的 22 个，我们 22 个全通，漏 0 个。**
+**当时缺口：11 个 Hysteria2 节点**（协议都没实现）。
+
+**2026-12-09 22:46 实测（Hysteria2 实现后，同一份订阅）**：
+
+| 项 | 结果 |
+|---|---|
+| 我们全量连通 | **33 / 64** |
+| mihomo 基线 | 34 / 64 |
+| Hysteria2 连通 | **9 / 11**（首包 483–633ms） |
+| mihomo 通而我们不通 | 4 个 → **同分钟复测，mihomo 自己也全挂（403/000）** |
+
+**结论：当前没有已知的对等性缺口。** 剩下 31 个连不上的，官方客户端同时段也连不上。
+
+### 4.2 内存
+
+```
+非 TUN 空载（64 节点 + 9263 规则 + 4 协议出站，不加载 geoip.dat）
+WorkingSet 30 MB / Private 61 MB
+
+非 TUN 空载（同上，另加载 geoip.dat 的 CN 19242 条前缀）
+WorkingSet 63.6 MB / Private 95.8 MB
+
+TUN 接管（同上 + 全量订阅，管理员）
+启动 80 MB → 空转 86 MB → 跑完 5MB/10MB 下行 102 MB（UDP 会话 30–37、丢弃 0）
+TUN 未封顶时（复现自激风暴的那次）：RSS 1.9 GB —— 见 §4.7 坑 2
+```
+
+WorkingSet 就是任务管理器里看到的那个数：**30 MB（不带 geoip）/ 64 MB（带 geoip）/ 102 MB（TUN）**，
+比 Clash Verge Rev 的 200–700 MB 低一个数量级。带 geoip 多出来的 33 MB 有两个来源：
+19 242 条 CN 前缀在 radix trie 里约 10 MB，其余是解析 14.7 MB 原始文件时堆的高水位
+（代码里编译完就把原始字节置空并 `runtime.GC()`，文件本身不再常驻）。
+
+TUN 多出来的 20–40 MB 主要来自 gVisor netstack 的收发包缓冲与 UDP 会话表（每个会话一对 8KB 缓冲 +
+gVisor 端点）。这也是为什么 UDP 会话必须封顶：它是最容易被流量特征（DNS / QUIC）撑爆的一项。
+
+如果只要跑裸链接订阅、规则里没有 GEOIP，**不要放 geoip.dat 到配置目录**，内存就是 30 MB 一档。
+
+
+### 复核纪律（重要）
+
+单次探测的"不通"不能直接判为 bug，必须先三方复核再下结论。已验证的两个假警报：
+- `🇯🇵JP-08` 首轮 i/o timeout，单独重测 3 次全通（335–393ms）——机场拥塞
+- `🇸🇬新加坡04-0.1倍` 首轮 mihomo 204、我们 RST；重测 mihomo 自己 3 次全 000 ——基线也会飘
+
+判定顺序：**同一分钟内，mihomo/xray 复测仍通 + 我们复测仍不通**，才算缺口。
+
+---
+
+### 4.6 本轮补齐的四块（订阅解析 / Trojan / VMess / GEOIP）
+
+**1）订阅解析 `internal/sub`——不只能吃 Clash YAML**
+
+`-f` 现在接受三种输入，按内容嗅探，不看扩展名：
+
+| 输入 | 识别方式 | 产出 |
+|---|---|---|
+| Clash/mihomo YAML | 全文找顶格 `proxies:` | 原样解析 |
+| 裸分享链接 | 出现 `vless:// vmess:// trojan:// ss:// hysteria2://` | 合成 `🚀节点选择` + `♻️自动选择` + `MATCH` |
+| base64 链接列表 | 整段 base64 解出来含 `://` | 同上 |
+| http(s) URL | `-f https://…` | 先拉取再按上面三种嗅探 |
+
+支持 SIP002（含插件参数）、vmess 的 base64 JSON、REALITY 参数、`b64Any` 容错（有无 padding 都吃）。
+实测：4 条不同协议的链接喂进 `-f`，得到「节点 4（失败 0）、分组 2、规则 1」，随即正常出网（gstatic 204 / 0.19s）。
+
+**2）Trojan**——`TLS + hex(sha224(password)) + CRLF + 命令 + 地址 + CRLF`
+
+密码摘要是 **SHA-224**（不是截断 SHA-256，`crypto/sha256.New224()` 是另一组初值）。
+应答方向没有握手确认，所以只能"发完就认为是通的"，失败由第一次读暴露。
+实测本地 xray trojan 服务端：gstatic 204 / 0.24s，5 MB 下行 1.37 MB/s。**未做 UDP**（trojan UDP ASSOCIATE 还没写）。
+
+**3）VMess (AEAD)**——最容易踩坑的一个，三个坑都记在注释里
+
+- **坑 A：地址编码跟 SOCKS5 不一样，而且端口在前。** xray 用 `PortThenAddress()` 解析，
+  类型号是 `1=IPv4 2=域名 3=IPv6`（SOCKS5 是 1/3/4）。写成 SOCKS 格式时，
+  服务端会把 `0x03` 当 IPv6 吃掉 17 字节，然后报 **"invalid auth, but this is a AEAD request"**
+  ——注意这句报错不是真的鉴权失败，是**头里的 fnv1a 校验和对不上**，很容易被误导去查 KDF。
+- **坑 B：块长度字段是密文长度（明文+16 tag），不是明文长度。** 依据是
+  `AuthenticationWriter.seal()` 里的 `sizeParser.Encode(uint16(encryptedSize))`。
+  写成明文长度会稳定报 `cipher: message authentication failed`。
+- **坑 C：响应头是懒发的。** 服务端把响应头写进缓冲 writer，要等第一块响应体才 flush；
+  客户端如果在 Dial 里同步等响应头，就是双方互等的死锁（表现为握手后静默到超时）。
+  所以响应头改成**首次 Read 时惰性读取**。
+
+选型上还占了个便宜：xray 服务端完全按**客户端声明的 option 位**建解码器
+（`if request.Option.Has(...)`），所以只声明 `ChunkStream`，走"2 字节明文长度 + AES-GCM 密文块"，
+省掉 SHAKE128 掩码和 `auth_len` 的二次 AEAD，与官方客户端互通、安全边界不变。
+实测本地 xray vmess 服务端：gstatic 204 / 0.17–0.30s，5 MB 下行 2.1 MB/s。
+
+**4）GEOIP**——直接读 `geoip.dat`（v2ray/xray 的 protobuf 格式）
+
+没有引 protobuf 依赖，手写了一个 60 行的 wire 解析器，只认 varint 与 length-delimited。
+内存策略是**浅解析 + 按需展开**：记下每个国家每条 CIDR 的偏移与长度（每条 8 字节），
+只解码规则里真正引用的 code。本机订阅只有 `GEOIP,cn` 两条，所以只展开 CN 的 19 242 条前缀。
+
+- 编译耗时：6 ms（无 geo）→ 44–53 ms（展开 CN）
+- 规则统计从「可匹配 9263 / 未实现 2」变成「**可匹配 9263 / 未实现 0**」
+- 没放 `geoip.dat` 时不会静默失效，仍然计入"未实现"并在启动日志里打出来
+
+**5）冷启动抢跑**——体验上最划算的一个小改动
+
+以前是"等 61 个节点全探完（6–9 s）才提当前选择"，这段时间用户已经在点浏览器了。
+现在**第一个探活的节点立刻提为当前选择**（`atomic.Bool` 保证只提一次），
+剩余节点继续探完再做整体排序。实测：冷启动 5 s 内就有活节点可用，全量 6.6–9.1 s 完成。
+
+### 4.7 WinTun 全局接管（`/1` 路由拆分）
+
+系统代理只能覆盖"愿意读注册表"的程序；游戏、Electron、命令行工具一律不理它。真正的全局接管只有一条路：
+**WinTun 虚拟网卡 + 默认路由拆成 `0.0.0.0/1` 与 `128.0.0.0/1`**（比 `0.0.0.0/0` 优先，且不动原默认路由，退出时不用还原）。
+
+```
+WinTun 设备  →  gVisor netstack（用户态 TCP/IP）  →  tcp/udp Forwarder  →  Router.Route（同一套规则）
+     ↑                                                       ↓
+  系统流量                                            出站拨号（VLESS / SS / Trojan / VMess / Hysteria2）
+```
+
+`internal/tun` 启动顺序（每一步的顺序都有原因）：
+
+1. 提权检查 → 找 `wintun.dll`（exe 同目录 / 当前目录 / System32）
+2. **先取物理网卡索引并绑定**（`netx.BindToInterface`）——必须在 `/1` 生效**之前**，否则探测包自己就进 TUN
+3. `tun.CreateTUN` → `clearStale()` 删掉上一轮崩溃残留的 `/1` 路由
+4. netsh 配地址 / DNS（失败重试 6 次，WinTun 网卡刚建出来时 netsh 偶尔"看不到"它）
+5. 起 netstack：`channel.New` + `stack.CreateNIC` + `SetSpoofing/SetPromiscuousMode` + 默认路由 + TCP/UDP Forwarder
+6. 系统 DNS 走物理链路的 `/32` 主机路由（见下面的坑 2）
+7. 加 `/1` 路由（`store=active`）
+
+实测（本机，管理员，VLESS+Vision 单节点 / 64 节点全量各跑一遍）：
+
+```
+pv-tun 198.18.0.1/16  mtu 1500  dns 1.1.1.1
+0.0.0.0/1 -> if90 (pv-tun)   128.0.0.0/1 -> if90      # store=ActiveStore
+gstatic 204 / 0.36–0.88s      github 200 / 1.0–1.24s
+5MB 下行 2.9 / 4.5 MB/s       10MB 下行 5.1 MB/s       （同一条出站走 Mixed 入站只有 0.83 MB/s，
+                                                       说明 TUN 路径没有额外损耗）
+DNS 经隧道 1.1.1.1 返回真实记录（example.com → 172.66.147.243，未被污染）
+经代理 DIRECT 到 CN：baidu 200 / 0.14s
+内存 启动 80MB → 空转 86MB → 跑完 5MB/10MB 后 102MB（UDP 会话 30–37、丢弃 0）
+```
+
+**崩了会不会留残局？不会。** 强杀进程后实测：`/1` 路由和 `pv-tun` 适配器一起消失，直连 0.2s 内恢复
+（Wintun 句柄随进程关闭，驱动自己摘网卡）。正常退出同样干净。下次启动若发现同名残留适配器，
+日志会打 `Removed orphaned adapter "pv-tun 1"`——这正是原版 Clash 那种"崩了以后系统代理还指着死端口"的反面。
+
+#### 坑 1：Forwarder 的 `ID().LocalAddress` 才是目的地址
+
+`tcp/udp.ForwarderRequest.ID()` 里 **`LocalAddress` 是"应用要去的那个地址"**，`RemoteAddress` 是发起方
+（TUN 上的 `198.18.0.1:临时端口`）。写反的后果不是报错，而是**自己拨自己**：目的地址落回 TUN 网段 →
+包又进 TUN → 再拨一次，无限递归，应用侧表现是 15 秒静默超时。现在 `dstOf` 用 `LocalAddress`，
+并且显式拒绝落在 TUN 网段内的目的地址。
+
+#### 坑 2：系统 DNS 被 `/1` 抓进隧道 → 重试自激风暴（最贵的一个坑）
+
+`/1` 一挂上，Windows 的 DNS 客户端仍然会拿它自己那套 DNS（本机是 `223.5.5.5` / `119.29.29.29`）去问。
+这些查询也被抓进 TUN，于是每次解析 = 开端点 + 拨节点 + 转发。只要有一次没及时回包，系统立刻换源端口重试，
+**每个重试又是一个新会话**：实测放大到 **1400 查询/秒、8192 个 UDP 会话、RSS 1.9GB**，
+而 2048 的并发上限被 DNS 吃满后，正常 DNS 反而排不进来，形成正反馈。
+
+三层修法（都在代码里）：
+
+| 层 | 做法 | 效果 |
+|---|---|---|
+| 缓存 + single-flight | 按 `(域名, 类型, 类别)` 缓存应答；同名同时只放一个上游查询，其余等结果 | 唯一域名才产生会话 |
+| 直连兜底 | 隧道 2.5s 没回就用绑定物理网卡的 socket 直接问一次；彻底失败回 SERVFAIL 而不是让应用干等 | 解析永不挂死 |
+| `/32` 旁路 | 从注册表读本机所有 DNS，给每个加 `/32` 主机路由走物理网关 | 系统 DNS 根本不进隧道 |
+
+修完后同场景：UDP 会话 **36**、丢弃 **0**、内存 **102MB**。
+
+顺带两个必须遵守的纪律：
+- **内核自己解析域名一律走 `netx.Resolve`**。`net.DefaultResolver` 在 TUN 模式下会把查询送进 TUN，
+  而 TUN 转发又要解析节点域名——又是一个环。
+- 组播/广播（mDNS 5353、SSDP 1900、LLMNR 5355）直接不接管，它们会持续生成新会话。
+
+#### 坑 3：逐连接日志写在转发 goroutine 里，管道一满就全卡死
+
+`-tun-log` 的日志原本直接 `log.Printf`。当 stderr 是管道且没人读时（比如测试脚本只在结束时才收输出），
+4KB 缓冲一满，写日志的 goroutine 就阻塞——而它是转发路径本身。表现为"所有连接 15 秒超时"，
+看起来像 TUN 坏了。现在日志走**每秒 200 行**的限速器，超了直接丢。
+
+#### 坑 4：gVisor 版本必须锁
+
+`gvisor.dev/gvisor` 最新版（`v0.0.0-20261209…`）的 `pkg/tcpip/stack` 里混进了 `bridge_test.go`，
+声明 `package bridge`，直接 `found packages stack and bridge` 编译不过。
+锁在 **`v0.0.0-20250503011706-39ed1f5ac29c`**，不要升。
+
+#### 运行
+
+```powershell
+# 自检（不建网卡，只报 权限 / dll / 同名适配器）
+.\bin\pv-core.exe -f <profile.yaml> -tun-check
+
+# 管理员启动（TUN 起来后如果失败，只降级为 Mixed，绝不会把网整断）
+.\bin\pv-core.exe -f <profile.yaml> -mixed 7890 -api 127.0.0.1:9090 -secret t -tun
+
+# 逐连接日志 + 每 10s 一行统计（tcp/udp 并发、丢弃、DNS 命中/隧道/直连、重点目标）
+.\bin\pv-core.exe -f <profile.yaml> -tun -tun-log
+```
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `-tun` | 关 | 启用 WinTun 接管（需管理员 + wintun.dll） |
+| `-tun-name` | `pv-tun` | 适配器名 |
+| `-tun-mtu` | `1500` | MTU |
+| `-tun-ip` | `198.18.0.1` | 网卡地址（`/16`） |
+| `-tun-dns` | `1.1.1.1` | 下发给应用的 DNS（走隧道） |
+| `-tun-ipv6` | 关 | 同时接管 `::/1` + `8000::/1` |
+| `-tun-max-udp` | `2048` | 并发 UDP 会话上限（超限丢） |
+| `-tun-max-tcp` | `2048` | 并发 TCP 上限（超限 RST） |
+| `-tun-dns-bypass` | 开 | 系统 DNS 走物理链路，不进隧道（fake-ip 开时自动失效） |
+| `-tun-fakeip` | 开 | 域名 → 假 IP，让 `DOMAIN*` 规则在 TUN 路径上生效 |
+| `-tun-fakeip-range` | `198.19.0.0/16` | 假 IP 网段（必须避开 `-tun-ip`） |
+| `-tun-max-udp-per` | `64` | 单个目的 IP 的 UDP 会话上限 |
+| `-tun-steal` | 关 | 已有其它 TUN 接管时仍强制接管（默认拒绝） |
+| `-tun-check` | — | 只做前置检查后退出 |
+| `-tun-log` | 关 | 逐连接日志 + 10s 统计 |
+
+---
+
+### 4.8 TUN 下的 fake-ip（域名规则在 TUN 路径上生效）
+
+#### 为什么必须做
+
+TUN 抓到的是 IP 包。订阅里有 **538 条 `DOMAIN` + 8485 条 `DOMAIN-SUFFIX`**，
+做完 TUN 之后它们在 TUN 路径上**一条都不命中**——浏览器走 Mixed 是一个节点，
+同一个浏览器走 TUN 是另一个节点，规则精度割裂。fake-ip 的目的是：
+应用拿到假 IP → 我们从假 IP 反查域名 → 用**域名**去匹配规则和拨号。
+
+#### 设计
+
+| 项 | 取值 | 理由 |
+|---|---|---|
+| 假 IP 段 | `198.19.0.0/16` | **必须避开 TUN 自己的 `198.18.0.0/16`**，否则被 `dstOf` 当成自环直接拒掉 |
+| 地址空间 | 65534 个 | `/16` 去掉首尾；顺序分配，跳过未过期的占用 |
+| 域名上限 | 16384 条 | 满了整表回卷（fake-ip 映射丢了可以重建，不值得做 LRU） |
+| TTL | 30 分钟滑动续期 | 长连接不会中途换 IP |
+| A 记录 TTL | 60 秒 | 短一点，让映射能自然轮换 |
+| AAAA | 一律 `NOERROR` + 空应答 | 逼应用走 IPv4，否则 v6 流量在 TUN 里没有对应路径 |
+
+DNS 侧在 `handleDNS` 里**最优先**处理：A 查询本地合成假 IP、AAAA 合成空应答，
+**完全不走上游**。因此 fake-ip 模式下的 DNS 延迟是 0 跳，也就不存在"系统 DNS 重试风暴"。
+
+#### 三个必须绑定在一起的取舍
+
+**1）fake-ip 开时，DNS 旁路必须自动关闭。**
+`-tun-dns-bypass` 的作用是把系统自带 DNS（`192.0.2.53, 223.5.5.5 …`）加到 `/32` 主机路由走物理链路。
+一旦开着它，应用的 DNS 查询**永远进不了 TUN**，拿到的全是真 IP，fake-ip 一次都命不中。
+反过来说，fake-ip 下 A 查询是本地合成、不转发上游，当初逼出旁路的"1400 查询/秒、RSS 1.9GB"
+根本不会发生。所以两者互斥，代码里 `FakeIP=true` 时跳过 `setupDNSBypass()` 并打日志。
+
+**2）`fakeFiltered` 名单：这些域名绝不能给假 IP。**
+
+`local / lan / localhost / home.arpa / in-addr.arpa / ip6.arpa` 以及
+`msftconnecttest.com / msftncsi.com / windowsupdate.com`。
+Windows 的"是否有网"判定就靠 `www.msftconnecttest.com`，把它劫持成假 IP 会直接显示**无网络**，
+这是最容易被误判成"TUN 坏了"的坑。
+
+**3）GEOIP / IP-CIDR 必须拿真 IP。**
+假 IP 去查 GEOIP 会得到垃圾结果。所以 `TUNBridge.ctx` 里 `DstIP` 用**域名解析出的真 IP**
+（`netx.Resolve`，绑物理网卡，5 分钟缓存，8192 条封顶），`Host` 填域名，
+拨号目标用 `域名:端口`（由出站或直连自己解析）。
+
+#### 顺手修掉的两个真 bug
+
+**bug 1：DNS 被数据面 QUIC 挤死，全机解析挂掉。**
+DNS 和普通 UDP 原本共用 `MaxUDP=2048` 一个计数器。实测国内 App 的 QUIC 在校园网里连不通时，
+10 秒内对**同一个** `112.47.16.179:443` 开出 2000+ 个 5 元组，把 2048 吃满，
+于是 DNS 一个都排不进来 —— 表现为"浏览器/curl 全部 12 秒超时，但代理本身好好的"。
+修法两条：① DNS 用**自己独立的额度** `dnsMaxLive=256`，与数据面完全隔离；
+② 数据面加**单目的 IP 配额** `-tun-max-udp-per`（默认 64），堵住单个 App 的重试洪水。
+
+**bug 2：`NETX.ListenUDP` 在 Windows 上直接开不出来，TUN 下所有 DIRECT UDP 全废。**
+报错是 `listen udp :0: An invalid argument was supplied`。
+原因是 `net.ListenConfig.ListenPacket(ctx, "udp", ":0")` 在 Windows 上建的是**双栈 socket（AF_INET6）**，
+在它上面设 `IPPROTO_IP` 的 `IP_UNICAST_IF` 返回 `WSAEINVAL`。
+改用 `"udp4"` 后立刻正常，并且 `control` 里对 `WSAEINVAL` 退回 IPv6 选项，避免双栈 socket 把整个拨号带崩。
+另外 `directUDP` 的域名解析也从 `net.ResolveUDPAddr`（系统解析器）改成 `netx.Resolve`，
+否则 TUN 下会把域名解析成假 IP 再往假 IP 发包。
+
+#### 速率：域名场景少一次必然白跑的 DNS
+
+`TUNBridge.route` 现在走两段：
+
+1. **第一段不带 `DstIP` 直接匹配**。若命中的规则**前面没有** IP 类规则，就是最终结果，
+   一次 DNS 都不做。为此在 `rule.Engine` 里加了 `ipBefore` 前缀计数：
+   `NeedsIPBefore(idx)` 返回"到这条规则为止前面有几条 GEOIP/IP-CIDR/IP-SUFFIX"。
+2. 只有前面确实有 IP 类规则时，才解析真 IP 再匹配一次。
+
+为什么值得做：被墙域名的系统解析要**等 2 秒超时**才失败，一次连接白等 2 秒，
+而"先解真 IP"在绝大多数规则顺序下都是无用功。
+
+#### 实测（本机，管理员，单节点 `cli-g2.yaml`）
+
+> 注意：这一轮测试期间本机同时开着 Clash Verge（`verge-mihomo` 的 Meta Tunnel），
+> 两个 TUN 抢 `/1` 路由，数据可能部分被 Mihomo 接走。下面的数字**只能当方向性证据**，
+> 严格终验需要先关掉 Mihomo 的 TUN 模式。
+
+```
+DNS A  www.github.com   -> 198.19.0.2      （假 IP）
+DNS A  www.baidu.com    -> 198.19.0.3
+DNS A  www.gstatic.com  -> 198.19.0.4 起
+DNS AAAA www.github.com -> 空应答（应用转走 IPv4）
+[TUN] tcp www.baidu.com:443     ← 域名进了日志，说明域名规则在 TUN 路径上生效
+baidu   （GEOIP CN -> DIRECT）  200 / 0.17–0.21s
+gstatic （MATCH -> 节点）       204 / 0.23–1.21s
+cloudflare trace                200 / 0.44s
+5MB 下行                        0.14–1.03 MB/s（同机抖动大，见上条注意事项）
+NTP   ntp.aliyun.com:123        +00.404s / +00.396s / +00.398s（DIRECT UDP 修好后立刻通）
+python UDP -> 203.107.6.88:123  reply 48 bytes
+python UDP -> 198.19.0.3:123    reply 48 bytes（假 IP 也走得通）
+RSS                             启动 68.6 MB → 空转 76.7 → 跑完负载 106 MB
+退出后                          适配器消失、`/1` 路由 0 条、直连 204 恢复
+```
+
+#### 坑：与别的 TUN 抢路由 = 整机断网（比不接管更糟）
+
+本机同时跑着 Clash Verge 时，`verge-mihomo` 用默认路由（`NextHop=198.18.0.2`, metric 0）抢全局；
+我们再插 `0.0.0.0/1` + `128.0.0.0/1`，两个 TUN 互相踩踏，
+再加上两边各自把 DNS 劫持到自己的 fake-ip 段（Mihomo `198.18.x` / pv `198.19.x`），
+结果就是**整机断网**，而且现象极难归因（有时 2 秒超时、有时立刻失败）。
+
+修法：`otherTunnel()` 前置检查——启动时扫默认路由，若指向一张"非物理、非 `pv-tun`"的网卡
+（Meta Tunnel / WireGuard / Tailscale 都属于这类），**直接拒绝启动 TUN**，
+只保留 Mixed 入站，并给出明确提示；要强制接管必须显式 `-tun-steal`。
+
+这一步放在**建网卡之前**，所以被拒绝时连适配器都不会创建，网络全程不受影响。
+
+#### 已知遗留：规则拒绝要 2 秒才返回
+
+`REJECT` 走的是 gVisor 的 `ForwarderRequest.Complete(true)`，它按 RFC 793 生成
+`RST|ACK`、`seq=0`、`ack=ISN+1`。Windows 在 `SYN_SENT` 状态下严格校验 RST 的 seq
+（应在 `ISS+1` 附近），`seq=0` 被丢掉，于是客户端要等 SYN 重传（约 2 秒）才报
+`Connection refused`。功能是对的（连接确实被拒），只是延迟难看。
+绕过办法是自己造一个 seq 正确的 RST 注入 TUN，gVisor 版本锁死改不了它的 `replyWithReset`。
+`-tun-log` 的统计行里有 `RST出=` 计数（配合 `PV_TUN_PKT=1` 还能打出前 3 个 RST 报文的十六进制），
+专门用来排查这条。
+
+---
+## 4.9 proxy-providers / rule-providers / GEOSITE（让"现代订阅"真的能用）
+
+这一节解决的是**静默失效**：解析能过、进程能起、看着能上网，其实规则一条没生效。
+三种形态都属于这类：
+
+| 形态 | 没做时的表现 |
+|---|---|
+| `proxy-providers` 只解析不下载 | 节点表为空，规则全落到 `MATCH` → 全部直连（最危险：看不出错） |
+| `proxy-groups` 用 `use:` 引用 provider | 组成员为空，该组塌到 `DIRECT` |
+| `GEOSITE` / `RULE-SET` 不展开 | 规则被计数为"未实现"，国内站点也跟着绕一圈代理 |
+
+### 4.9.1 proxy-providers
+
+`internal/provider/provider.go`：按 mihomo 的实际行为落地。
+
+```yaml
+proxy-providers:
+  air:
+    type: http            # 或 file（本地文件/已下发的订阅）
+    url: "https://.../sub"
+    path: ./providers/air.yaml   # 缓存位置；不写则落 <配置目录>/providers/<name>.yaml
+    interval: 3600        # 秒；不写默认 6 小时
+    filter: "HK|香港"      # 正则，按节点名
+    exclude-filter: "过期"
+```
+
+行为约定：
+
+1. **启动先读缓存**（`Bootstrap`），缓存缺失才同步拉一次（最多 20s），所以不会"启动即有网但没节点"。
+2. **刷新失败保留旧节点**，绝不清空节点表；`interval<=0` 用 6 小时兜底（mihomo 默认是不刷新，但那样机场换节点本地永远看不到）。
+3. **写缓存用 tmp + rename**，读侧永远看不到半截文件。
+4. **重名不丢节点**：与主配置或其它 provider 重名时加后缀 `节点名 [provider]`，仍然重名才跳过并记告警。
+5. **`FromProvider` 标记**保证热重载重复注入时幂等（不会 3 个节点变 6 个——写单测时当场抓到过）。
+6. 组展开：`use: [air]` / `include-all: true` / `include-all-providers: true`，并支持组级 `filter` / `exclude-filter`。
+
+实测（本机，把 64 节点的 `live.yaml` 当作 provider 文件，`filter: "JP|日本|jp"`）：
+
+```
+[provider] air 已从缓存加载 15 个节点（...\provtest\nodes.yaml）
+[provider] 1 个 provider：缓存加载 15 个节点，注入后新增 15 个（37 ms）
+配置解析: 1 ms，节点 15（失败 0），分组 2，规则 1
+```
+
+`GET /providers/proxies` 返回 `{"air": {"vehicleType":"File","count":15,"updatedAt":...}}`，
+`PUT /providers/proxies/{name}` 手动刷新并自动热重载。
+
+顺带修掉一个**前置 bug**：`sub.ParseBytes` 以前只认"有 `proxies:` 的 yaml"，
+纯 provider 型配置（一个 `proxies:` 都没有）会被判成"认不出订阅格式"。
+现在 `proxy-providers:` / `proxy-groups:` / `rules:` 也算 yaml 信号。
+
+### 4.9.2 rule-providers
+
+`internal/provider/rules.go`。behavior 支持 `domain` / `ipcidr` / `classical`，format 支持 `yaml` / `text` / **`mrs`**。
+`mrs` 按内容嗅探（zstd magic + 解压后的 `MRS\x01`），不依赖 `format` 字段写没写对；损坏的文件会显式报错，
+不会静默当成空集合。实现细节与实机数字见 §18。
+
+domain 行为对齐 mihomo：
+
+```
+a.com      → 精确匹配 a.com
+.a.com     → a.com 及其子域
++.a.com    → 同上（显式包含 a.com 本身）
+```
+
+classical 是完整规则行（`DOMAIN-SUFFIX,x` / `IP-CIDR,y`），注意这些行**没有目标列**，
+不能直接喂给 `rule.Parse`（它要求 `KIND,PAYLOAD,TARGET` 三段）——第一版就踩了这个，全被跳过。
+
+### 4.9.3 GEOSITE（geosite.dat）
+
+`internal/rule/geosite.go`，复用 geoip 的极简 protobuf 遍历器（`pbEach`），
+只记每条域名的"类型 + 文件内偏移/长度"（12 字节），编译时只解码被引用的分类：
+
+- 实测：`geosite.dat` 3.8 MB、**1351 个分类**，`cn` 一个分类就 **96,338 条域名**
+- `GEOSITE,cn,DIRECT` + `GEOSITE,geolocation-!cn,节点` 共展开 **127,698 项**，编译 43 ms
+- 常驻内存：上面这套（含 provider 注入的 15 个节点）**RSS 42 MB / heap 23 MB**
+- 找不到 `geosite.dat` 不报错，但 `GEOSITE` 会如实计入"未实现"（`[未实现] GEOSITE 1`）
+
+**集合类规则不展开成多条 Entry**：一条 GEOSITE 展开成几千条会打乱 `Idx`（"第一条命中"语义靠它），
+还会让 9263 条规则变成几万条。这里只把同一个 `Idx` 塞进域名索引，顺序语义不变、匹配仍是 O(labels) 次哈希。
+
+`RULE-SET` 里若含 IP 段，会被正确算作"依赖真实 DstIP"（`NeedsIPBefore` 返回 true），
+否则 TUN + fake-ip 会为省一次 DNS 而漏判。
+
+### 4.9.4 端到端验收（真实 geosite.dat + 真实节点，走 Mixed 入站）
+
+```
+GEOSITE,cn → DIRECT          baidu    200 / 0.19s
+GEOSITE,cn → DIRECT          qq       （到达服务器，501 是 qq 自己的应答）
+RULE-SET,ads → REJECT        doubleclick  CONNECT failed / 0.001s（立即拒绝）
+GEOSITE,geolocation-!cn → 节点  google   200 / 0.72s
+```
+
+对应单测：`internal/rule/geosite_test.go`（真实数据 + 无数据必须计数）、
+`internal/provider/rules_test.go`（三种 behavior、mrs 真实样本加载、坏 mrs 必须报错、`RULE-SET` 顺序语义）、
+`internal/provider/mrs_test.go`（mihomo 生成的 domain / ipcidr / 通配样本、区间→前缀拆分、超大文件压测）。
+
+---
+## 4.10 换网自愈（`internal/tun/netmon_windows.go`）
+
+原始缺陷：`netx.BindToInterface(physIdx)` 只在启动时取一次。笔记本从 Wi-Fi 切到有线、
+换热点、VPN 上下线之后物理出口的 ifIndex 变了，而所有出站 socket 还绑在旧网卡上——
+表现是"系统看着有网，但所有节点全部超时"，用户只会以为节点挂了。
+
+每 2 秒做三件便宜的事：
+
+| 检查 | 成本 | 动作 |
+|---|---|---|
+| 当前出口网卡 index 是否等于绑定值 | 一次本地 UDP 路由查找（不发包） | 不等则重绑 + 刷新物理网卡/网关 + 重建 DNS 旁路 + 立刻补 `/1` 路由 |
+| TUN 适配器是否还在（`net.InterfaceByName`） | 一次系统调用 | 连续 3 次（约 6s）缺失才认账：打日志并调用 `OnFatal`，内核退出交给 pv-svc 重建 |
+| `/1` 路由是否还在 | 每 60 秒一次 netsh（对已存在的路由返回 exists，幂等） | 重加 `0.0.0.0/1`、`128.0.0.0/1`（IPv6 同理） |
+
+为什么"TUN 网卡消失"选择退出而不是就地重建：网卡被系统删掉后 gVisor 栈与 wintun 会话都已失效，
+就地重建要重开设备 + 重配地址 + 重起 netstack，风险远大于收益；退出时 `/1` 路由随网卡一起消失，
+系统立刻回到直连（不会断网），由 pv-svc 拉起新内核最干净。
+
+实测（单测故意把绑定设成不存在的 index 12365）：
+
+```
+[TUN] 出口网卡变化：index 12365 → 20，重绑出站并重建 DNS 旁路
+PASS TestWatchNetRebindsToCurrentPhysical (0.47s)
+```
+
+`setupDNSBypass` 顺带改成幂等（`bypassSet` 去重），否则 60 秒一次的补路由会让旁路列表无限增长。
+
+---
+
+## 4.11 SOCKS5 / HTTP 出站（链式代理的下一跳）
+
+订阅里偶尔会出现"节点是另一个代理"的写法（机场的前置跳板、公司网关、自建的 socks5 中转）。
+之前这两种类型在工厂里直接返回 `Unsupported`，整条链就废了。现在补上：
+
+| 类型 | TCP | UDP | 认证 | TLS 包裹 |
+|---|---|---|---|---|
+| `socks5` | CONNECT（RFC 1928） | **UDP ASSOCIATE**（QUIC / DNS / NTP 全通） | 无认证 + 用户名密码（RFC 1929） | `tls: true`（`sni` / `skip-cert-verify` / `client-fingerprint` 生效） |
+| `http` | CONNECT 隧道 | 不支持（HTTP 代理没有标准 UDP 通道，会明确报错而不是静默丢弃） | Basic（`username`/`password`） | `tls: true`（HTTPS 前端） |
+
+配置写法与 mihomo 一致：
+
+```yaml
+proxies:
+  - {name: "hop", type: socks5, server: 127.0.0.1, port: 7898, username: u, password: p}
+  - {name: "hop2", type: http, server: gateway.local, port: 8080, tls: true, skip-cert-verify: true}
+```
+
+### 两个必须踩到的实现细节
+
+1. **HTTP 响应头之后的字节不能丢**。CONNECT 的 200 响应和隧道首批数据经常在同一个 TCP 段里到达，
+   用 `bufio` 读完头就返回裸 `net.Conn`，那几个字节会被 bufio 的缓冲吃掉——现象是"CONNECT 成功，
+   但第一个请求永远等不到响应"。修法是返回一个继续从同一个 `bufio.Reader` 读的包装（`bufConn`）。
+   单测里服务端故意把 `200` 和目标发的 `HELLO` 一次写出，就是为了钉死这条。
+2. **UDP ASSOCIATE 的 BND.ADDR 可能是 `0.0.0.0`**（很多实现懒得填，意思是"用你自己的地址连我"）。
+   直接往 `0.0.0.0` 发 UDP 包必然失败，要退回代理服务器 IP（域名则解析一次）。另外控制用的
+   TCP 连接**不能关**，一关服务端立刻释放中继端口，现象是"UDP 前几个包能通，随后全丢"。
+
+### 实测（真实链路：pv → mihomo → 节点）
+
+| 链路 | 目标 | 结果 |
+|---|---|---|
+| pv(7892) → socks5 → mihomo(7898) | `gstatic/generate_204` | **204 / 0.39s** |
+| 同上 | `github.com` | **200 / 1.12s** |
+| pv(7894) → http CONNECT → mihomo(7899) | `gstatic/generate_204` | **204 / 0.37s**（直连 mihomo 0.40s，开销≈0） |
+| 同上 | `github.com` / `example.com` | **200 / 1.04s** / **200 / 0.35s** |
+| `-udp-probe` → socks5 → mihomo | `8.8.8.8:53` DNS 查询 | **RTT 7ms，61 字节，ID 匹配，答案 2 条** |
+
+同一台机器上跑的对照：mihomo 自己走 HTTP 前端是 0.40s，pv 套一层后 0.37s——链路层开销在噪声里。
+
+排查记录（值得记）：一开始把 http 出站指向 mihomo 的 `7898`，瞬时失败（0.0013s）。原因是
+clash-verge 的 `config.yaml` 里 `socks-port: 7898` / `port: 7899` / `mixed-port: 40858` 是三个不同端口，
+7898 只讲 SOCKS5，对它发 `CONNECT` 直接 RST。换成 7899 立刻通。**端口猜错时症状是"秒失败"而不是超时**，
+区分这两者能省很多时间。
+
+---
+## 4.12 Trojan UDP / TUIC v5 / gRPC / h2 / XHTTP
+
+订阅里这五类节点都是 0 条（`refx\live.yaml`：vless x49 / hysteria2 x12 / ss x3），所以全部用**本地 xray 服务端**实机验证。
+
+### Trojan UDP ASSOCIATE
+
+- `dialStream`（TCP → TLS → 可选 WS，TCP/UDP 共用）+ `writeHeader(w, cmd, addr)`，命令字 `1`=TCP、`3`=UDP。
+- `OpenUDP` **懒建连接**：请求头里必须写一个地址，所以等第一次 `WriteTo` 再拨。
+- **单条流服务多目标**（每个包自带地址），与 VLESS UDP"一个目标一条流"不同。
+- 写按 **8192 字节切片**（xray 服务端读到更大的会判 oversize 直接断流）；每片格式
+  `[SOCKS5 风格地址+端口][uint16 长度][CRLF][载荷]`。
+- 单测 3 个（基本收发 / 3000 字节大包切片 / 错密码必失败）全过。
+- 实机：本地 xray trojan inbound（18450）+ `-udp-probe` → 8.8.8.8:53，**RTT 30ms、61 字节、来源 8.8.8.8:53、ID 匹配、答案 2 条、rcode=0**。
+
+### TUIC v5
+
+线格式全部对照 `mihomo@v1.19.34\transport\tuic\v5\`：
+
+- 命令头 `[0x05][cmd]`；`0x00` 认证（单向流 `[uuid 16B][token 32B]` 后关闭）、`0x01` Connect（双向流 `[地址]`）、
+  `0x02` Packet（`[ASSOC 2][PKT_ID 2][FRAG_TOTAL 1][FRAG_ID 1][SIZE 2][地址][载荷]`）、`0x03` Dissociate、`0x04` Heartbeat。
+- token = `TLS.ExportKeyingMaterial(string(uuid[:]), []byte(password), 32)`，**所以认证必须在握手完成后**。
+- 地址编码与 SOCKS5 不同：`0x00`=域名（先 1 字节长度）`0x01`=IPv4 `0x02`=IPv6 `0xFF`=None（**None 后面没有端口**）。
+- 会话内 `acceptUniStreams()` + `receiveDatagrams()` 双通道；分片按 assoc+pktID 重组，残片 10s 清理。
+- **必须一直读数据报**，否则服务端判死连接（Heartbeat 只走数据报）。
+- 踩坑：`conn.ConnectionState().TLS.ExportKeyingMaterial(...)` 不能链式调用（指针方法），要先取 `state`。
+  `SendDatagram` 超限是**静默失败**，所以加了 `DatagramTooLargeError` 兜底，按 `MaxDatagramPayloadSize - 27` 重切。
+- 单测 8 个全过（自写最小 TUIC v5 服务端，UDP 两种通道都故意分片；含 `reduce-rtt` / `zero-rtt-handshake` / 会话缓存复用）。
+- **`reduce-rtt` / `zero-rtt-handshake` 已实现**：走 `quic.Transport.DialEarly`，并且整个出站共用一个
+  `tls.NewLRUClientSessionCache(32)`——**没有会话票据时 DialEarly 不会更快**，所以缓存必须跨拨号复用。
+  认证 token 来自 `ExportKeyingMaterial`，握手没完成取不到，所以拨号后仍要等 `HandshakeComplete()`：
+  0-RTT 省的是"开流"那一趟，不是"认证"那一趟（mihomo 的 v5 客户端也是发完认证才处理流）。
+- **`congestion-controller` 做不了**：quic-go v0.66 把拥塞控制放在 `internal/congestion`，没有公开插拔点
+  （mihomo 用的是自己的 `metacubex/quic-go` fork）。配置里写了非 `cubic` 的值会**打一条告警**说明不生效，不静默假装支持。
+- **验收口径说明**：只对自写测试服务端验证过，本机找不到 mihomo 可执行文件、订阅 0 个 TUIC 节点，**没有真实 TUIC 服务端验收**。
+
+### gRPC / h2
+
+关键取舍：**TLS 自己握（uTLS，保指纹），HTTP/2 交给标准库**。
+`golang.org/x/net@v0.63.0` 的 `http2` legacy `Transport` 带 build tag `!(go1.27 && !http2legacy)`，在 Go 1.27.5 下根本不编译，
+所以改用 `http.Transport` + `Protocols.SetUnencryptedHTTP2(true)`（h2c prior-knowledge），
+`DialContext` 直接返回"已经用 uTLS 握好 TLS 的 conn"——HTTP/2 层不知道底下是 TLS，既保住指纹又不用自己实现 HPACK。
+**前提是 ALPN 必须协商成 `h2`。**
+
+- `dialGRPCStream`：路径以 `/` 开头原样用，否则 `/{serviceName}/Tun`；头 `Content-Type: application/grpc`、
+  `User-Agent: grpc-go/1.36.0`、`TE: trailers`；帧 `[0x00][uint32 BE 1+varLen+dataLen][0x0A][uvarint dataLen][data]`。
+- `dialH2Stream`：mihomo 用 **PUT** + `Accept-Encoding: identity`；`ContentLength: -1` 禁止标准库加 Content-Length。
+- 流必须**懒启动**：服务端在收到第一块数据前不回响应头，拨号时阻塞等响应头就是双向死锁。
+  **所以 `Write` 绝不能等响应头**（只做一次非阻塞探测），`Read` 才等——这是本轮修掉的一个真 bug。
+- 实机（本地 xray grpc inbound，serviceName `pvgrpc`）：VLESS over gRPC `gstatic 204 / 0.83s`、`example 200 / 0.41s`；
+  VMess over gRPC `204 / 0.21s`、`200 / 0.70s`。
+- h2 只有单测（3 个全过）：**xray-core v1.260327.0 的 `transport/internet` 下已经没有 `http` 目录**，
+  本机没有 h2 服务端可对，方法/头按 mihomo 的 `transport/vmess/h2.go` 实现。
+
+### XHTTP（splithttp 升级版）
+
+`internal/outbound/xhttp.go`，线格式对照 mihomo `transport/xhttp` 与 xray `splithttp`：
+
+- 三种模式：`stream-one`（单条 POST，上下行走同一条流）、`stream-up`（下行 GET + 上行流式 POST）、
+  `packet-up`（下行 GET + 上行按 seq 逐片 POST）。`mode: auto` 时 **REALITY → stream-one，否则 packet-up**。
+- 会话号 / 序号默认放**路径**（`session-placement` / `seq-placement` 默认 path），也支持 header（`X-Session`/`X-Seq`）、
+  query（`x_session`/`x_seq`）、cookie。
+- 上行数据支持 `body`（默认）/ `header` / `cookie`：payload 做 `base64(RawURL)` 后按 `uplink-chunk-size` 切片，
+  header 键名 `{key}-{i}`、cookie 键名 `{key}_{i}`，从 0 连续编号，服务端读到空为止。
+- 填充默认写进 Referer：`<原 URL>?x_padding=<随机串>`，长度取 `x-padding-bytes`（默认 100-1000）；
+  `x-padding-obfs-mode` 打开后按 `x-padding-key` / `x-padding-header` / `x-padding-placement` / `x-padding-method` 走混淆分支
+  （**`tokenish` 必须用 `hpack.HuffmanEncodeLength` 自己算长度**，服务端查的是 HPACK Huffman 编码后的字节数，±2 容差）。
+- 流式请求默认带 `Content-Type: application/grpc`（`no-grpc-header` 可关）。
+- **REALITY + XHTTP 的 ALPN 由指纹决定**，握手完才知道是 h2 还是 http/1.1，
+  所以先探一条连接读 `negotiatedALPN()`，再按实际结果决定用 h2c 还是 HTTP/1.1 传输层——否则 h2c prior-knowledge 打过去一个字节都收不到。
+  探测结果按出站缓存（同一个节点每条连接的 ALPN 一样），不再每条流探一次。
+- **XMUX（`reuse-settings` / `xmux`）**：`xhttpPool` + `xhttpEntry`，语义照 mihomo `transport/xhttp/reuse.go`：
+  `get()` 先 `cleanup` → `pick`（挑 openUsage 最小的可用条目，跳过 leftRequests<=0 / reuseCount 到上限 / openUsage>=max-concurrency）
+  → 没有就新建（受 `max-connections` 限制）；`release()` 归零后按 leftRequests / reuseCount / unreusableAt 决定是否关连接。
+  默认值全部是"不限制"。**池化后 deadline 改为 cancel 每条流的 context，不再掐共享连接**（`xhttpConn` 旧写法会连带掐掉别人）。
+- **h3（QUIC）承载**：`alpn` 只写 `[h3]` 时整条 XHTTP 跑在 `http3.Transport` 上（mihomo 同一判定），
+  QUIC 连接与 UDP socket 登记在条目上，回收时一起收口。要求开 TLS，**不支持 REALITY**（REALITY 依赖 TCP TLS 指纹）。
+- 实机（本地 xray xhttp inbound，`mode: auto`）：
+
+| 组合 | 结果 |
+|---|---|
+| VLESS + xhttp `packet-up` | gstatic **204 / 1.58s**，example **200 / 0.36s** |
+| VLESS + xhttp `stream-one` | gstatic **204 / 0.48s**，example **200 / 0.30s** |
+| VLESS + xhttp `stream-up` | gstatic **204 / 0.38s**，example **200 / 0.32s** |
+| VMess + xhttp `packet-up` | gstatic **204 / 1.09s**，example **200 / 0.50s** |
+| VLESS + **REALITY** + xhttp `auto`（→stream-one） | gstatic **204 / 5.97s**，example **200 / 0.72s** |
+
+本轮补齐的四项（obfs padding / header-cookie 上行数据 / XMUX / h3）实测见 §4.13。
+
+---
+
+## 4.13 本轮补齐：VMess UDP / MUX.Cool / xhttp XMUX / h3 / obfs padding / TUIC 0-RTT
+
+全部用**本地 xray 服务端**实机验证（订阅里这五类节点都是 0 条）。
+
+### VMess UDP（命令 2 + 包模式分帧）
+
+- 请求头命令字用 `2`；xray 服务端按 `request.Command.TransferType()` 决定请求体是流还是**包**——
+  AEAD 安全 + ChunkStream 时用 `NewAuthenticationWriter(..., TransferTypePacket, padding)`，**一帧 = 一个 UDP 包，不能拆帧**。
+- 超限必须客户端自己拦：`common/crypto/auth.go` 的 `seal()` 要求 `2 + 密文 + padding <= 2048`，超了 `writePacket` 里是
+  `continue`（**静默丢包**）。上限：AEAD 2030 / none 2046。
+- `readFrame()` 按帧边界返回（流模式的 `Read` 会把一帧拆给多次调用，UDP 必须按帧交付）。
+- 一个目标一条 VMess 连接（请求头里带地址），懒建流 + 每流一个读协程。
+- 实机：本地 xray vmess-tcp inbound 18465 + `-udp-probe mv -udp-target 8.8.8.8:53`
+  → **RTT 6ms、45 字节、来源 8.8.8.8:53、ID 匹配、答案 1 条、rcode=0**。
+
+### VMess MUX.Cool（TCP + UDP）
+
+只实现 **Xray 的 MUX.Cool**（`common/mux`）；smux / h2mux / yamux 认不出来会**告警并退回不启用**
+（它们打给 Xray 服务端会被直接拒绝，静默用一个连不通的协议更糟）。
+
+- 承载：请求头命令字 `3`，地址固定 `v1.mux.cool:9527`。**Mux 请求头不能写地址**——
+  xray 服务端对命令 3 直接把目标当 `v1.mux.cool` 并且根本不去读地址字段，写了会让填充与 fnv 校验和整体错位
+  （第一版就栽在这：10 条连接全部秒失败，日志里一条子连接都没有）。
+- 帧：`[2B metadata 长度][2B session id][1B status][1B option][New 帧再跟 1B network + 地址(端口在前)]`
+  `[option 带 Data 时再跟 2B 数据长度 + 数据]`；流式子连接按 8KB 切帧，UDP 子连接每帧都带目标地址。
+- `status`：`1`=New `2`=Keep `3`=End `4`=KeepAlive；`option`：bit0=Data bit1=Error。
+- 池：`max-connections` 条底层连接，每条最多 `max-streams` 条子连接；满了就退而求其次用最闲的那条（宁可挤，不失败）。
+- 实机（本地 xray vmess-tcp 18465，`mux: {enabled: true, max-connections: 4, max-streams: 8}`）：
+  单条 **204 / 0.26s**；并发 8 条全 **204（0.17–0.24s）**；1MB 下载 **200 / 1.85s**；
+  **10 条子连接只用了 1 条底层 VMess 连接**。UDP 走 mux 子连接：`-udp-probe` → **RTT 9ms、61 字节、ID 匹配、答案 2 条、rcode=0**。
+
+### xhttp obfs padding + 上行数据放 header/cookie
+
+服务端**对每个请求都校验 padding**（`hub.go`：`ExtractXPaddingFromRequest` + `IsPaddingValid`，不过直接 400），
+所以这是强验证：客户端算错长度就一定 400。
+
+- `tokenish` 查的是 **HPACK Huffman 编码后的字节数**（±2 容差），客户端必须用 `hpack.HuffmanEncodeLength` 自己算；
+  默认 / `repeat-x` 查字符数。
+- 放置位置：cookie(key) → header（`x-padding-placement=header` 取原值，否则当 URL 解析取 query key）→ URL query。
+- 上行数据 header/cookie：payload `base64(RawURL)` 后按 `uplink-chunk-size` 切片，header 键名 `{key}-{i}`、
+  cookie 键名 `{key}_{i}`，从 0 连续编号；默认切片范围 header 3000-4000、cookie 2048-3072（低于 64 抬到 64）。
+- 实机（两个变体都通过）：tokenish + queryInHeader + header 数据 **204 / 0.31s、200 / 0.44s**；
+  repeat-x + cookie padding + cookie 数据 **204 / 0.25s、200 / 0.48s**。
+- 踩坑：第一次实机全失败（0.75s 秒失败）不是 pv 的问题——**服务端配置写错了**：
+  `xPaddingBytes` / `uplinkChunkSize` 必须写成字符串区间 `"100-1000"`，写成 `{"from":100,"to":1000}` 时
+  xray 直接 `Failed to start: Invalid integer range`（服务端根本没起来）。
+
+### xhttp XMUX（`reuse-settings` / `xmux`）
+
+单测 8 个全过（并发上限 / 连接数上限 / 请求数用尽 / 复用次数到顶 / 寿命到期 / 有流在用时不能回收 / randRange 边界）。
+实机（本地 xray xhttp 18462，8 条并发 curl，统计传输层真实拨号次数）：
+
+| 配置 | 传输层连接数 | 结果 |
+|---|---|---|
+| 不启用 XMUX | **8** | 8 条全 204（0.24–0.43s） |
+| `max-connections: 1, max-concurrency: 16`（packet-up） | **1** | 8 条全 204（0.22–0.28s），复用 7 次 |
+| `max-connections: 1, max-concurrency: 16`（stream-one） | **1** | 8 条全 204（0.15–0.20s），复用 7 次 |
+| `max-connections: 4, max-concurrency: 4` | **4** | 8 条全 204（0.22–0.28s），新建 4 + 复用 4 |
+| `max-connections: 8, max-concurrency: 1` | **8** | 8 条全 204，**复用 0**（正确拒绝多路复用） |
+
+验收口径说明：服务端侧的 `xmux` 配置对客户端行为没有强制约束，所以只能验"复用后仍连通 + 连接数确实下降"。
+
+### xhttp h3（QUIC 承载）
+
+本地 xray xhttp inbound 开 `tlsSettings.alpn: ["h3"]`（18468 packet-up / 18469 stream-one）：
+
+| 组合 | 结果 |
+|---|---|
+| VLESS + xhttp h3 `packet-up` | gstatic **204 / 0.30s**、**0.25s**（第二条连接），1MB 下载 **200 / 2.15s / 1000000 字节** |
+| VLESS + xhttp h3 `stream-one` | gstatic **204 / 0.21s** |
+
+踩坑：`www.google.com` 在这台机器上**直连就不通**（`curl` 直连 12s 超时），走 TCP xhttp 与走 h3 都是 15s 超时——
+不是 h3 的问题，验证时别把它当成失败信号。
+
+### TUIC 0-RTT
+
+见 §4.12 的 TUIC 段：`reduce-rtt` / `zero-rtt-handshake` 走 `DialEarly` + 共享会话缓存，单测 8 个全过。
+**没有真实 TUIC 服务端可验**（本机无 mihomo 可执行文件、订阅 0 个 TUIC 节点）。
+
+---
+## 5. 运行
+
+```powershell
+# 统计（不监听端口）
+.\bin\pv-core.exe -f <profile.yaml> -stats
+
+# 带 geosite.dat 的统计（默认会在配置目录/当前目录自动找 geoip.dat、geosite.dat）
+.\bin\pv-core.exe -f <profile.yaml> -geosite .\geosite.dat -stats
+
+# 探测单个节点 / 全量排名
+.\bin\pv-core.exe -f <profile.yaml> -probe "节点名" -debug
+.\bin\pv-core.exe -f <profile.yaml> -probe-all -probe-conc 4 -probe-timeout 12s
+
+# 只测某个节点的 UDP 通道（发一个 DNS 查询，不经过入站）
+.\bin\pv-core.exe -f <profile.yaml> -udp-probe "节点名" -udp-target 1.1.1.1:53
+
+# 正常启动（默认就会监听配置文件变化，改完 2 秒内自动生效）
+.\bin\pv-core.exe -f <profile.yaml> -mixed 7890 -api 127.0.0.1:9090 -secret <token>
+
+# 关掉文件监听（只保留 PUT /configs 手动重载）
+.\bin\pv-core.exe -f <profile.yaml> -mixed 7890 -watch=false
+
+# 规则匹配基准
+.\bin\pv-core.exe -f <profile.yaml> -bench -bench-n 300000
+```
+
+编译（本机 Go 不在 PATH）：
+
+```powershell
+$env:GOPROXY='https://goproxy.cn,direct'; $env:GOSUMDB='off'; $env:GOTOOLCHAIN='local'
+C:\Go\bin\go.exe build -trimpath -ldflags "-s -w" -o bin\pv-core.exe .\cmd\pv-core
+```
+
+调试开关：`-debug` 打印拨号各阶段（TCP / REALITY / TLS / WS / 响应头）；
+环境变量 `PV_VISION_RAW=1` 跳过 Vision 封装直接发裸流，用于排查"服务端是否认 Vision"。
+
+---
+
+## 6. 仍未做
+
+| 缺口 | 影响 | 优先级 |
+|---|---|---|
+| 服务安装/客流验证 | 本机无管理员权限，`-install` 未实测 | P1 |
+| UVF / ECH | 订阅里 0 条，未实现 | P2 |
+| TUIC 的真实服务端验收 | 代码 + 自测完成（含 0-RTT），但本机无 mihomo 可执行文件、订阅 0 个 TUIC 节点（见 §4.12） | P2 |
+| TUIC 的 `congestion-controller` | quic-go v0.66 无公开插拔点，不换 fork 做不了；写了会告警不生效（见 §4.12） | P3 |
+| VMess mux 的 smux / h2mux / yamux | 只实现 Xray 的 MUX.Cool；其它协议会告警并退回不启用（见 §4.13） | P3 |
+| xhttp h3 + REALITY | h3 走 QUIC，REALITY 依赖 TCP TLS 指纹，构造时明确报错（见 §4.12） | P3 |
+| h2 传输的真实服务端验收 | xray 本版已删 `http` 传输，只有单测（见 §4.12） | P3 |
+| rule-provider 的 `mrs` 格式的 classical 变体 | 读取时报错；mihomo 本身也生成不了这种文件（见 §18.5） | P3 |
+| PROVIDER 的 `override` / 自带 health-check | 只做了 filter/exclude-filter；`udp: true` 之类覆盖未实现 | P3 |
+| 热重载不重建 provider **集合** | 改了 `proxy-providers`/`rule-providers` 的 URL 或增删 provider 需重启内核；内容刷新（定时/手动）正常 | P3 |
+| PROCESS-NAME 的 PID→进程名反查 | 规则能编译，运行时不命中（本机订阅 0 条） | P2 |
+| REJECT 的 RST 要 2 秒才让客户端感知 | 被规则拒绝的连接返回慢（功能正确），见 §4.8 遗留 | P2 |
+
+已完成：VLESS+REALITY(+Vision)、SS、Hysteria2、Trojan、VMess(AEAD)、UDP/XUDP、Mixed 入站、
+规则引擎（9263 条含 GEOIP 全展开）、健康检查、热重载、订阅解析（YAML / 裸链接 / base64 / URL）、
+Windows 服务化、**WinTun 全局接管（`/1` 拆分 + DNS 缓存/兜底 + 崩溃自愈）**、
+**proxy-providers（下载/缓存/注入/`use` 展开）**、**GEOSITE + rule-providers（含 geosite.dat）**、
+**换网自愈（出口网卡变化重绑 + 路由补回）**、**SOCKS5 / HTTP 出站（含 UDP ASSOCIATE 与认证，见 §4.11）**、
+**Trojan UDP / TUIC v5 / gRPC / h2 / XHTTP 传输（见 §4.12）**、
+**VMess UDP + MUX.Cool / xhttp XMUX + h3 + obfs padding + header-cookie 上行数据 / TUIC 0-RTT（见 §4.13）**。
+
+TUN 下的 fake-ip 已完成（见 §4.8）：538 条 `DOMAIN` + 8485 条 `DOMAIN-SUFFIX` 现在在 TUN 路径上也生效，
+TUN 与 Mixed 共用同一套规则精度。
+
+---
+
+## 7. 工程结构
+
+```
+pv/
+├─ cmd/pv-core/     main.go（-stats/-bench/-probe/-tun/-tun-check/-debug/-watch/-geoip/-geosite） probe.go udpprobe.go watch.go(热重载)
+├─ cmd/pv-svc/      服务化：守护内核子进程 + 系统代理生命周期
+├─ internal/
+│  ├─ config/       model.go parse.go        配置模型与容错解析（含 proxy-groups 的 use/include-all/filter）
+│  ├─ sub/          sub.go uri.go            订阅嗅探 + 分享链接解析（合成分组与 MATCH）
+│  ├─ provider/     provider.go expand.go rules.go sources.go    proxy-providers 下载/缓存/注入 + rule-providers + 两个 Sources
+│  ├─ rule/         parse.go engine.go trie.go geo.go geosite.go set.go   规则解析、倒排索引、域名 trie、geoip/geosite.dat 索引、GEOSITE/RULE-SET 集合
+│  ├─ outbound/     lease.go outbound.go udp.go ss.go vless.go vless_udp.go(XUDP) tlslayer.go vision.go peelconn.go ws.go hysteria2.go hysteria2_udp.go trojan.go trojan_udp.go tuic.go vmess.go vmess_udp.go vmess_mux.go(MUX.Cool) h2layer.go xhttp.go(XMUX/h3/obfs) socks5.go httpout.go
+│  ├─ sysproxy/     Windows 系统代理（注册表 + wininet 广播 + 用户令牌 impersonation）
+│  ├─ inbound/      mixed.go udp.go           单端口 Mixed（SOCKS5 + HTTP + UDP ASSOCIATE）
+│  ├─ tun/          tun_windows.go tun_other.go dns.go fakeip.go netmon_windows.go  WinTun + gVisor netstack + DNS + 假 IP + 换网自愈
+│  ├─ router/       router.go health.go tunbridge.go    分组/模式路由 + 快照热重载 + 健康检查 + TUN 与规则引擎的桥
+│  ├─ api/          api.go                   mihomo 兼容控制面（含 /providers/proxies、/providers/rules）
+│  └─ netx/         netx.go idle.go netx_test.go idle_test.go bind_windows.go bind_other.go
+│                   缓冲池、双向拷贝、半关闭宽限期看门狗、连接空闲超时；网卡绑定（IP_UNICAST_IF）、绑定型 Resolver、Resolve
+└─ bin/            pv-core.exe pv-svc.exe pv-xraycfg.exe wintun.dll
+```
+
+## 8. 本轮体检与修复（2026-12-10）
+
+体检基线：`go build ./...` / `go vet ./...` 干净、8 包单测全过、`staticcheck` 13 条（多为死字段）。
+按"Clash/xray 能连上的节点 pv 也必须能连上"的口径，逐项修完 P0×3、P1×6，staticcheck 13 → 0。
+
+### P0（全部实机复现过，均已修 + 回归）
+
+| # | 问题 | 根因 | 修复 | 验收 |
+|---|------|------|------|------|
+| 1 | VLESS+TLS+Vision（非 REALITY）上下行都断流 | `vless.go` 把 XTLS splice 绑死在 REALITY；`vision.go` 的 32 块兜底无条件发 Direct | splice 改成"tcp 且（REALITY 或 TLS）"；兜底只在 `splice && raw!=nil && 内层 TLS1.3 已确认` 时发 Direct，否则发 `vCmdEnd` | 非 REALITY：1MB 下载 **1,000,000 字节 / 0.03s**（修前 1064 字节卡死）、5MB 上传 **ok 5242880**（修前 0.52s 断 / exit 56）；REALITY 对照 1,000,000 / 1.47s、ok 5242880，无回归 |
+| 2 | 空 proxy-group 让整个进程崩（exit 2） | `health.go` 的 `logRound` 里 `g.Members[0]` 左边先求值 | 遍历时先 `len(g.Members)==0 → continue` | `audit/empty-group2.yaml` 跑满 10s 存活，健康检查第一轮正常打日志（修前 1.2s 就 panic） |
+| 3 | AND/OR/NOT 子表达式里的 GEOIP/GEOSITE/RULE-SET 恒为 false | `evalEntry` 是包级函数，拿不到 Engine 上的 geo 库与 rule-set，switch 里没这三种 Kind | 编译期 `resolveSub()` 把子表达式的 GEOIP 建成 `radixTrie`、GEOSITE/RULE-SET 预编译成 `setMatcher`；`evalEntry` 补两个 case；解析失败与 `IP-SUFFIX`/`SUB-RULE` 计入 `unsupported` | 新增 `internal/rule/complex_sub_test.go` 4 个回归测试全过；临时禁用 GEOIP case 验证过测试能抓到旧行为 |
+
+### P1
+
+| # | 问题 | 修复 |
+|---|------|------|
+| 4 | UDP 会话死了不重建（`WriteTo` 报错或 `readLoop` 退出后不摘除会话 → UDP 静默不通到客户端重连） | `inbound/udp.go` 的池改成 `map[string]*pooledUDP` + 自增 id；读出错/写失败都 `evict/fail`（只有 id 仍匹配才摘除，避免误杀新会话） |
+| 5 | TUN 退出与换网自愈竞态（`Close()` 关 done 后立刻删路由，自愈循环可能正在 `repairRoutes` 里跑 netsh，事后把 `/1` 加回来 → 残留路由指向死网卡 = 断网） | 新增 `routeMu` + `closing` + `wg`：路由增删全部串行；`Close()` 先置 `closing`、再 `wg.Wait()` 等自愈循环退出、最后才删路由；`repairRoutes`/`refreshPhysical` 拿到锁后看到 `closing` 直接放弃；`runCmd` 加 15s 超时（netsh 挂住会拖死 Close） |
+| 6 | TUN TCP 无空闲超时（`cfg.Timeout` 只给 UDP，TCP 侧 `SetDeadline(time.Time{})` 清掉超时，僵尸连接吃满 `MaxTCP=2048`） | 新增 `netx.WithIdle`（每 `idle/4` 刷新一次 deadline，透传 `CloseWrite`）；`handleTCP` 只包 TUN 侧，超时后 `Bidirectional` 返回、两边一起关；TCP 空闲值夹在 [2 分钟, 30 分钟] |
+| 7 | TUN DNS 缓存/单飞应答不重写 transaction ID + 等待者超时短于 leader 预算 | 新增 `withTxID`（拷贝后改写前 2 字节，绝不就地改共享缓存）；等待者上限改成 `dnsForwardTTL+dnsDirectTTL+1s`（3.5s → 5.5s）；`dnsCache.finish` 改成单临界区（消除"既无缓存也无 inflight"的窗口）；`initDNS` 改 `sync.Once` |
+| 8 | XHTTP 连接池没有 Close（热重载/退出泄漏 TCP + QUIC transport + UDP socket） | 新增 `xhttpPool.Close()` / `XHTTP.Close()`，`VLESS.Close()` 与 `VMess.Close()` 转调 |
+| 9 | 下行流量恒为 0 | `mixed.go` 的 `tunnel` 改成返回 `(up, down, err)`，明文 HTTP 分支加 `countWriter`/`countReadCloser`；TUN 侧 `handleTCP`/`handleUDP` 计入 `t.up/t.down`，`main.go` 用 `trafficSrc` 汇总 Mixed + TUN |
+
+### 验证时新抓到的 bug（比原清单更要紧）
+
+`netx.Bidirectional` 的 **up/down 整体反了**：`Copy` 的签名是 `(dst, src)`，`Copy(a, b)` 其实是 b→a（下行），却被标成上行。
+结果：API `/traffic` 的"上行"显示的是下载量。修前实测 `{"up":51072305,"down":5251906}`（1MB 下载 + 5MB 上传），
+修后 `{"up":5251270,"down":1003861}`。已加 `TestBidirectionalDirections` 锁死方向。
+
+### 回归结果
+
+- `go build ./...` / `go vet ./...` / `staticcheck ./...` 全绿（staticcheck 13 → 0）
+- 8 包单测全过；新增回归：规则子表达式 ×4、netx 空闲超时 ×3 + 方向 ×1、TUN DNS 缓存/ID ×4
+- 真实订阅（某订阅 64 节点）`-probe-all`：**37/64**，与修前基线一致（26 reality + 11 hy2；26 条 ws 全部 RST、xray 基线同样 RST，不是 pv 的锅）
+- **TUN 相关四项（5/6/7/9 的 TUN 侧）只做了编译 + 单测验证，没有实机起 TUN**（硬约束：不能把网搞断，且本机 Clash Verge Rev 的 TUN 常驻）
+
+### 仍未做（P2，功能缺口而非 bug）
+
+`tun:`/`dns:`/`hosts:`/`sniffer:`/`listeners:` 配置段被静默忽略；不支持 `dialer-proxy`；缺 anytls/wireguard/snell/ssh；
+订阅链接丢 grpc 的 `serviceName`、xhttp 的 `mode`/`path`/`extra`、`alpn`、ss 的 `plugin`（URI 订阅里的 grpc/xhttp 节点基本连不上）；
+`DST-PORT` 不支持范围、`IP-SUFFIX`/`SUB-RULE` 未实现；`router.resolve` 对未知节点名静默回落 DIRECT；
+keyword/regex 全量线性扫描且 regex 不 break、`/rules` 每次请求重新解析全部规则；
+`hy2MaxDatagram=1100` 偏保守、`hy2UDP.Close()` 后 readLoop 最多再活 60s、`tuic.go` 用 `context.Background()` 开流无超时。
+
+> 其中 `dialer-proxy`、订阅链接参数、`DST-PORT` 范围、ss `plugin` 四项已在同日第 9 节补齐。
+
+## 9. 同日补齐：P2 功能缺口（2026-12-10 晚）
+
+第 8 节 "仍未做" 里按"订阅里一出现就必然连不上"排序，补了四块。全部代码 + 单测落地，
+`go build ./...` / `go vet ./...` / `staticcheck ./...` 全绿，9 包单测全过，真实订阅 `-probe-all` 仍为 **37/64**（与基线一致）。
+
+### 9.1 DST-PORT / SRC-PORT 范围
+
+语义对齐 mihomo `rules/common/port.go`（`utils.NewUnsignedRanges[uint16]`）：多段用 `/` 分隔，每段 `N` 或 `A-B`，
+上限 28 段，空串 / `*` 表示全通。mihomo 的 `newIntRanges` 会把 `,` 也替换成 `/`（为兼容 YAML 数组写法），
+但规则行本身用逗号分隔字段，所以 pv **只认 `/`**。
+
+- `rule/parse.go`：`ports []portRange` 替换原 `port uint16`，新增 `portRange{lo,hi}` / `has()` / `parsePortRanges` / `parsePortRange`；越界、起点大于终点、非数字都报错并计入 `PARSE-ERROR`
+- `rule/engine.go`：新增 `portRule{lo,hi,idx}` 与 `dstPortRanges` / `srcPortRanges`；单端口仍进哈希表（O(1) 快路径不变），范围进切片；`CompileWithSources` 末尾按 `Idx` 升序 `sort.Slice`，保证 `Match` 里 `break` 即最小下标；`evalEntry` 改为遍历 `en.ports`（AND/OR/NOT 子表达式同样生效）
+- 测试：`internal/rule/port_range_test.go` 5 个（Parse / Match / SrcPort / 子表达式 / 非法计数），含 `Match` 与 `MatchLinear` 交叉校验
+
+### 9.2 订阅链接参数（grpc / xhttp / alpn / ss plugin）
+
+| 缺口 | 修复 |
+|------|------|
+| `fillTransport` 只认 ws，grpc/xhttp 节点连不上 | 改成按 network 分支：grpc 取 `serviceName`/`service-name`/`path` + `grpc-user-agent`；h2 取 `host`/`path`；xhttp 取 `mode`/`path`/`host`/`alpn`/`extra`；其余走 ws 分支并读节点级 `alpn`。**返回 error**：`extra` 是非法 JSON 时报错丢节点，不静默用默认值填充 |
+| SIP003 plugin 值靠裸分号分段，Go 1.17+ 的 `url.ParseQuery` 会整对丢弃 | 新增 `queryOf`：先把裸 `;` 转义成 `%3B` 再解析 |
+| xhttp `extra` 无处可查 | 按 Xray `xhttpSettings` 规范自行实现 `applyXHTTPExtra`（camelCase / kebab / snake 归一化后映射到 `XHTTPOpts`，含 `xmux` / `reuse-settings` → `parseXMux`）。mihomo 的 `adapter` 里没有分享链接解析器（grep `extra`/`serviceName` 只命中 `MarshalJSON` 的延迟历史字段），所以没有可抄的现成语义 |
+| `parseSS` 在 `?` 处截断，plugin 参数全丢 | 改为切出 query 后取 `plugin`；新增 `parseSIP003`（`obfs-local`/`simple-obfs` 归一成 `obfs`，裸开关记 `"true"`） |
+| vmess 分享链接缺 grpc/h2/xhttp/ALPN | `parseVMess` 补齐（grpc 的 `serviceName` 取 `path`） |
+| 节点级 `alpn` 不生效 | `tlslayer.go` 新增 `alpnOr(cfg, def)`；VLESS / VMess / Trojan 改用 `handshakeTLSALPN`（grpc/h2 默认 `h2`，其它默认 `http/1.1`，节点显式 `alpn` 优先）；`xhttp.go` 的 `newXHTTP` 用 `p.ALPN` 兜底 |
+| YAML 侧没有这几个字段 | `config.Proxy` 新增 `ALPN` / `DialerProxy` / `Plugin` / `PluginOpts`；`parseProxy` 读取 `alpn` / `dialer-proxy` / `plugin` / `plugin-opts`（`strMap` 容忍 bool / 数字） |
+
+测试：`internal/sub/uri_test.go` 6 个 + `config/parse_test.go` 的 `TestParseAlpnPluginDialerProxy`。
+
+### 9.3 dialer-proxy（前跳 / 落地分离）
+
+- 出站侧：新建 `internal/outbound/dialer.go`（`DialFunc` / `dialerAware` / `SetDialer` / `dialOverride`），VLESS / VMess / Trojan / XHTTP / SS / SOCKS5 / HTTP 全部嵌入并把**唯一 TCP 拨号点**改成 `x.dial(ctx, &x.dialer, "tcp", ...)`；VLESS / VMess 另写显式 `SetDialer` 转发给自管连接池的 `xhttp`；`dialQUIC` 在已设 dialer 时明确报错（QUIC 走 UDP，套不了 TCP 拨号）
+- 路由侧：新建 `internal/router/dialerproxy.go`，构建期 `wireDialerProxies()` + 静态 `checkDialerCycle()`（自引用报错、链长 >64 报错）；`resolveHop` **严格**（节点或分组才返回，找不到报错、空组报错、嵌套 >32 报错）—— 与热路径 `Snapshot.resolve` 的"静默回落 DIRECT"刻意不同；运行时把深度写进 ctx，超过 `maxDialerDepth = 8` 报错，兜住"A → 组 G（成员含 A）"这种静态查不到的动态环
+- 失败降级：节点本身是 `*Unsupported` 则跳过（保留原失败原因），否则只降级该节点并记 `Stats.Warnings`
+- **下一跳不额外持租约 / 引用**：外层连接的租约已覆盖同一快照的生命周期，再包一层 `leasedConn` 只会丢掉 `CloseWrite` / `ReadFrom`
+- 测试：`internal/router/dialerproxy_test.go` 8 个，含用假 HTTP 代理当跳板验证 `CONNECT 10.0.0.1:1234` 真的发到下一跳、未知下一跳降级、空组降级、A↔B 成环、自引用、动态环深度上限、QUIC 出站不支持、未配置时不受影响
+
+### 9.4 ss plugin 传输（SIP003）
+
+新建 `internal/outbound/ssplugin.go`，线格式对照 mihomo `transport/simple-obfs/{http,tls,http_server,tls_server}.go` 与 `transport/v2ray-plugin/websocket.go`：
+
+| 插件 | 支持 | 说明 |
+|------|------|------|
+| `obfs` / `obfs-local` / `simple-obfs` | http、tls | http：首写把载荷当作伪造 GET 的 body（带 `Upgrade`/`Connection`/`Sec-WebSocket-Key`），首读用同一个 `bufio.Reader` 剥掉 101 响应头；tls：首写把载荷塞进伪造 ClientHello 的 session ticket 扩展（服务端丢 140 字节后读 2 字节长度），之后每 16KB 一条 `0x17 0x03 0x03 + len` 记录，读方向首次丢 105 字节、之后每条丢 3 字节再读长度（空记录 `continue`，不返回 `(0, nil)`）。`makeObfsClientHello` 按 `makeClientHelloMsg` 的字节布局重写 |
+| `v2ray-plugin` / `v2ray_plugin` | websocket（可选 tls） | TLS 走 `handshakeTLSALPN(..., []string{"http/1.1"})`，再复用 `dialWSOver` |
+| `shadow-tls` / `restls` / 未知插件 | **构造期报错** | 按裸 ss 拨号必然连不上，而且从错误里看不出原因，比直接报错更难排查 |
+| `v2ray-plugin` 的 `mux` / `quic` | **构造期报错** | mux 需要会话分帧（mihomo `mux.go` 约 170 行），本轮不做 |
+
+选项键两套都认：SIP003 的 `obfs`/`obfs-host` 与 mihomo YAML 的 `mode`/`host`（大小写不敏感）。
+`NewSS` 保留 4 参签名转调 `NewSSPlugin`，`SS.Dial` 在拨号成功后套插件层。
+
+测试 `internal/outbound/ssplugin_test.go` 6 个，全部用**自造的对端服务端**做真实往返（不是只验构造）：
+http / tls 两种 obfs 的首写首读格式（服务端侧按 simple-obfs 的解析偏移实现，客户端字节布局对不上就会错位挂掉）、
+200KB 大载荷跨多条 TLS 记录、v2ray-plugin 的 WS 路径与升级、11 组参数校验、未实现插件必须冒到出站构造阶段。
+
+### 9.5 本轮回归
+
+- `go build ./...` / `go vet ./...` / `staticcheck ./...` 全绿
+- 9 包单测全过（config / sub / outbound / provider / router / rule / netx / inbound / tun）
+- 真实订阅（某订阅 64 节点）`-probe-all`（conc 16 / 8s）：**37/64**，与第 8 节基线一致（26 条 ws 全部 RST + 1 条 EOF，与 xray 基线相同）
+- 三个 exe 于 18:10 重建
+- **无法实机验收的部分**：订阅 64 节点只有 vless（reality+vision / ws+tls）与 hysteria2，
+  没有 tuic / vmess / trojan / xhttp / grpc / ss-plugin / dialer-proxy，
+  所以本轮新增能力只能靠单测 + 本地自造服务端验收，没有真实节点背书
+- 已知边界：v2ray-plugin 的 `headers`、ss 的 UDP 通道 —— **已在第 10 节补齐**
+
+## 10. 同日第三批：换 quic-go fork + v2ray-plugin headers + ss UDP（2026-12-10 晚）
+
+### 10.1 换 metacubex/quic-go fork，接上 `congestion-controller`
+
+上游 `quic-go v0.66.0` 的拥塞控制没有任何公开插拔点（`NewCubicSender` 在 `internal/congestion`，pv 不可 import），
+所以换 fork：`github.com/metacubex/quic-go v0.61.1-0.20260727080200-2548683b76f4`（**MIT**，依赖替换干净）。
+`gvisor`、`x/crypto v0.60.0`、`x/net v0.63.0`、`x/sys v0.51.0` 版本全部不动（升级 gvisor 必炸，已验证）。
+
+fork 与上游的实质差异：quic 根包与 `http3` 用的是 `github.com/metacubex/tls` 与 `github.com/metacubex/http`，
+**不是** `crypto/tls` / `net/http`。因此：
+
+- 5 个文件改 import：`hysteria2.go` / `hysteria2_udp.go` / `tuic.go` / `tuic_test.go` / `xhttp.go`
+- hy2 的 HTTP 认证改用 `mhttp.Client` / `mhttp.NewRequestWithContext`
+- xhttp 的 h3 分支新增 `internal/outbound/h3adapter.go`：`h3Transport` 把 fork 的 `*http3.Transport` 适配成 `net/http.RoundTripper`，
+  在边界做 Request / Response 的字段级转换，并透传 `Close` / `CloseIdleConnections`
+- `tuic_test.go` 新增 `selfSignedTLSQuic`（把标准库那套自签证书搬到 metacubex/tls 的 Config）
+
+接线：`internal/outbound/congestion.go` 的 `applyCongestion(conn *quic.Conn, tag, cc, cwnd, profile)`；
+tuic 与 hy2 建连后各调一次。`congestion-controller` / `cwnd` / `bbr-profile` 三个 YAML 键在
+`config.Hysteria2Opts` 与 `config.TUICOpts` 上都读得到，语义与 mihomo 一致：
+
+| `congestion-controller` | 装上的 sender |
+|---|---|
+| 空 | tuic：什么都不做（fork 默认即 cubic）；**hy2：默认 `bbr`**（对齐 mihomo 无条件的 `SetBBRCongestion`） |
+| `cubic` | v1 `NewCubicSender(size, false)` |
+| `new_reno` / `reno` | v1 `NewCubicSender(size, true)` |
+| `bbr_meta_v1` | v1 `NewBBRSender(size, cwnd × 1280, 10000 × 1280)` |
+| `bbr` / `bbr_meta_v2` | v2 `NewBbrSender(size, cwnd, profile)`（`cwnd` 单位是**包**） |
+| 其它值 | 告警，按默认 cubic 跑 |
+
+`cwnd ≤ 0` 按 mihomo 的默认值 32 兜底；`bbr-profile` 为空或认不出时，v2 自己落回默认参数
+（`configForProfile` 的 default 分支），不会 panic。
+
+**sender 实现已补齐**：fork 的 `congestion` 包只有 `interface.go`（接口 + 常量），没有 sender 构造器，
+所以把 mihomo 的 `transport/tuic/congestion`（v1，cubic / bbr v1）与 `transport/tuic/congestion_v2`（v2，bbr v2 / brutal）
+整包搬进 `internal/congestion` 与 `internal/congestionv2`（声明见仓库根 `NOTICE.md`）：
+
+- 这两个包**不 import mihomo 任何东西**，只依赖 `github.com/metacubex/quic-go`（MIT）、`metacubex/randv2`、
+  `golang.org/x/exp/constraints` 与标准库 —— 所以是逐字节搬运，只改了包路径 / 包名，
+  并删掉 `minmax_go120.go`（pv 要求 Go ≥ 1.27，`//go:build !go1.21` 的分支永远不会编译）
+- **许可证**：这两个包按 **GPL-3.0** 进入 pv（更上游是 Google quiche / Apache-2.0）。
+  分发含这两个包的 pv 二进制需遵守 GPL-3.0 的传染性要求（最典型：必须提供完整对应源码），声明写在 `NOTICE.md`
+- 两个包各带一份 `staticcheck.conf`，只关掉 `U1000` / `S1008` / `S1023` / `S1019` / `ST*`：
+  上游保留的死字段与 quiche 风格命名不改，pv 自己的代码仍按默认检查集全量过
+- `go mod tidy` 把 `github.com/metacubex/randv2 v0.2.0` 与 `golang.org/x/exp` 从 indirect 提成了直接依赖
+
+测试：`internal/outbound/congestion_test.go` 的 `TestApplyCongestionVariants` 在**真实 QUIC 连接**上把 9 种取值
+（空 / cubic / new_reno / reno / bbr / bbr+cwnd=64+aggressive / bbr_meta_v1 / bbr_meta_v2+conservative / 未知值）
+各装一遍并跑完 256KB 回声 —— sender 类型对不上或实现里有 panic，只有跑流量时才会暴露，光验构造不够。
+
+### 10.2 v2ray-plugin 的 `headers`
+
+先核实事实：v2ray-plugin 上游 `main.go` 的 SIP003 选项只有 `mode` / `password` / `mux` / `tls` / `host` / `path` / `cert` / `certRaw` / `key` /
+`loglevel` / `disableAccessLog` / `server` / `localAddr` / `localPort` / `remoteAddr` / `remotePort` / `fastOpen` / `__android_vpn` / `fwmark`，
+**没有 `headers`**，WS 只带一个硬编码的 `Host` 头；mihomo 解析 ss 分享链接时也只映射 mode / host / path / tls。
+所以 **URI 侧没有 headers 可解析**，`plugin-opts.headers` 是 mihomo 的 YAML 扩展
+（`transport/v2ray-plugin/websocket.go` 的 `Option.Headers map[string]string`，其中 `Host` 还会覆盖 TLS ServerName）。
+
+- `config.Proxy` 新增 `PluginHeaders map[string]string`；`parse.go` 新增 `pluginOpts`（拍平 plugin-opts 但**跳过 headers**，否则会被 `fmt.Sprint` 拍成 `map[k:v]` 垃圾值）与 `pluginHeaders`（支持 `map[string]any`，也容忍 `"K: V"` / `"K=V"` 的列表形式，无分隔符的条目丢弃）
+- `NewSSPlugin(tag, server, cipher, password, plugin, opts, headers)`；`NewSS` 保持 4 参转调
+- `ssplugin.go`：`newSSPlugin(name, opts, server, port, headers)` / `newV2rayPlugin(opts, server, headers)`；`wrap` 里 `headers.Host` **同时**覆盖 WS Host 头与 TLS SNI；新增 `headerValue`（大小写不敏感）与 `wsExtraHeaders`（跳过 `Host` / `Upgrade` / `Connection` / `sec-websocket-*` —— 后三类 gorilla 明确拒绝，带上会直接 `websocket: duplicate header not allowed` 握手失败）
+- `trojan.go` 新增 `dialWSOverHeaders(ctx, conn, hostHeader, sni, path, extra)`，原 `dialWSOver` 委托给它（extra 头用 `Set` 覆盖默认 User-Agent）
+
+测试：`TestV2rayPluginRoundTrip` 扩成同时断言路径 `/pvws`、自定义头 `X-Pv-Test: pv`、`headers.Host` 覆盖，
+并**故意**塞一个会被过滤的 `Connection: Upgrade` 验证不会握手失败；config 包新增 `TestParsePluginHeadersListForm`。
+
+### 10.3 ss 的 UDP 通道
+
+ss 的 UDP 与 TCP 完全不是一套封装 —— 每个数据报自成一体，一次 AEAD 就封完：
+
+```
+发送：salt(keyLen) + AEAD(nonce = 全 0, 地址头 + 载荷)
+接收：salt(keyLen) + 密文 → 明文 = 地址头 + 载荷
+```
+
+三个必须注意的点（对照 shadowsocks-rust / mihomo 的 ss UDP）：
+
+1. **每个包都用新的随机 salt**，nonce 恒为全 0（一个包只封一次，不像 TCP 那样逐片递增）；
+2. 没有 2 字节长度前缀、**也不分片** —— 载荷必须整个塞进一个数据报，超 65507 只能报错；
+3. SIP003 插件只作用于 TCP，UDP 永远直连 ss 服务端（插件层在这里被忽略）。
+
+实现 `internal/outbound/ss_udp.go`：
+
+- `SS.OpenUDP`：用 `netx.ListenUDP()` 绑物理网卡、`netx.Resolve` 解析服务端域名（TUN 下系统解析器会自环）；
+  **已设 dialer-proxy 时明确报错** —— UDP 套不了 TCP 跳板，静默直连会把真实出口 IP 漏出去
+- `ssUDP.WriteTo` / `ReadFrom` / `SetReadDeadline` / `Close`；地址头复用 `addrHeader`，回包地址解析复用 `readTrojanAddr`（同为 SOCKS5 风格）；
+  只认服务端回来的包，解不开的包直接丢（可能是上一条会话的残留或噪声）；读缓冲按会话复用
+
+测试 `internal/outbound/ss_udp_test.go` 5 个，全部用**自造的 ss UDP 服务端**做真实往返：
+小包 / 域名目标 1200B / 9KB 大包、断言每包 salt 必须不同、带 obfs 插件时 UDP 仍是裸 ss（顺带覆盖 chacha20-ietf-poly1305）、
+dialer-proxy 下必须报错。
+
+### 10.4 本轮回归
+
+- `go build ./...` / `go vet ./...` / `staticcheck ./...` 全绿
+- 9 包单测全过（config / sub / outbound / provider / router / rule / netx / inbound / tun）
+- 真实订阅（某订阅 64 节点）`-probe-all`（conc 16 / 8s）：**38/64**（26 条 reality + 12 条 hy2 全通；26 条 ws+tls 全部 RST，与 xray 基线相同）。
+  第 8 / 9 节基线是 37/64，本轮 +1 属网络波动，无回退
+- 三个 exe 于 18:40 重建
+- **仍无法实机验收**：订阅 64 节点只有 vless（reality+vision / ws+tls）与 hysteria2，没有 tuic / ss / v2ray-plugin / dialer-proxy，
+  所以本轮三项新增能力只有单测 + 本地自造服务端背书
+
+### 10.5 补 sender 之后的回归（同日 18:53）
+
+- `go build ./...` / `go vet ./...` / `staticcheck ./...` 全绿（staticcheck 0 条输出）
+- 9 包单测全过（config / sub / outbound / provider / router / rule / netx / inbound / tun）
+- 真实订阅 `-probe-all`（conc 16 / 8s）连跑两次：**35/64** 与 **37/64**
+  - 26 条 ws+tls 全部 RST（与 xray 基线相同，没有变化）
+  - 12 条 hy2 **全部通** —— 默认从 fork 的 cubic 换成 bbr v2 之后没有回退，这是本轮唯一能实机验证的改动
+  - reality 出现 1～3 条 `TLS 握手失败: context deadline exceeded`（🇯🇵JP-06 两次都失败）。
+    这条路径与本次改动无关：拥塞控制只在 tuic / hy2 的 QUIC 连接上生效，vless+reality 走的是 TCP + TLS。
+    同一二进制两次结果不同（35 → 37），属网络波动
+- 三个 exe 于 18:53 重建（pv-core 16.77MB → 16.91MB，多出来的就是两个 sender 包）
+- 仍无法实机验收：订阅里没有 tuic 节点，`congestion-controller` 在 tuic 上只有单测背书
+
+
+
+## 11. 控制面接口补齐（2026-12-10 晚，GUI 自写前的数据源）
+
+目标：把内核侧的控制面补到"自写 GUI 不用再猜"的水平 —— 连接、日志、实时推送、组测速四块。
+**本轮不做任何前端**，也不改 TUN 的启停方式。
+
+### 11.1 新增接口一览
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/connections` | 连接快照；带 `Upgrade: websocket` 时每秒推一份完整快照 |
+| DELETE | `/connections` | 关掉全部连接（204） |
+| DELETE | `/connections/{id}` | 关一条（204）；id 不存在返回 **404** + `{"message":...}` |
+| GET | `/logs` | 日志流；WS 只推后续，非 WS 先补环形缓冲里的历史再跟随（NDJSON + chunked）。`?level=info\|warning\|error` 是"不低于"过滤 |
+| GET | `/group/{name}/delay` | 并发测整个分组成员，返回 `{成员名: 毫秒}`；失败为 `0`。`?url=` `?timeout=`（默认 5000ms），并发上限 16 |
+| GET | `/traffic` `/memory` | 原来只有 chunked / 一次性 JSON，现在**同时支持 WebSocket**（面板默认走 WS） |
+
+顺带修掉的两处：
+
+- `/proxies` 的 `udp` 字段以前恒为 `false`，现在按 `outbound.UDPOutbound` 断言填充（`DIRECT` 为 `true`）；
+- 鉴权除了 `Authorization: Bearer <secret>`，还认 `?token=` / `?secret=` —— 浏览器发 WebSocket 带不了自定义头。
+
+路由总数 14 → 19。新增实现集中在 `internal/api/control.go`。
+
+### 11.2 连接追踪（`internal/track`）
+
+新包只依赖标准库，进程级单实例 `track.Default()`（mixed 入站与 TUN 写同一张表）。
+
+- `Decision{Rule, RulePayload, Target, Chains, DialerProxy}`：`Chains` 是**从最外层分组到最终节点**（如 `["🚀节点选择","♻️自动选择","🇯🇵JP-01"]`），
+  `DialerProxy` 单独放一个字段而不是塞进 `Chains`，面板要能区分"分组链路"和"前置跳板"
+- `Meta{Network, Type, SrcIP, SrcPort, DstIP, DstPort, Host, Decision}`；`Conn` 用两个原子计数器记上下行，
+  速率按快照采样（`Snapshot()` 时用"增量 / 距上次采样的时间"算），**不给每条连接起定时器**
+- 方向约定与 `netx.Bidirectional` 一致：客户端侧**读=上行、写=下行**；远端侧相反（写=上行、读=下行）。
+  `WrapClient` / `WrapRemote` / `WrapSession` 三个包装器按这个方向计数
+- 包装层**显式透传 `CloseWrite`**：底层不支持时返回错误而不是假装成功，
+  否则 `netx` 的 `a.(closeWriter)` 断言恒为真，会把半关闭伪装成成功、把对端挂到宽限期超时
+
+四条路径的接线点：
+
+| 路径 | 位置 | 说明 |
+|---|---|---|
+| mixed TCP（SOCKS5 / CONNECT） | `inbound/mixed.go` `tunnel` | **隧道建好之后**才登记条目（拨号失败不留垃圾）；面板关闭时同时关远端与客户端两侧，否则上行会一直挂着 |
+| mixed 明文 HTTP | `inbound/mixed.go` `DialContext` | 一条请求一条目（`DisableKeepAlives`），随 `leasedConn.Close` 摘除 |
+| mixed UDP | `inbound/udp.go` `pooledUDP` | 会话按出站 tag 共享，所以**条目按 `(会话, 目的地址)` 建**；每包重新选路后 `SetDecision` 刷新链路；条目不带 closer —— 面板"关闭"只摘条目，不会掐掉同会话上别的目的地址 |
+| TUN TCP / UDP | `router/tunbridge.go` | 只包远端侧；源地址来自 gVisor `ForwarderRequest.ID()` 的 `RemoteAddress/RemotePort`（`internal/tun` 因此给 `Handler` 加了 `src` 参数，DNS 隧道传零值） |
+
+`Router.Route` / `RouteInfo` 换成 **`Decide` / `DecideIdx`**：一次匹配同时返回出站、规则下标和决策
+（TUN + fake-ip 的"先不带 IP 匹配、必要时再解析真 IP 重算"两段式逻辑保持不变，只是换成 `DecideIdx`）。
+热路径代价：链路收集的几次 `append` + 一次 `rule.Parse`（仅用于展示，解析失败不影响选路）。
+
+**条目生命周期 = 隧道生命周期**：客户端断开后，`netx.Bidirectional` 还要等另一个方向，
+最多再留 `netx.Grace`（15 秒）才拆，所以面板上会看到"客户端已经走了、条目还在"最多 15 秒 —— 这是隧道真的还半开着，不是追踪漏删。
+
+### 11.3 `/logs` 的级别是启发式的
+
+pv 现在全部用标准库 `log` 打印，没有级别。`internal/logbuf` 按关键字保守分级：
+含 `失败 / 错误 / error / fatal / panic` → `error`，含 `警告 / warn` → `warning`，其余 `info`。
+这是为了让面板能过滤，**不是语义保证**；要精确分级得引入分级 logger 并改掉全部 `log.Printf` 调用点。
+缓冲 2000 条环形；订阅者通道 256 条，**跟不上就丢**（日志不能反压转发热路径）。
+
+### 11.4 给 GUI 的字段形状
+
+`GET /connections`（mihomo 兼容，字段名可直接照抄）：
+
+```json
+{
+  "downloadTotal": 52, "uploadTotal": 91, "memory": 32677888,
+  "connections": [{
+    "id": "00000002",
+    "metadata": {"network":"tcp","type":"Socks5","sourceIP":"127.0.0.1","destinationIP":"",
+                 "sourcePort":"58701","destinationPort":"80","host":"www.gstatic.com","specialProxy":""},
+    "upload": 91, "download": 52, "uploadSpeed": 42, "downloadSpeed": 24,
+    "start": "2026-12-10T19:24:44.4336022+08:00",
+    "chains": ["🚀节点选择","♻️自动选择","🇯🇵JP-01 | 电信移动联通推荐"],
+    "rule": "MATCH", "rulePayload": "", "ruleTarget": "🚀节点选择", "dialerProxy": ""
+  }]
+}
+```
+
+- `type`：`Socks5` / `HTTP` / `Socks5-UDP` / `TUN` / `TUN-UDP`
+- `uploadSpeed` / `downloadSpeed` 单位是**字节/秒**（`pv` 额外给的字段，mihomo 没有）
+- `destinationIP` 为空是正常的：目标是域名时内核不提前解析
+- 成功但不足 1 毫秒的测速按 **1ms** 返回（`msSince`），保证 `0` 只表示"探测失败"
+
+### 11.5 本轮回归
+
+- `go build ./...` / `go vet ./...` / `staticcheck ./...` 全绿（staticcheck 0 条输出；顺手删掉变成死代码的 `Snapshot.fallback`）
+- **12 包单测全过**（原 9 包 + 新增 `track` / `logbuf` / `api`）：
+  - `track` 8 个（增删查、全部关闭、速率采样、两个方向、半关闭透传/不支持、UDP 会话包装）
+  - `logbuf` 6 个（环形回绕、空缓冲、订阅/退订、**慢订阅者不阻塞写入**、分级、`AtLeast`）
+  - `api` 8 个（`/connections` 快照与字段、`DELETE` 单条/全部/重复 404、两种鉴权、`/logs` 历史与级别过滤、`/logs` WS、`/connections` WS、`/group/{}/delay`、`/proxies` 的 udp 字段）
+  - `router` 新增 4 个 `Decide` 测试（规则+链路、dialer-proxy 上报、direct/global 模式、`DecideIdx` 免 DNS 的两段式）
+- **实机验证**（真实订阅 64 节点，只起 mixed 入站 7894 + API 9094，全程不碰 TUN）：
+  - HTTP 代理与 SOCKS5 各请求一次 `cp.cloudflare.com` / `www.gstatic.com`：**204**，两条连接都出现在 `/connections`，
+    `chains` 为 `🚀节点选择 > ♻️自动选择 > 🇯🇵JP-08`，`rule=MATCH`、`ruleTarget=🚀节点选择`
+  - `DELETE /connections/{id}` 返回 **204**，且客户端 socket **立刻读到 0**（确实断流，不是只删列表）
+  - `DELETE /connections`（全部）204；重复删除同一条返回 404
+  - `/group/🚀节点选择/delay` 一次返回 **66 个成员**的延迟（4 个"剩余流量/到期时间"信息节点为 0，符合预期）
+  - `/connections` 的 WebSocket 首帧正常；`/logs` 能读到启动日志并按 `type` 分级
+- 三个 exe 于 **19:22** 重建：pv-core **17,011,200** 字节（+100KB，新增 track/logbuf/api 三个包）、pv-svc 3,644,416、pv-xraycfg 3,382,272
+
+### 11.6 还没做（P1，GUI 产品化才需要）
+
+- **TUN 运行时起停**：现在只能开机 `-tun` 开；`pv-svc` 的 `startCoreLocked` 只拼 `-f/-mixed/-api`，服务模式永远是系统代理模式
+- **`PATCH /configs` 只认 `mode`**：端口 / allow-lan / TUN 都不能热改
+- **GUI ↔ 服务控制通道**：没有 IPC，改配置得走 SCM 停服 / 重装服务 / 再启动
+
+## 12. TUN 实机验收与"自环"修复（2026-12-10 夜）
+
+### 12.1 结论
+
+**TUN 现在能真正接管并转发整机流量**（fake-ip 默认开启）。第 8 轮实机验收：
+
+| 项目 | 结果 |
+|---|---|
+| TUN 启动 | pv-tun Up，`198.18.0.1/16`，两条 `/1` metric=1，约 6s |
+| curl `cp.cloudflare.com/generate_204` | **204，0.41s** |
+| curl `www.gstatic.com/generate_204` | **204，0.40s** |
+| curl `www.baidu.com` | **200，0.63s** |
+| DNS（`Resolve-DnsName -Server 1.1.1.1`） | fake-ip `198.19.0.14` 正常合成 |
+| `/connections` | 39 条 TUN 条目，**39 条全部有字节流量**（含 TUN-UDP `up=13657`） |
+| 拨号失败 | 28，其中目标是 fake-ip 的 **0**；`RST出` 144 → **1** |
+| `dnsDirect` 失败 | **0**（此前每轮十几条 `i/o timeout`） |
+| 出站重绑 | 全程只有启动时一次 `index=20`，再无"出口网卡变化" |
+| 收尾 | 无残留 `/1` 路由、pv-tun 网卡消失、默认路由回到 if=20、无 pv-core 进程 |
+
+### 12.2 根因：换网自愈把 pv 的出站绑进了自己的隧道
+
+`internal/tun/netmon_windows.go` 的换网自愈每 2 秒调一次 `physicalInterfaceIndex()`，
+而它原来的做法是"UDP 连接公网地址，看内核选的源地址，再反查网卡"。
+TUN 起来以后 `/1` 路由比默认路由更长，探测包的源地址变成 TUN 自己的 `198.18.0.1`，
+于是探测返回 **TUN 的 index**，自愈逻辑认为"出口网卡变了"，把 pv 的出站重绑到自己的隧道上：
+
+```
+20:22:32 [TUN] 本进程出站绑定网卡 index=20
+20:22:39 [TUN] 出口网卡变化：index 20 → 90，重绑出站并重建 DNS 旁路
+20:22:40 [TUN] 已切到物理网卡 pv-tun（网关 ，index=90）
+```
+
+后果：pv 自己的 DNS 与节点 TCP 拨号全部进自己的隧道 → 节点域名解析超时 → TUN 转发没有出口 →
+整机 curl 000。此前六轮一直卡在这里，并被误判成"`IP_UNICAST_IF` 在本机无效"。
+
+### 12.3 判定实验（推翻"绑定无效"这个误判）
+
+用一个独立的 Go 小程序（不在仓库里），对同一个 DNS（`192.0.2.53:53`）做对照：
+
+| 方式 | 不开 TUN | 开 TUN（`/1` 生效） |
+|---|---|---|
+| UDP 不绑定 | ✅ 源 `192.0.2.10` | ❌ 源 `198.18.0.1`，拿到 fake-ip 合成应答（47 字节） |
+| UDP `IP_UNICAST_IF` 网络字节序 | ✅ | ✅ **源 `192.0.2.10`，真实应答 90 字节** |
+| UDP 不 connect + 网络字节序 | ✅ | ✅ 真实应答 |
+| TCP 不绑定 | ✅ | ❌ `i/o timeout`（进隧道后卡死，与 curl 000 同因） |
+| TCP 网络字节序 | ✅ | ✅ 真实应答 |
+| 主机字节序 | ❌ `The requested address is not valid in its context` | — |
+
+两条结论：
+
+1. `IP_UNICAST_IF` 的 IPv4 值**必须是网络字节序**（`htonl`）。曾一度改成"主机字节序优先"，
+   实测不开 TUN 就直接报 WSAEADDRNOTAVAIL，已回退。
+2. 绑定在 TUN 下**完全有效**，pv 自己的出站能逃出隧道。问题从来不在绑定，而在于**绑错了网卡**。
+
+### 12.4 修复
+
+- `internal/tun/tun_windows.go`
+  - `physicalInterfaceIndex(excludeNames ...string)` 改成：**优先读 `route print -4` 里的默认路由**
+    （pv 只加 `/1`、从不加默认路由，所以默认路由永远指向物理网卡），按 metric 升序取第一条可用；
+    读不到才退回 UDP 探测，探测结果同样要过排除。
+  - 新增 `tunnelIfIndexes()`：用 `GetAdaptersAddresses` 找出 `IF_TYPE_TUNNEL(131)` 的适配器
+    （wintun 的 pv-tun、mihomo 的 Meta Tunnel 都属于这一类），默认路由与探测结果都跳过它们。
+  - 新增 `parseDefaultRoutes` / `ifIndexByAddr` / `nameExcluded` / `probeIfIndex`：按列位置解析，不依赖系统语言。
+- `internal/tun/netmon_windows.go`
+  - 探测时把自己的 TUN 网卡名传给 `physicalInterfaceIndex` 排除；
+  - 新增 `ownTunIndex()` 硬保护：**探测到的出口网卡是自己就直接忽略这次重绑**，
+    哪怕探测逻辑以后再退化，也不会把出站绑进自己的隧道。
+- `internal/netx/bind_windows.go`：回退"主机字节序优先"，恢复只发网络字节序；
+  保留一次性 `[BIND] 首次网卡绑定 network=… addr=… idx=… err=…` 现场日志。
+- 新增 `internal/tun/physif_test.go`（5 条）：默认路由解析（只认 `0.0.0.0/0`、按 metric 升序、
+  跳过只有 4 列的永久路由行）、`/1` 不会被当成默认路由、网卡名排除大小写不敏感。
+
+### 12.5 过程中确认/修掉的其它事实
+
+- **fake-ip 自环**（第 2 轮 627 次拨号失败里 600 次目标是自己的 fake-ip）：新增
+  `internal/netx/selfhost.go`（self-host 集合）与 `internal/tun/dns.go` 的 `fakeIPAllowed`，
+  内核自己要解析的域名（节点服务端、dialer-proxy 下一跳等）跳过 fake-ip；AAAA 一律回空逼 IPv4。
+  修复后 fake-ip 目标拨号失败 **600 → 0**。
+- **fake-ip 模式下一律加 DNS 旁路 `/32` 会让 fake-ip 一次都命不中**（系统 DNS 不进 TUN），
+  所以旁路只在 `t.fake == nil` 时加；fake-ip 模式下系统 DNS 一并进 TUN 由本地合成应答。
+- `Config.Logf` 默认空函数，`main.go` 只在 `-tun-log` 时接 `log.Printf` —— 排查 TUN 必须带 `-tun-log`。
+- `go vet ./...` 在 `-mod=mod` 下会因 goproxy.cn 不可达而挂死，必须 `GOPROXY=off` 离线跑；单测要逐包跑。
+- mihomo/Clash TUN 常驻时 pv 会拒绝启动（保护逻辑实测有效）；`-tun-steal` 强制接管是已知死路
+  （两个 TUN 抢路由 = 整机断网）。
+
+### 12.6 遗留
+
+- TUN 下的 **UDP 出站**（QUIC / hysteria2 / tuic）走同一条绑定路径，第 8 轮已有 TUN-UDP 条目在跑
+  （`up=13657`），但没有单独做长时压测。
+- TUN 运行时起停、`PATCH /configs` 热改 TUN、GUI ↔ 服务 IPC 仍未做（见 11.6）。
+---
+
+## 13. 稳定性压测与 UDP 归属判定（2026-12-10 夜，第 9/10 轮）
+
+### 13.1 90 秒压测（12 worker，TUN 已接管）
+
+第 8 轮的验收只证明"能通"，这一轮回答"扛不扛得住"。
+
+| 指标 | 结果 |
+| --- | --- |
+| HTTP 请求 | total=939 / ok=747 / fail=192（eof 191 + timeout 1） |
+| 延迟 | p50=91ms / p95=174ms / p99=490ms / max=831ms |
+| 内存 RSS | 92.7MB → 135.8MB（后半段平台化，不再线性上涨） |
+| goroutine | 266 → 峰值 457 → 回落 294 |
+| 连接数（/connections） | 稳定 84–124，无单调增长 |
+| 句柄 | 460–607 波动，无泄漏趋势 |
+| 连接池 / RST出 / 丢弃 | 池 11→41 / RST出 10 / 丢弃 tcp=0 udp=0 |
+| DNS 探针（300 次） | 300/300 成功，p50=0ms（fake-ip 本地合成） |
+| NTP 探针（20 次） | 0/20，全部 read timeout |
+
+TUN 在启动 7s 后接管系统流量；收尾后 `/1` 路由、pv-tun 网卡、pv-core 进程全部清空，自检 204。
+
+### 13.2 192 个失败全是"坏目标"，不是 pv 的问题
+
+fail 里 191 个是 `eof`，数量约等于 939/5 —— 恰好是 5 个压测目标里那一个的占比。A/B 逐一验证
+（同节点、走 mixed 端口、不开 TUN）：
+
+- `https://223.5.5.5/` 经该批节点 **一律 8s / 000**（DNS 解析出的是自己的 IP，节点侧直接拒）
+- `1.0.0.1` → 301，`www.bing.com` → 200，`example.com` → 200
+
+把坏目标换成 `https://1.0.0.1/` 重压 60s：
+
+```
+[http] total=6391 ok=6391 fail=0
+[http] latency p50=93ms p95=175ms p99=223ms max=646ms
+拨号失败=0  DNS直连无应答=0  DNS隧道失败=0
+```
+
+**6391/6391，0 失败**，p99 223ms。TUN 数据面在高压下是干净的。
+
+### 13.3 定向探针：三个疑点逐条定性
+
+1. **DNS 时序**（TUN 刚起来就连续问 100 次 `192.0.2.53:53`）
+   - 前 10 次 `dial-fail: A socket operation was attempted to an unreachable host`，
+     集中在 **TUN up 后约 100ms 内**（路由刚下发、尚未生效的窗口）；
+   - 其余 **90 次 NOERROR/an=1**，平均 816µs；
+   - 换 `1.1.1.1:53` 40/40 NOERROR/an=1；AAAA 查询 6/6 NOERROR/**an=0**（符合"回空逼 IPv4"的设计）。
+2. **keep-alive 空闲**：同一 TLS 连接连发 6 次请求、每次间隔 6s → **6/6 204**，没有静默拆会话，
+   连接池复用正常。
+3. **NTP over UDP(:123)**：0/9 timeout，但 `/connections` 里同时有 **9 条
+   `TUN-UDP … -> x.x.x.x:123 … up=48 down=0`** —— 会话建立、去程包发出、**回程 0 字节**。
+   这说明 TUN 的 UDP 通路是通的，卡在"节点不回包"。
+
+### 13.4 UDP 归属判定：不是 pv 的 bug，是节点不放行 UDP 中继
+
+用本机 Clash Verge 自带的 `verge-mihomo.exe` 做独立实现对照，同一节点、同一条 SOCKS5 UDP 探针：
+
+| 场景 | TCP | UDP → NTP |
+| --- | --- | --- |
+| pv + `DIRECT` | — | **4/4 ok**（stratum=2，281–298ms） |
+| pv + `JP-03`（vless+reality+vision） | 204 | 0/N |
+| mihomo + `JP-03`（同节点） | 204 / 0.41s | **0/5** |
+| pv + `US-01`（hysteria2） | 204 / 0.83s | 0/4 |
+| mihomo + `US-01`（同节点，固定端口） | 204 / 2.07s | **0/5** |
+| mihomo + `MATCH,DIRECT` | — | 4/4 ok（探针自校验） |
+
+- 探针本身正确：同一条 UDP 探针在 DIRECT 下 4/4 拿到 `stratum=2` 的合法 NTP 应答。
+- `8.8.8.8:53` 在本网被封（DIRECT 下也 0/3），不能当可达性判据，已弃用。
+- **两套独立实现 × 两种协议（vless / hysteria2）结论完全一致：TCP 通、UDP 全部 0**。
+- 因此结论是：**该机场节点的 UDP 中继能力被关闭/不提供**（vless 侧是 XUDP 不回包，hy2 侧是
+  QUIC 流不回包），pv 在 TUN 下 NTP/QUIC 失败**不是 pv 的缺陷**；pv 自己的 UDP 路径
+  （入站 `serveUDPAssociate` + 出站 DIRECT 转发）已在 DIRECT 下实测 4/4 验证通过。
+
+### 13.5 控制面语义核对（与 mihomo 实测对照）
+
+上一轮记下的两条"疑似 bug"（`DELETE /proxies/{name}` 返回 400、带 emoji + `|` 的节点名 `PUT` 返回 400）
+本轮用本机 `verge-mihomo.exe` 搭了同结构配置（`SEL` 是 selector 且含 `DIRECT`，`AUTO` 是 url-test，
+再加一个名叫 `🇯🇵A|B` 的节点）逐条打过去对照，结论是**这两条都不是 bug，pv 的行为与 mihomo 完全一致**：
+
+| 请求 | mihomo | pv |
+| --- | --- | --- |
+| `PUT /proxies/SEL {"name":"DIRECT"}` | 204 | 204 |
+| `PUT /proxies/AUTO {"name":"DIRECT"}` | 400 `proxy not exist` | 400 `"DIRECT" 不在分组 "AUTO" 内` |
+| `PUT /proxies/AUTO {"name":"n1"}` | 204 | 204 |
+| `DELETE /proxies/SEL`（selector） | 400 `Body invalid` | 400 `"SEL" 不是可自动选择的策略组` |
+| `DELETE /proxies/AUTO`（url-test） | 204 | 204 |
+| `PUT /proxies/SEL {"name":"🇯🇵A|B"}` | 204 | 204 |
+| `PUT /proxies/%F0%9F…A%7CB {"name":"DIRECT"}` | 400 `Must be a Selector` | 400 `"🇯🇵A|B" 不是策略组` |
+
+也就是说：
+
+- `DELETE` 只对 url-test / fallback / load-balance 有意义（"回到自动"），**selector 本来就没有"自动"可回**，
+  两边都返回 400。面板（yacd）也确实只在这些组上显示重置按钮。
+- 带 emoji + `|` 的节点名在 path 编码前后都能正常选中；上一轮那次 400 是**传入的节点名不在该组内**
+  （`🚀节点选择` 里没有那个成员），属于正确拒绝，不是解析 bug。
+- `TUN up 后约 100ms 的 DNS 空窗`同样不是 pv 的问题：那 10 次失败是**探针自己的 `sendto` 拿到
+  `WSAEHOSTUNREACH`**（应用侧此刻还没有到 192.0.2.53 的路由），查询根本没进 pv，
+  所以在 `dnsDirect` 里加重试不会有任何作用。任何 TUN 在"网卡建好 → 路由生效"之间都有这个窗口。
+
+### 13.6 本轮实际修掉的 bug：`-api` 只写端口时 API 静默起不来
+
+对照过程中顺手打出来的真 bug：
+
+```
+- api 9095        →  日志: external-controller 已监听 9095（secret=false）
+                     日志: API 停止: listen tcp: address 9095: missing port in address
+```
+
+两个问题叠在一起：`addr` 没做归一化就直接交给 `net.Listen`，而"已监听"这句日志打在 bind **之前**，
+于是出现"先说成功、再说停止"的自相矛盾——上位机（GUI / `pv-svc`）看日志会误判 API 已经可用。
+
+修复：
+
+- `internal/api/api.go` 新增 `normalizeAddr()`：空 → `127.0.0.1:9090`；纯端口 `9095` → `127.0.0.1:9095`；
+  `:9095` → `127.0.0.1:9095`（**不**监听 `0.0.0.0`，避免把控制面暴露到局域网）；显式 `0.0.0.0:9095`、
+  `[::1]:9095` 原样尊重。
+- `ListenAndServe()` 改成先 `net.Listen` 再 `Serve`，新增 `SetOnReady(func(net.Addr))` 回调；
+  `main.go` 改成在回调里打"已监听"并打印**真实绑定地址**。bind 失败时只会出现一行 `API 停止: …`。
+- 新增 `internal/api/addr_test.go`（6 组写法）覆盖。
+
+实测（同一份配置，只改 `-api` 参数）：
+
+| `-api` | 日志 | 实际监听 | `GET /version` |
+| --- | --- | --- | --- |
+| `9095` | 已监听 127.0.0.1:9095 | 127.0.0.1:9095 | 200 |
+| `:9095` | 已监听 127.0.0.1:9095 | 127.0.0.1:9095 | 200 |
+| `127.0.0.1:99999` | 只有 `API 停止: invalid port` | 无 | 拒绝连接 |
+
+修完重跑 13.5 的整张对照表，行为与修复前一致（`go build ./...` + 18 个包单测全过）。
+
+### 13.7 遗留
+
+1. pv 的 SOCKS5 UDP 打到 vless 节点时曾出现一次 **14 字节短包**，未复现、未定性。
+2. QUIC / UDP 类应用在"节点不放行 UDP"时是**静默失败**，GUI 应在节点测速里显式标注 UDP 能力。
+3. TUN 启动瞬间（约 100ms）应用侧无路由，属 TUN 接管机制固有窗口；GUI 若在意，可等 pv 打出
+   "已接管系统流量"后再放业务重试。
+
+---
+
+## 14. TUN 运行期起停（不重启内核）
+
+### 14.1 接口（与 mihomo 兼容）
+
+```
+PATCH /configs  {"tun":{"enable":true}}    # 起 TUN
+PATCH /configs  {"tun":{"enable":false}}   # 停 TUN
+GET   /configs                             # → "tun":{"enable":bool,"device":"pv-tun","stack":"system"}
+```
+
+- 成功一律 `204`；`tun` 不是对象、`enable` 不是布尔值、实例没注入控制器 → `400` 并说明原因。
+- 起停失败（网卡建不出来、已有其它 TUN 在接管）→ `400 {"message":"切换 TUN 失败，已保持原状态: …"}`，
+  **原状态不变**：要么本来没有、要么原来那个继续跑。
+- `device` / `stack` 需要重建网卡才能改，这两个字段只回显、不接受运行期修改。
+
+### 14.2 实现
+
+- 新增 `cmd/pv-core/tunctl.go`：`tunCtl` 用一个 mutex 独占 TUN 生命周期，`SetTUNEnable(on)` **幂等**
+  （已经在跑再开一次什么都不做，已经停着再关一次也什么都不做）。
+- `internal/api` 只认接口 `TUNController{SetTUNEnable/TUNEnabled/TUNDevice}`，不依赖 wintun：
+  单测用假实现覆盖"开 / 重复开 / 关 / 类型非法 / 控制器缺失 / 起失败不改状态"。
+- `main.go` 由 `-tun` 决定启动时是否直接接管，其余交给 `tunCtl`；进程退出 `defer tc.Close()` 兜底。
+- 状态落盘：`-tun-state <path>`（可选）。每次起停原子写 `{"enable":bool}`，
+  启动时若 `-tun` 没给、状态文件说 true，就按上次的选择自动接管。
+  **不传这个参数就完全不受历史状态影响**——手工跑 pv-core 不会因为上一轮开着就突然接管全网。
+- `pv-svc` 新增 `-tun`（默认关）与 `-tun-state`（默认 `<安装目录>\pv-tun.state`），
+  并抽出 `coreArgs()` 让"服务启动"和"安装服务写进去的命令行"共用一份，避免两处漂移。
+
+### 14.3 实机验收（UAC 一次跑完）
+
+| 动作 | 结果 |
+| --- | --- |
+| `PATCH enable=true` | 204，耗时 **7234ms**（首次建 wintun 网卡 + netsh 配地址/路由/DNS） |
+| 起后 `/1` 路由 | `0.0.0.0/1`、`128.0.0.0/1` → if19（netsh 显示接口名 `pv-tun`，网关 `198.18.0.1`） |
+| 起后连通性 | 直连 curl `204 / 0.42s`；`/connections` 出现 TUN 抓到的连接（`198.19.0.1:443 via DIRECT`） |
+| `PATCH enable=false` | 204，耗时 **746ms** |
+| 停后 `/1` 路由 | **0 条**；默认路由仍是 `192.0.2.1 if20`；curl `204 / 0.55s` |
+| 状态文件 | `{"enable":true}` → `{"enable":false}`，与 `GET /configs` 一致 |
+| 强杀进程 | 路由随进程消失，curl 立刻回到直连；重启后按状态文件自动 `[TUN] 已启动` 并恢复接管 |
+| 收尾 | 无 pv-core 进程、无 `/1` 路由、无指向死网卡的残留，curl `204` |
+
+起 TUN 的 7 秒几乎全花在"创建 wintun 适配器 + 配地址 + 下发路由"的系统调用上，且首次还要清理
+遗留的 `pv-tun 1` 孤儿适配器；停只要 0.7 秒，因为删路由 + 关设备是本地动作。
+
+### 14.4 为什么这样设计
+
+- **同一时刻只允许一个 TUN**：两个 TUN 抢 `/1` 路由就是整机断网，互斥放在 `tunCtl` 里，
+  而不是指望调用方不并发。
+- **停的顺序不可交换**：`tun.Close()` 先立 `closing` 再删路由，最后关设备。
+  反过来的话，换网自愈协程可能在"删完路由"之后又补一条指回死网卡的 `/1`，直接表现为全网上不了。
+- **状态文件原子写**（临时文件 + rename）：服务被强杀时不会留下半截 JSON。
+- **崩溃恢复**：内核被系统杀掉（睡眠唤醒、驱动重置）后由 `pv-svc` 重建，
+  只要传了 `-tun-state` 就回到用户想要的状态；不传就老老实实只跑 Mixed 入站。
+
+### 14.5 遗留
+
+- 首次开启 7 秒偏慢，后续可以把"配地址/加路由"从 `netsh` 换成 Win32 API（`CreateIpForwardEntry2`）
+  压到几百毫秒；目前这个耗时只影响第一次点开关。
+- `tun.device` / `tun.stack` 不能热改（要重建网卡），GUI 需要在设置页提示"改设备名要重启内核"。
+- TUN 起停期间（约 7s）系统流量仍走原路径，不会断网；但**起的过程中不要同时改系统 DNS**，
+  否则会出现"DNS 指向新网卡、路由还没好"的短暂解析失败。
+
+---
+
+## 15. 端口 / allow-lan 运行期热改
+
+### 15.1 接口
+
+```
+PATCH /configs  {"mixed-port":7895}
+PATCH /configs  {"allow-lan":true}                    # 监听落到 bind-address 或 0.0.0.0
+PATCH /configs  {"bind-address":"192.168.1.10"}       # 配合 allow-lan 生效
+GET   /configs                                        # 回显真实监听端口
+```
+
+- 成功 `204`；端口越界、类型不对 → `400` 且**不触发任何监听动作**。
+- 换监听失败（端口被占用、权限不足）→ `400 {"message":"监听 … 失败，仍使用原地址 …"}`，
+  **旧监听器继续服务**，`/configs` 也仍是旧值。
+- `port` 与 `mixed-port` 等价（有的面板只发 `port`）。
+
+### 15.2 实现
+
+- `internal/inbound/mixed.go`：`Mixed` 的 listener 变成可换的（`mu + gen`）。
+  `Serve()` 里 Accept 出错时先看 `gen` 是否变了——变了说明是"我们自己换端口关掉的旧 listener"，
+  就接着 accept 新的；没变才是真错误并退出。在途连接各自持有 conn，换端口不会打断它们。
+- `Rebind(addr)`：**先在新地址 Listen 成功，再替换并关旧 listener**。顺序反过来会出现
+  "旧的关了、新的没起来"的空窗，那才是真断网。
+- `internal/api` 新增 `InboundControl{Rebind, Addr}` 接口；`PATCH /configs` 的
+  `mixed-port`/`allow-lan`/`bind-address` 走它，三个字段任意变化都重算目标地址，
+  归一化后地址没变就不动 listener。
+- `/configs` 报的端口改为**运行期状态**（不是 `cfg.MixedPort`）：`-mixed 7894` 覆盖配置文件时
+  也能报准；这个字段加了 `mixMu` 保护，不去写被路由快照共享的 `cfg`。
+- `cmd/pv-core/porthook_windows.go`：监听地址变化后，若系统代理**正好指向旧地址**，
+  自动改成新端口。只改完全相等的那一条，用户自己配的 PAC/别的代理一律不碰。
+
+### 15.3 实机验收
+
+| 场景 | 结果 |
+| --- | --- |
+| `-mixed 7894` 启动 | `/configs` 报 `mixed-port: 7894`（修复前会错报配置文件里的 7890） |
+| `PATCH {"mixed-port":7895}` | 204；旧端口 `000`（拒绝连接），新端口 `204 / 0.38s` |
+| 系统代理指 `127.0.0.1:7894` 时改端口 | 系统代理自动变 `127.0.0.1:7895`，日志 `[入站] 系统代理已跟随改为 …` |
+| `PATCH {"allow-lan":true}` | 204，监听变 `0.0.0.0:7895`，回环访问 `204 / 0.35s` |
+| `PATCH {"allow-lan":false}` | 204，回到 `127.0.0.1:7895` |
+| 目标端口被占用 | 400，message 明确写"仍使用原地址"；旧端口 `204`，`/configs` 仍 7895 |
+| `{"mixed-port":70000}` / `"abc"` / `{"allow-lan":"yes"}` / `{"bind-address":123}` | 全部 400，且不触发 Rebind |
+| 收尾 | 系统代理还原成原值（`enable=0 server=127.0.0.1:9000`），无残留进程，直连 `204` |
+
+### 15.4 安全取舍
+
+- **默认只听回环**。只有显式 `allow-lan: true` 才可能落到 `0.0.0.0`，
+  `bind-address: "*"` 也按 `0.0.0.0` 解释——把代理暴露到局域网必须是用户主动的动作。
+- 系统代理同步只认"字符串完全相等"：`127.0.0.1:7894` 或 `http=127.0.0.1:7894` 这类单条会被改，
+  多条混合也会逐条比对；只要有一条不是旧地址，整体不动，宁可让用户手动改，也不猜。
+
+### 15.5 遗留
+
+- `socks-port` / `port`（HTTP 独立端口）目前没有独立监听器，`PATCH` 里传了也不会生效，
+  统一走 `mixed-port`。要做的话需要 `Mixed` 之外再加两个监听器。
+- `pv-svc` 的系统代理地址仍取自它自己的 `-mixed`；若面板把端口改掉，
+  内核会把系统代理跟着改，但**服务重启后会写回 `-mixed` 的值**。
+  要彻底一致，得让 svc 从内核 `/configs` 读真实端口（等 GUI IPC 那条一起做）。
+  → 已在第 16 节做完：服务现在问内核要真实端口，`-mixed` 只是内核的启动参数。
+
+## 16. GUI ↔ 服务 IPC（unix socket）
+
+### 16.1 为什么是套接字文件，不是本地 TCP
+
+- **不开端口**。本地回环端口对同机任何进程都可见，且 Windows 上没有"监听进程身份"这回事，
+  要用 TCP 就得自己做 token 鉴权；套接字文件靠 NTFS ACL 就能把访问面收住。
+- **不需要 go-winio**：go1.27 在 Windows 上原生支持 AF_UNIX（本轮先单独写了 listen+dial+echo
+  探针验证过，收发正常），模块缓存里也确实没有 winio。
+- 代价是 **AF_UNIX 路径长度上限约 104 字符**。默认路径放在
+  `%ProgramData%\pv\control.sock`（短、且服务账户可写），不放在 workspace 这种长路径下。
+
+### 16.2 接口
+
+```
+GET  /status             服务 / 内核 / 系统代理 三段状态（含内核**真实**端口）
+POST /sysproxy/enable    把系统代理指向内核当前端口
+POST /sysproxy/disable   还原成服务启动前的系统代理
+POST /core/restart       重启内核子进程
+POST /core/tun           body {"enable":true|false}，转发给内核 PATCH /configs
+POST /service/stop       让服务自己退出（GUI 的"退出"按钮，见 16.5）
+GET  /configs            内核 /configs 原样透传
+```
+
+- 成功一律 `204`（`/status`、`/configs` 返 `200` + JSON，`/service/stop` 返 `202`）。
+- 失败：`400` 请求体不合法（如 `{"enable":"x"}`、缺 `enable`），
+  `502` 内核不可达或内核拒绝，`500` 系统代理还原失败。错误体统一 `{"message":"…"}`。
+- `GET /status` 的形状（GUI 画主界面只靠它）：
+
+```json
+{
+  "service": {"running": true, "pid": 27420, "mode": "service",
+              "since": "2026-12-10T21:21:55+08:00",
+              "ipc": "C:\\ProgramData\\pv\\control.sock"},
+  "core":    {"running": true, "reachable": true, "pid": 24380, "version": "v1.19.0-pv",
+              "mixed_port": 7894, "tun": false, "tun_device": "pv-tun", "allow_lan": false},
+  "sysproxy":{"enable": 1, "server": "127.0.0.1:7894", "ours": true}
+}
+```
+
+`core.running` 是"我们起的子进程还在"，`core.reachable` 是"内核控制面真的答话了"——
+两者分开，是为了区分"进程活着但卡死"和"进程没了"。
+`service.mode` 是 `service`（SCM 拉起）或 `foreground`（`-run` 调试），GUI 的"退出"按钮要按它区分语义。
+
+### 16.3 实现
+
+- `cmd/pv-svc/ipc.go`：`ipcServer{h, ln, srv}`；`newIPCServer()` 建目录 →
+  `icacls <dir> /grant *S-1-5-32-545:(OI)(CI)M`（授权 Users 组）→ 删上次残留的套接字文件 →
+  `net.Listen("unix", …)`。用 SID 不用组名，中英文系统上都恒定。
+- `cmd/pv-svc/coreapi.go`：服务访问内核的小客户端（`/configs`、`/version`、`PATCH /configs`）。
+  两个超时：普通 5s，**开 TUN 走 90s**——TUN 实机要 7.2s，5s 会让 GUI 看到"失败但其实成功了"
+  （第一版就踩了这个，见 16.4）。
+- `cmd/pv-svc/status.go`：`status()` 拼三段状态；`applyProxy()` 先问内核真实端口再写系统代理；
+  `restartCore()` 杀旧 → 等它真退出 → 起新 → 等控制面答话（最多 10s）。
+- `cmd/pv-svc/main.go`：
+  - 新增 `-ipc`（默认 `%ProgramData%\pv\control.sock`，传 `none` 关闭）与 `-ctl`；
+  - **IPC 在 `start()` 的第 0 步就起来**，早于内核。理由是内核起不来时服务会返回错误，
+    但 GUI 至少还能连上并读到 `core.reachable:false`，而不是"连不上、也不知道为什么"；
+  - `start()` 原第 4 步的 `waitPort`（TCP 探活）换成 `waitCorePortLocked()`：问内核
+    `/configs` 要真实端口再写系统代理，彻底解决 15.5 那条"服务重启写回旧端口"；
+  - `watch()` 增"被手动重启接替"判断：`h.cmd != c` 说明 IPC 已经换过进程，老 watcher 只记一行
+    就退出，不会和新进程打架；
+  - `shutdown()` 先关 IPC 再还原代理。
+- `cmd/pv-svc/console_windows.go`：`-ctl` 分支把控制台输入/输出代码页切到 UTF-8
+  （conhost 默认 936，不切码页中文就是乱码）；面向终端的错误文案同时改成 ASCII，
+  这样即使被重定向进 GBK 管道也不会花屏。GUI 走 JSON，不受影响。
+- `-install` 装服务时会显式带上 `-ipc <当前路径>`（或 `-ipc none`）：`coreArgs()` 里的
+  `-f/-mixed/-api/-tun-state/-secret/-tun` 服务自己也认，唯独 `-ipc` 是服务独有的，
+  不显式传的话，装服务时改过套接字路径的机器上 GUI 会找不到服务。
+- `-ctl` 客户端用 `http.Transport.DialContext` 直连 unix socket（URL 里的 host 是假的 `http://pv`），
+  支持的子命令：`status` / `proxy-on` / `proxy-off` / `restart` / `tun-on` / `tun-off` / `stop` / `configs`。
+  它就是 GUI 的参考实现：GUI 里换成 socket 客户端 + 同样的 JSON 即可。
+- `cmd/pv-svc/logfile_windows.go`：日志同时进控制台和 `%ProgramData%\pv\pv-svc.log`
+  （超 4 MB 就地截断）。SCM 模式下进程没有控制台，没有这个文件就完全无从查证。
+  这里有个坑：**不能用 `io.MultiWriter`**，服务里 `os.Stderr` 是无效句柄，
+  写它报错会让 MultiWriter 直接返回，文件那份一条都写不进去（实测日志 0 字节），
+  所以换成自己写的 `teeWriter`，逐个写、互不短路。
+
+### 16.4 实机验收（UAC，`pv-svc -run` + `-ctl`）
+
+| 场景 | 结果 |
+| --- | --- |
+| 不带 `-ipc` 启动（走默认路径） | 套接字落在 `C:\ProgramData\pv\control.sock`，`-ctl` 免参数即可连 |
+| 服务启动 → IPC 可用 | **0.32–0.34s** 就能 `GET /status`，此时内核还在初始化；套接字 ACL 显示 `BUILTIN\Users:(I)(M)` |
+| 内核就绪 | **2.3–2.8s** 后代理链路首个 `204`（前 2s 卡在 url-test 组首轮健康检查，见 16.6） |
+| `status` 端口 | `mixed_port: 7894`（与 `-mixed` 一致），`version: v1.19.0-pv` |
+| `configs` 透传 | 与内核 `GET /configs` 逐字段一致（`mixed-port`/`tun`/`allow-lan`/`bind-address`…） |
+| 面板 `PATCH {"mixed-port":7895}` → `proxy-on` | 204，系统代理变 `127.0.0.1:7895`；`7895` 通 `204/0.39s`，旧 `7894` 立即 `000` |
+| `tun-on` | **7.16–7.33s → ok**（修复前 5s 超时误报 `context deadline exceeded`，但 TUN 其实开成功了） |
+| `tun-on` 后 | `core.tun=true`，`0.0.0.0/1`+`128.0.0.0/1` 两条路由在位，代理链路 `204/0.63s` |
+| `tun-off` | 0.30–0.86s，`core.tun=false`，两条路由清零，代理链路仍 `204` |
+| `restart` | 0.54s，pid `15580 → 34364`，`reachable=true`，端口仍 7894，5s 后代理 `204` |
+| 强杀服务后再启动（套接字文件残留） | 新进程删掉残留文件重新 bind，**0.38s** 可 `status`，无需人工清理 |
+| 坏请求 `{"tun":{"enable":"x"}}` | 内核 `400 {"message":"tun.enable 必须是布尔值"}`，服务原样透传 |
+| 未知子命令 / socket 不存在 / `-ipc none` | 三条都是单行 ASCII 报错并退出 1 |
+| 收尾 | `proxy-off` 后系统代理 `enable=0 server=127.0.0.1:9000`，无残留进程，`/1` 路由 0，直连 `204` |
+
+### 16.5 退出服务：SCM 模式下不能自杀
+
+GUI 的"退出"按钮走 `POST /service/stop`。它必须回 `202` 再动手——如果在响应写出前就
+`shutdown()`，GUI 拿到的是"连接被重置"而不是"好的，正在退出"。实现上延迟 200ms，
+真正的收尾都在退出那条路上。
+
+两种运行方式，退出含义不同（`status.service.mode` 告诉 GUI 是哪种）：
+
+| 模式 | 做法 | 为什么不统一 |
+| --- | --- | --- |
+| `foreground`（`-run` 调试） | `shutdown()` 后 `os.Exit(0)` | 进程就是全部，退了就干净了 |
+| `service`（SCM 拉起） | `OpenService` → `Control(svc.Stop)`，**让 SCM 停我们** | 自己 `os.Exit` 在 SCM 眼里是"进程意外终止"，会按恢复策略（3s/5s/10s 三次）反复拉起 |
+
+实机验收（两个模式跑同一份二进制）：
+
+| 场景 | 结果 |
+| --- | --- |
+| 前台 `-run`：`ctl stop` | 响应 **0.02s** 返 `202 {"message":"stopping","mode":"foreground"}`；进程 **0.3s** 退出；套接字文件被删；代理还原 `enable=0 server=127.0.0.1:9000` |
+| 服务模式 `-install` + `Start-Service` | `StartName=LocalSystem`、`StartMode=Auto`；服务命令行带 `-ipc C:\ProgramData\pv\control.sock`；`status.service.mode=service` |
+| 服务模式：`ctl stop` | 响应 0.02s；服务 **0.45s** 变 `Stopped` |
+| **观察 20s（关键）** | +5s / +10s / +15s / +20s 四次采样全是 `Stopped`、无 pv-svc/pv-core 进程——**恢复策略没有把它拉起来** |
+| 停止后 | 用户 HKCU 代理还原成 `enable=0 server=127.0.0.1:9000`；套接字被删；服务日志完整记下 `已向 SCM 请求停止服务` → `已停止，系统代理已还原` |
+| 卸载 | `-uninstall` 后服务 `absent`，无残留进程，`/1` 路由 0，直连 `204` |
+
+顺带确认一条之前没写在文档里的机制：服务以 `SYSTEM` 跑，但系统代理改的是**登录用户**的
+`HKCU` —— `internal/sysproxy` 里 `impersonateActiveUser()` 会先冒充当前交互登录用户再写注册表。
+实测：服务运行时 `HKU\S-1-5-18\...\Internet Settings` 保持空，用户的 `ProxyServer` 变成
+`127.0.0.1:7894`。
+
+### 16.6 顺手修掉的与"看着像 bug 其实不是"
+
+- **真 bug（已修）**：`/core/tun` 用 5s 客户端发 `PATCH /configs`，TUN 建适配器要 7.2s，
+  于是 GUI 收到超时错误、TUN 却已经开了。现在该路径单独用 90s 客户端。
+- **真 bug（已修）**：`-ctl` 的中文错误在 conhost/管道里是乱码，现已切 UTF-8 代码页 + ASCII 文案。
+- **不是 bug**：服务启动后 0~2.3s 内走代理会 `000`。用 mihomo 同样配置对照，冷启动也要等
+  url-test 组首轮健康检查推出活节点；pv 的日志是
+  `[健康检查] 冷启动首个活节点 …，立即提为当前选择`。GUI 该做的是等 `core.reachable && mixed_port>0`
+  再提示"已就绪"，不要拿启动瞬间的失败当故障。
+
+### 16.7 安全取舍
+
+- 套接字目录授权给 **Users 组**：同机其它用户也能控制 pv（改系统代理、起停 TUN、重启内核）。
+  桌面单用户机器上这是"够用"，不是"最优"。要收紧就把 `grantUsersAccess()` 里的
+  `*S-1-5-32-545` 换成当前登录用户的 SID（`whoami /user`），代价是多用户切换场景下要重新授权。
+- IPC 不监听任何网络端口，也不读 `%ProgramData%` 之外的路径；
+  `/configs` 只是转述内核的响应，不额外暴露 secret。
+- 能改系统代理、能起停 TUN、能停服务的接口，只有一个 ACL 在管。服务以 `LocalSystem` 跑，
+  但改的是**登录用户**的 HKCU（`impersonateActiveUser()`），所以"谁能连套接字"就等于
+  "谁能改这个用户的系统代理"。
+
+### 16.8 遗留
+
+- `/status` 在服务执行 `start()` 期间会等锁（最长约 10s，即 `waitCorePortLocked` 的上限）。
+  GUI 若在启动动画里轮询，可能看到一次慢响应——不是卡死。
+- 日志只做"超 4 MB 就地截断"，不滚动归档；定位历史问题要靠内核自己的 `pv-core.log`。
+- `POST /service/stop` 停掉的是**服务**，不是"退出 GUI 但保留代理"。
+  后者 GUI 自己关窗口即可，不需要 IPC。
+- `-ctl` 只是调试/联调入口。正式 GUI 不需要它，直接按 16.2 的接口发请求即可。
+
+## 17. Hysteria2 的 Brutal 拥塞控制（固定速率）
+
+### 17.1 之前为什么"没 Brutal"
+
+`internal/congestionv2/brutal.go`（`BrutalSender` + `Pacer`，144 行）一直在仓库里，
+但**从没被任何路径调用过**——hy2 建连时走的是通用 `applyCongestion`，只认 cubic/new_reno/bbr，
+空 cc 还会被硬编码成 bbr。所以订阅里写 `up: 100 Mbps` 也没用，实质上一直是 bbr。
+
+### 17.2 选择规则（对齐 Hysteria 官方客户端与 mihomo）
+
+| 配置 | 结果 | 说明 |
+|---|---|---|
+| `congestion-controller: brutal` + `up > 0` | brutal，速率 = up | 显式要就用 |
+| `congestion-controller: brutal` + 无 `up` | 退回 bbr + 打日志 | 没有速率预算等于没有 pacing |
+| 空 `cc` + `up > 0` | brutal | hy2 的惯例：给了带宽就是想跑固定速率 |
+| 空 `cc` + 无 `up` | bbr | 订阅里绝大多数 hy2 节点就是这个情况 |
+| 显式 bbr / cubic / 其它 | 照办 | 用户明示优先 |
+
+单位链条没有换算错位：`up: '100 Mbps'` → `config.ParseRate` 换算成 **B/s** → `NewBrutalSender(bps)`
+（`congestion.ByteCount`，字节/秒）→ 日志再用 `humanRate` 乘 8 打回 Mbps。
+
+### 17.3 实机数字（同一 hy2 节点，同一时段，5 MB × 3 次）
+
+节点 `node-b.example.net:35000`（订阅里该节点**没有** `up/down`，需自己补），
+目标 `https://speed.cloudflare.com/__down?bytes=5000000`：
+
+| 轮次 | brutal（up=100 Mbps） | bbr（无 up） | 倍数 |
+|---|---|---|---|
+| 第 1 轮 | 4.57 / 4.39 / 4.41 Mbps | 0.86 / 0.81 / 0.81 Mbps | **5.4×** |
+| 第 2 轮 | 2.28 / 1.41 / 1.02 Mbps | 1.29 / 1.15 / 0.94 Mbps | 1.4× |
+
+第 2 轮整体掉到 1/3（晚高峰该线路衰减），brutal 仍然不劣于 bbr。204 探测同向：
+brutal 2.17s vs bbr 7.73s。日志实证：
+
+```
+[hy2] us1-brutal 拥塞控制: brutal，目标速率 100.0 Mbps（up=100.0 Mbps，down=200.0 Mbps）
+```
+
+CPU 1–2.4s / 内存 23–25 MB，与 bbr 同量级。
+
+### 17.4 注意
+
+- **Brutal 是"按声明速率发"，不是"测出来的速率"**。`up` 报大了会主动造成丢包（抢带宽也伤自己），
+  报小了就是白限速。这跟 mihomo 的行为一致，不是实现差异。
+- 单侧 brutal 仅在服务端也认 `Hysteria-CC-RX` 时才完全生效；客户端这一侧的收益来自更激进的 pacing 与 cwnd。
+- 测试脚本：`internal/outbound/congestion_test.go` 的 `TestHy2CongestionPlan`（7 分支）、
+  `TestApplyHysteria2Brutal`（真实 QUIC 连接回传 512 KB）、`TestHumanRate`。
+
+## 18. rule-provider 的 mrs 格式
+
+### 18.1 文件布局
+
+mrs 是 mihomo 私有二进制，**整个文件就是一个 zstd 流，明文 magic 在压缩流里面**：
+
+```
+zstd 解压后：
+  magic     [4]byte  "MRS" 0x01
+  behavior  uint8    0=domain 1=ipcidr 2=classical
+  count     int64    大端
+  extraLen  int64    + extra 字节（保留）
+  载荷      behavior 各自结构（都自带 version=1 的二次头）
+    domain → 反转域名的双数组 trie：leaves(u64[])、labelBitmap(u64[])、labels(bytes)
+    ipcidr → 已合并的 IP 区间：每段 16B 起 + 16B 止（IPv4 走 ::ffff: 映射）
+```
+
+`classical` 不能存 mrs（mihomo 的 classicalStrategy 没实现 `WriteMrs`），见到 behavior=2 直接报错。
+
+### 18.2 解码怎么做的
+
+- **按内容嗅探**，不信 `format` 字段：`28 b5 2f fd` 开头且解压后是 `MRS\x01` 才算 mrs。
+  订阅里 format 写错、不写、或者 32 KB 的 yaml 被 CDN 换成 mrs，都能正确处理。
+- **domain**：按 mihomo `DomainSet.keys` 的遍历方式还原每个 key（反转串），再翻回 pattern：
+  `+.x`/`.x` → `DOMAIN-SUFFIX`（含自身）、含 `*` 的段 → 正则（`[^.]+`，mihomo 的 `*` 只吃到下一个点）、
+  其余 → 精确。`+.x` 在 trie 里会写成两个 key（`x` 与 `+.x`），后缀已含自身，同名精确项被吸收。
+- **ipcidr**：mrs 存的是**合并后的闭区间**而不是原始前缀，所以要拆回 CIDR：
+  取 `cur` 能当起点的最短前缀，从最具体的一端往上走，第一个越过 `to` 的前一个就是本块的最大前缀。
+- `labelBitmap` 的 select 用一次性构建的 `ones []int32` 索引，O(1)，不引入 `openacid/low` 依赖。
+
+### 18.3 实机验收
+
+样本全部由 `verge-mihomo.exe convert-ruleset`（v1.19.30）生成，不是手搓的十六进制，
+`internal/provider/testdata/` 里存了 `domains.mrs`、`wild.mrs`、`cidrs.mrs` 三个真样本。
+
+| 项目 | 数字 |
+|---|---|
+| 5 万域名 mrs（含 20 个 `+.` 后缀、30 个 `*` 通配） | 17 KB 文件 → 50050 条，**18 ms** |
+| 8 万个不连续 /32 的 mrs | 50 KB 文件 → 80000 个网段，**11 ms** |
+| 本地 file provider 加载 5 万 + 8 万条 | 112 ms（含解码与索引） |
+| 远程 HTTP 拉取 + 落缓存 | 成功，`rules/remote_hit.mrs` 60 B |
+| 远端不可达（端口改 18081） | 回退读缓存 1 条，规则照常命中 |
+| 分流验证 | `cp.cloudflare.com` → 走 hy2（204/1.65s）；`www.baidu.com` → DIRECT（200/0.15s） |
+
+### 18.4 优化：provider 冷启动并发拉取
+
+订阅里十几个 rule-provider，原来 `Bootstrap` 是**串行** `for` 循环，冷启动等于十几个 RTT 相加。
+现在改成 4 路并发（缓存命中是纯本地读，同批 goroutine 不会更慢）。
+
+实测条件：8 个 remote provider，每个请求人为延迟 200 ms（本地 Go 服务）：
+
+| 版本 | provider 加载 | 冷启动到 `/version` 200 |
+|---|---|---|
+| 串行（改前） | 1763 ms | 1.89 s |
+| 4 路并发（改后） | **434 ms** | **0.65 s** |
+
+> 第一次量基线时用的是 PowerShell `HttpListener`，它一次只处理一个请求，导致"并发版"看起来没变快——
+> 换成 Go 版并发服务后才是真实数据。测量工具本身会成为瓶颈，这点容易误判。
+
+另：mrs 遍历去掉每 key 的一次 `make+copy`，改用 `strings.Builder` 直接出 string（每 key 只分配一次）。
+5 万域名仍是 ~18 ms，说明瓶颈在 trie 遍历而不是分配，改动只为少一次拷贝。
+
+### 18.5 遗留
+
+- mrs 的 `classical` 变体不支持（mihomo 也生成不了），只在读取时报错。
+- 缓存文件名沿用 `sanitize(name) + ".yaml"` 的规则；format 声明缺失时内容仍是原始字节，
+  二次加载靠嗅探，不影响正确性。
+- `RefreshOne`（`PUT /providers/rules/{name}`）沿用了同一套并发安全的加锁写回，但没做多 provider 并发刷新的批量优化。
+

@@ -1,0 +1,534 @@
+//go:build windows
+
+// pv-svc：把内核跑成 Windows 服务，并负责系统代理的生命周期。
+//
+// 设计取舍：服务不内嵌内核，而是**守护一个 pv-core.exe 子进程**。
+// 理由是崩溃隔离 —— 内核挂了服务还活着，能立刻清代理、重启子进程；
+// 反过来如果内核崩在服务进程里，服务本身也没了，没人能善后。
+package main
+
+import (
+	"flag"
+	"fmt"
+	"log"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+	"unsafe"
+
+	"pv/internal/sysproxy"
+
+	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/svc"
+	"golang.org/x/sys/windows/svc/mgr"
+)
+
+const serviceName = "pvproxy"
+
+type options struct {
+	cfg       string
+	mixed     int
+	api       string
+	secret    string
+	coreExe   string
+	statePath string
+	tun       bool   // 启动内核时直接接管 TUN（默认关，交给 GUI 用 PATCH /configs 打开）
+	tunState  string // TUN 开关状态文件：内核崩溃重启后按用户上次的选择恢复
+	ipcPath   string // GUI ↔ 服务 的本地套接字路径（空 = 不开 IPC）
+	ctl       string // 非空时按客户端模式执行一条 IPC 命令后退出
+}
+
+var opt options
+
+func main() {
+	var (
+		runMode   = flag.Bool("run", false, "前台运行（不进 SCM，便于调试）")
+		install   = flag.Bool("install", false, "安装为 Windows 服务（需管理员）")
+		uninstall = flag.Bool("uninstall", false, "卸载服务（需管理员）")
+		cleanup   = flag.Bool("cleanup", false, "清理系统代理残留后退出")
+	)
+	flag.StringVar(&opt.cfg, "f", "", "Clash 配置路径")
+	flag.IntVar(&opt.mixed, "mixed", 7890, "混合入站端口")
+	flag.StringVar(&opt.api, "api", "127.0.0.1:9090", "控制面地址")
+	flag.StringVar(&opt.secret, "secret", "", "控制面密钥")
+	flag.StringVar(&opt.coreExe, "exe", "", "pv-core.exe 路径（默认同目录）")
+	flag.StringVar(&opt.statePath, "state", "", "代理快照文件（默认同目录 sysproxy-state.json）")
+	flag.BoolVar(&opt.tun, "tun", false, "内核启动时直接接管 TUN（默认关；GUI 可用 PATCH /configs 随时开）")
+	flag.StringVar(&opt.tunState, "tun-state", "", "TUN 开关状态文件（默认同目录 pv-tun.state）")
+	flag.StringVar(&opt.ipcPath, "ipc", "", "GUI↔服务 的本地套接字（默认 %ProgramData%\\pv\\control.sock，传 none 关闭）")
+	flag.StringVar(&opt.ctl, "ctl", "", "客户端模式：status/proxy-on/proxy-off/restart/tun-on/tun-off/stop/configs")
+	flag.Parse()
+
+	exe, _ := os.Executable()
+	dir := filepath.Dir(exe)
+	if opt.coreExe == "" {
+		opt.coreExe = filepath.Join(dir, "pv-core.exe")
+	}
+	if opt.statePath == "" {
+		opt.statePath = filepath.Join(dir, "sysproxy-state.json")
+	}
+	if opt.tunState == "" {
+		opt.tunState = filepath.Join(dir, "pv-tun.state")
+	}
+	if opt.ipcPath == "" {
+		opt.ipcPath = filepath.Join(os.Getenv("ProgramData"), "pv", "control.sock")
+	}
+	if strings.EqualFold(opt.ipcPath, "none") {
+		opt.ipcPath = ""
+	}
+
+	if opt.ctl != "" {
+		if opt.ipcPath == "" {
+			log.Fatal("-ctl requires an IPC socket (do not pass -ipc none)")
+		}
+		utf8Console() // conhost 默认 936，中文日志会变乱码
+		if err := ctlCommand(opt.ctl, opt.ipcPath); err != nil {
+			log.Fatalf("%v", err)
+		}
+		return
+	}
+
+	// 落一份日志文件。SCM 模式下 stderr 没有接收方，出问题会完全无从查证；
+	// 前台调试时两边都写，方便同时看控制台和事后翻。
+	setupLogging(filepath.Join(os.Getenv("ProgramData"), "pv", "pv-svc.log"))
+
+	switch {
+	case *cleanup:
+		cleanupResidue()
+		return
+	case *install:
+		if err := installService(exe); err != nil {
+			log.Fatalf("安装服务失败: %v", err)
+		}
+		fmt.Println("已安装服务", serviceName, "，可用 `sc start pvproxy` 启动")
+		return
+	case *uninstall:
+		if err := uninstallService(); err != nil {
+			log.Fatalf("卸载服务失败: %v", err)
+		}
+		fmt.Println("已卸载服务", serviceName)
+		return
+	case *runMode:
+		if opt.cfg == "" {
+			log.Fatal("缺少 -f 配置路径")
+		}
+		h := &handler{mode: "foreground"}
+		// 前台调试进程：GUI 说退出就优雅收尾再撤。走 os.Exit 是因为
+		// waitConsole 正卡在读控制台，没有别的路能把它叫醒。
+		h.stopSelf = func() {
+			h.shutdown()
+			fmt.Println("已按 IPC 请求退出")
+			os.Exit(0)
+		}
+		if err := h.start(); err != nil {
+			log.Fatalf("启动失败: %v", err)
+		}
+		fmt.Println("前台运行中，Ctrl+C 退出（退出会自动还原系统代理）")
+		h.waitConsole()
+		return
+	}
+
+	h := &handler{mode: "service", stopSelf: stopViaSCM}
+	if err := svc.Run(serviceName, h); err != nil {
+		log.Fatalf("服务运行失败: %v", err)
+	}
+}
+
+// stopViaSCM 让 SCM 停自己。
+//
+// 服务**不能**自己 os.Exit：那样 SCM 看到的是"进程意外终止"，会按恢复策略把它重新拉起
+// （我们配的是 3s/5s/10s 连拉三次），用户点一次退出就变成三进三出。
+// 正解是发 Stop 控制码，让 SCM 走正常停止流程：它会给我们发 svc.Stop，
+// Execute 里照常 shutdown()（还原代理、杀内核），这是唯一"停干净且不会被拉起"的路径。
+func stopViaSCM() {
+	m, err := mgr.Connect()
+	if err != nil {
+		log.Printf("自停失败（连不上 SCM）: %v", err)
+		return
+	}
+	defer m.Disconnect()
+	s, err := m.OpenService(serviceName)
+	if err != nil {
+		log.Printf("自停失败（打不开服务 %s）: %v", serviceName, err)
+		return
+	}
+	defer s.Close()
+	if _, err := s.Control(svc.Stop); err != nil {
+		log.Printf("自停失败（Stop 控制码被拒）: %v", err)
+		return
+	}
+	log.Printf("已向 SCM 请求停止服务")
+}
+
+// ---- 服务处理器 ----
+
+type handler struct {
+	mu      sync.Mutex
+	cmd     *exec.Cmd
+	job     windows.Handle
+	orig    sysproxy.State
+	hasOrig bool
+	stopped bool
+
+	startedAt time.Time
+	ipc       *ipcServer
+
+	// mode 说明自己是怎么跑起来的，GUI 据此决定"退出"按钮的含义：
+	// service = 被 SCM 拉起（退出 = 停服务，不能真退，否则会被系统按恢复策略拉起）
+	// foreground = -run 调试进程（退出 = 关进程）
+	mode string
+	// stopSelf 由 main 按启动方式注入；nil 表示当前环境不支持自停。
+	stopSelf func()
+}
+
+func (h *handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<- svc.Status) (bool, uint32) {
+	const accepted = svc.AcceptStop | svc.AcceptShutdown | svc.AcceptPreShutdown
+	changes <- svc.Status{State: svc.StartPending}
+
+	if err := h.start(); err != nil {
+		log.Printf("启动失败: %v", err)
+		changes <- svc.Status{State: svc.Stopped}
+		return false, 1
+	}
+	changes <- svc.Status{State: svc.Running, Accepts: accepted}
+
+	for c := range r {
+		switch c.Cmd {
+		case svc.Interrogate:
+			changes <- c.CurrentStatus
+		case svc.Stop, svc.Shutdown, svc.PreShutdown:
+			// 关机/停服都走这里。PRESHUTDOWN 的窗口很短，先还原代理再做别的。
+			changes <- svc.Status{State: svc.StopPending}
+			h.shutdown()
+			return false, 0
+		}
+	}
+	h.shutdown()
+	return false, 0
+}
+
+func (h *handler) start() error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if h.startedAt.IsZero() {
+		h.startedAt = time.Now()
+	}
+
+	// 0. 先起 IPC 再起内核：GUI 不用等内核就绪就能连上，启动期也能看到进度和错误。
+	//    反过来说，内核起不来时服务会 return err，但 IPC 已经在了——GUI 至少能报"内核不可达"。
+	h.startIPCLocked()
+
+	// 1. 处理上次崩溃留下的残留：如果系统代理还指着我们，先还原
+	if st, err := sysproxy.LoadState(opt.statePath); err == nil {
+		cur, cerr := sysproxy.Snapshot()
+		if cerr == nil && sysproxy.IsOurs(cur, proxyAddr()) {
+			_ = sysproxy.Restore(st)
+			log.Printf("检测到上次残留的系统代理，已还原")
+		}
+	} else {
+		// 没有快照，但代理确实指着我们：至少关掉，别让用户上不了网
+		if cur, cerr := sysproxy.Snapshot(); cerr == nil && sysproxy.IsOurs(cur, proxyAddr()) {
+			cur.ProxyEnable = 0
+			_ = sysproxy.Restore(cur)
+			log.Printf("检测到残留但无快照，已关闭系统代理")
+		}
+	}
+
+	// 2. 快照当前状态并落盘（进程被强杀也能在下次启动还原）
+	if st, err := sysproxy.Snapshot(); err == nil {
+		h.orig, h.hasOrig = st, true
+		if err := sysproxy.SaveState(opt.statePath, st); err != nil {
+			log.Printf("保存代理快照失败: %v", err)
+		}
+	}
+
+	// 3. 起内核子进程（调用方已持锁）
+	if err := h.startCoreLocked(); err != nil {
+		return err
+	}
+
+	// 4. 等内核把端口监听起来再改系统代理，避免出现"代理已设、内核没起"的空窗。
+	//    端口不猜：问内核要 /configs 里的真实值（面板可能已经热改过）。
+	port := h.waitCorePortLocked(10 * time.Second)
+	if port == 0 {
+		log.Printf("警告：10 秒内没拿到内核真实端口，回退用 -mixed=%d", opt.mixed)
+		port = opt.mixed
+	}
+
+	if err := sysproxy.Apply(fmt.Sprintf("127.0.0.1:%d", port)); err != nil {
+		return fmt.Errorf("设置系统代理失败: %w", err)
+	}
+	log.Printf("系统代理已指向 127.0.0.1:%d，内核 pid=%d", port, h.cmd.Process.Pid)
+
+	// 5. IPC 已在步骤 0 起好了，这里什么都不用做
+	return nil
+}
+
+// startIPCLocked 起 IPC 监听，调用方必须持有 h.mu。幂等：已有实例就直接返回。
+func (h *handler) startIPCLocked() {
+	if opt.ipcPath == "" || h.ipc != nil {
+		return
+	}
+	s, err := newIPCServer(h, opt.ipcPath)
+	if err != nil {
+		log.Printf("IPC 启动失败（GUI 将无法控制服务）: %v", err)
+		return
+	}
+	h.ipc = s
+	go s.Run()
+	log.Printf("IPC 已监听 %s", opt.ipcPath)
+}
+
+// core 返回访问内核控制面的客户端。
+func (h *handler) core() *coreAPI { return newCoreAPI(opt.api, opt.secret) }
+
+// waitCorePortLocked 等内核控制面可用，返回它**实际**监听的混合端口。
+// 调用方必须持有 h.mu（这里只用 h.cmd 读取 pid，不阻塞锁的语义）。
+func (h *handler) waitCorePortLocked(timeout time.Duration) int {
+	api := h.core()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if _, err := api.version(); err == nil {
+			if cfg, err := api.configs(); err == nil && cfg.MixedPort > 0 {
+				return cfg.MixedPort
+			}
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	return 0
+}
+
+// coreArgs 组装内核命令行。服务与安装服务共用一份，避免两处漂移。
+func coreArgs() []string {
+	args := []string{
+		"-f", opt.cfg,
+		"-mixed", fmt.Sprint(opt.mixed),
+		"-api", opt.api,
+		"-tun-state", opt.tunState,
+	}
+	if opt.secret != "" {
+		args = append(args, "-secret", opt.secret)
+	}
+	if opt.tun {
+		args = append(args, "-tun")
+	}
+	return args
+}
+
+// startCoreLocked 启动内核子进程，调用方必须已持有 h.mu。
+func (h *handler) startCoreLocked() error {
+	args := coreArgs()
+	cmd := exec.Command(opt.coreExe, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
+	logPath := filepath.Join(filepath.Dir(opt.statePath), "pv-core.log")
+	if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
+		cmd.Stdout = f
+		cmd.Stderr = f
+	}
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("启动内核失败: %w", err)
+	}
+	h.cmd = cmd
+	h.bindToJob(cmd.Process.Pid) // 父进程被强杀时，子进程跟着一起死，不留孤儿
+	go h.watch(cmd)
+	return nil
+}
+
+// bindToJob 把子进程放进一个"关闭即杀"的作业对象。
+// 没有这一步，服务被强杀后内核会变成孤儿进程继续占着端口和系统代理。
+func (h *handler) bindToJob(pid int) {
+	job, err := windows.CreateJobObject(nil, nil)
+	if err != nil {
+		log.Printf("创建作业对象失败: %v", err)
+		return
+	}
+	info := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{
+		BasicLimitInformation: windows.JOBOBJECT_BASIC_LIMIT_INFORMATION{
+			LimitFlags: windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+		},
+	}
+	if _, err := windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation,
+		uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); err != nil {
+		log.Printf("设置作业对象失败: %v", err)
+		return
+	}
+	ph, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(pid))
+	if err != nil {
+		log.Printf("打开子进程失败: %v", err)
+		return
+	}
+	defer windows.CloseHandle(ph)
+	if err := windows.AssignProcessToJobObject(job, ph); err != nil {
+		log.Printf("绑定子进程到作业对象失败: %v", err)
+	}
+	h.job = job
+}
+
+// watch 守护单个子进程：意外退出就重启；连续失败则还原代理并停止重试，避免无限重启把机器拖死。
+func (h *handler) watch(c *exec.Cmd) {
+	err := c.Wait()
+	h.mu.Lock()
+	stopped := h.stopped
+	superseded := h.cmd != c // IPC 触发的重启已经把 cmd 换掉了，这个 watcher 不该再插手
+	h.mu.Unlock()
+	if stopped {
+		return
+	}
+	if superseded {
+		log.Printf("旧内核进程已退出（手动重启接替）: %v", err)
+		return
+	}
+	log.Printf("内核进程退出: %v，2 秒后重启", err)
+
+	for i := 1; i <= 3; i++ {
+		time.Sleep(2 * time.Second)
+		h.mu.Lock()
+		if h.stopped {
+			h.mu.Unlock()
+			return
+		}
+		err := h.startCoreLocked()
+		h.mu.Unlock()
+		if err == nil {
+			return // 新子进程有自己的 watcher
+		}
+		log.Printf("重启内核失败（第 %d 次）: %v", i, err)
+	}
+	log.Printf("连续失败 3 次，还原系统代理后停止重试")
+	h.restoreProxy()
+}
+
+func (h *handler) shutdown() {
+	h.mu.Lock()
+	if h.stopped {
+		h.mu.Unlock()
+		return
+	}
+	h.stopped = true
+	cmd := h.cmd
+	ipc := h.ipc
+	h.ipc = nil
+	h.mu.Unlock()
+
+	// 先关 IPC：GUI 立刻就知道服务在收尾，不会继续发请求
+	if ipc != nil {
+		ipc.Close()
+	}
+
+	// 先还原代理：这是最要紧的一步，宁可内核没关干净，也不能让用户断网
+	h.restoreProxy()
+
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+	}
+	log.Printf("已停止，系统代理已还原")
+}
+
+func (h *handler) restoreProxy() {
+	h.mu.Lock()
+	st, ok := h.orig, h.hasOrig
+	h.mu.Unlock()
+	if !ok {
+		return
+	}
+	if err := sysproxy.Restore(st); err != nil {
+		log.Printf("还原系统代理失败: %v", err)
+	}
+}
+
+func (h *handler) waitConsole() {
+	// 前台模式：收到 Ctrl+C / 关窗口就还原代理再退出
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, os.Interrupt, syscall.SIGTERM)
+	<-ch
+	h.shutdown()
+}
+
+func proxyAddr() string { return fmt.Sprintf("127.0.0.1:%d", opt.mixed) }
+
+// cleanupResidue 供 -cleanup 使用：还原到快照；没有快照就关掉指向我们的代理。
+func cleanupResidue() {
+	if st, err := sysproxy.LoadState(opt.statePath); err == nil {
+		if err := sysproxy.Restore(st); err != nil {
+			log.Fatalf("还原失败: %v", err)
+		}
+		fmt.Println("已按快照还原系统代理")
+		return
+	}
+	cur, err := sysproxy.Snapshot()
+	if err != nil {
+		log.Fatalf("读取系统代理失败: %v", err)
+	}
+	if cur.ProxyEnable == 1 && cur.ProxyServer != "" {
+		cur.ProxyEnable = 0
+		if err := sysproxy.Restore(cur); err != nil {
+			log.Fatalf("关闭系统代理失败: %v", err)
+		}
+		fmt.Println("已关闭系统代理（无快照，按残留处理）")
+		return
+	}
+	fmt.Println("没有残留，无需处理")
+}
+
+func installService(exe string) error {
+	m, err := mgr.Connect()
+	if err != nil {
+		return fmt.Errorf("连接服务管理器失败（需要管理员权限）: %w", err)
+	}
+	defer m.Disconnect()
+
+	if s, err := m.OpenService(serviceName); err == nil {
+		s.Close()
+		return fmt.Errorf("服务 %s 已存在，先 -uninstall", serviceName)
+	}
+	// 服务自身的启动参数和内核参数同名同义（-f/-mixed/-api/-tun-state/-secret/-tun），
+	// 所以直接复用 coreArgs()；只有 -ipc 是**服务独有**的，必须显式带上，
+	// 否则安装时改过套接字路径的机器，GUI 会去默认路径找不到服务。
+	args := coreArgs()
+	if opt.ipcPath == "" {
+		args = append(args, "-ipc", "none")
+	} else {
+		args = append(args, "-ipc", opt.ipcPath)
+	}
+	s, err := m.CreateService(serviceName, exe, mgr.Config{
+		DisplayName: "PV Proxy Core",
+		Description: "pv-core 代理内核守护进程：崩溃自愈、关机/停服自动还原系统代理",
+		StartType:   mgr.StartAutomatic,
+	}, args...)
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	// 失败自动重启（1 分钟内 3 次）
+	_ = s.SetRecoveryActions([]mgr.RecoveryAction{
+		{Type: mgr.ServiceRestart, Delay: 3 * time.Second},
+		{Type: mgr.ServiceRestart, Delay: 5 * time.Second},
+		{Type: mgr.ServiceRestart, Delay: 10 * time.Second},
+	}, 60)
+	return nil
+}
+
+func uninstallService() error {
+	m, err := mgr.Connect()
+	if err != nil {
+		return fmt.Errorf("连接服务管理器失败（需要管理员权限）: %w", err)
+	}
+	defer m.Disconnect()
+	s, err := m.OpenService(serviceName)
+	if err != nil {
+		return fmt.Errorf("服务不存在: %w", err)
+	}
+	defer s.Close()
+	// 卸载前先停服并还原代理
+	_, _ = s.Control(svc.Stop)
+	time.Sleep(1 * time.Second)
+	cleanupResidue()
+	return s.Delete()
+}

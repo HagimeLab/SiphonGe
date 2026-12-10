@@ -1,0 +1,515 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	_ "net/http/pprof"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"pv/internal/api"
+	"pv/internal/config"
+	"pv/internal/inbound"
+	"pv/internal/logbuf"
+	"pv/internal/outbound"
+	"pv/internal/provider"
+	"pv/internal/router"
+	"pv/internal/rule"
+	"pv/internal/sub"
+	"pv/internal/tun"
+)
+
+func main() {
+	cfgPath := flag.String("f", "", "配置文件路径")
+	geoFlag := flag.String("geoip", "", "geoip.dat 路径（默认自动在配置目录/当前目录查找）")
+	geositeFlag := flag.String("geosite", "", "geosite.dat 路径（默认自动在配置目录/当前目录查找）")
+	tunOn := flag.Bool("tun", false, "启用 WinTun 虚拟网卡（需管理员 + exe 同目录 wintun.dll）")
+	tunState := flag.String("tun-state", "", "TUN 开关状态文件（传入时：起停状态落盘，重启后自动恢复）")
+	tunCheck := flag.Bool("tun-check", false, "只做 TUN 前置检查后退出")
+	tunName := flag.String("tun-name", "pv-tun", "TUN 适配器名")
+	tunMTU := flag.Int("tun-mtu", 1500, "TUN MTU")
+	tunAddr := flag.String("tun-ip", "198.18.0.1", "TUN 网卡地址")
+	tunDNS := flag.String("tun-dns", "1.1.1.1", "下发给应用的 DNS")
+	tunV6 := flag.Bool("tun-ipv6", false, "同时接管 IPv6（::/1 与 8000::/1）")
+	tunSteal := flag.Bool("tun-steal", false, "已有其它 TUN（Clash/Mihomo/WireGuard）接管时仍强制接管（默认拒绝，防止整机断网）")
+	tunVerbose := flag.Bool("tun-log", false, "打开 TUN 的逐连接日志")
+	tunMaxUDP := flag.Int("tun-max-udp", 2048, "TUN 并发 UDP 会话上限（QUIC/DNS 风暴保护，超限丢弃）")
+	tunMaxUDPPer := flag.Int("tun-max-udp-per", 64, "单个目的 IP 的 UDP 会话上限（防单个 App 的 QUIC 重试吃满全表）")
+	tunMaxTCP := flag.Int("tun-max-tcp", 2048, "TUN 并发 TCP 连接上限（超限直接 RST）")
+	tunDNSBypass := flag.Bool("tun-dns-bypass", true, "把系统自带 DNS 走物理链路（不进隧道，防止 DNS 重试风暴）")
+	tunFakeIP := flag.Bool("tun-fakeip", true, "域名 → 假 IP，让 DOMAIN/DOMAIN-SUFFIX 规则在 TUN 路径上生效")
+	tunFakeRange := flag.String("tun-fakeip-range", "198.19.0.0/16", "fake-ip 网段（不能与 -tun-ip 重叠）")
+	mixedPort := flag.Int("mixed", 0, "覆盖混合入站端口")
+	apiAddr := flag.String("api", "", "覆盖 external-controller 监听地址")
+	secret := flag.String("secret", "", "覆盖 API secret")
+	statsOnly := flag.Bool("stats", false, "只打印解析与编译统计后退出")
+	bench := flag.Bool("bench", false, "运行规则匹配基准测试后退出")
+	benchN := flag.Int("bench-n", 200000, "基准测试迭代次数")
+	probeName := flag.String("probe", "", "探测单个节点：传节点名")
+	probeAll := flag.Bool("probe-all", false, "并发探测全部节点并排名")
+	probeTarget := flag.String("probe-target", "cp.cloudflare.com:80", "探测目标 host:port（建议明文 80）")
+	probePath := flag.String("probe-path", "/generate_204", "探测目标的 HTTP 路径")
+	probeTimeout := flag.Duration("probe-timeout", 8*time.Second, "单节点超时")
+	probeConc := flag.Int("probe-conc", 12, "probe-all 并发数")
+	debug := flag.Bool("debug", false, "打印拨号各阶段")
+	tsv := flag.String("probe-tsv", "", "把探测结果写成 TSV 文件")
+	udpProbe := flag.String("udp-probe", "", "对该节点做一次 UDP(DNS) 探测")
+	udpTarget := flag.String("udp-target", "1.1.1.1:53", "UDP 探测目标")
+	watch := flag.Bool("watch", true, "监听配置文件变化并热重载")
+	health := flag.Bool("health", true, "周期探测 url-test/fallback 组成员，按延迟自动选路")
+	flag.Parse()
+
+	// 日志同时进 stderr 与环形缓冲：面板的实时日志（GET /logs）靠这个缓冲。
+	log.SetOutput(io.MultiWriter(os.Stderr, logbuf.Default()))
+
+	// PV_PPROF=127.0.0.1:6060 打开 pprof（排查内存/协程用）
+	if addr := os.Getenv("PV_PPROF"); addr != "" {
+		go func() { log.Printf("[pprof] %s", addr); log.Println(http.ListenAndServe(addr, nil)) }()
+	}
+
+	if *cfgPath == "" {
+		log.Fatal("必须通过 -f 指定配置文件")
+	}
+
+	t0 := time.Now()
+	cfg, err := sub.Load(context.Background(), *cfgPath)
+	if err != nil {
+		log.Fatalf("加载配置失败: %v", err)
+	}
+	loadMS := time.Since(t0).Milliseconds()
+
+	// proxy-providers：订阅里最常见的"节点不写在主配置"的形态。
+	// 只解析不注入时节点表是空的，规则全塌到 MATCH，看上去能上网其实全直连。
+	var pm *provider.Manager
+	if len(cfg.ProxyProviders) > 0 {
+		pm = provider.New(cfg.ProxyProviders, filepath.Dir(*cfgPath), log.Printf)
+		bp := time.Now()
+		got := pm.Bootstrap(context.Background())
+		added := pm.Apply(cfg)
+		log.Printf("[provider] %d 个 provider：缓存加载 %d 个节点，注入后新增 %d 个（%d ms）",
+			pm.Len(), got, added, time.Since(bp).Milliseconds())
+	}
+
+	t1 := time.Now()
+	geoPath := *geoFlag
+	if geoPath == "" {
+		// 默认在配置文件同目录找 geoip.dat，其次当前目录
+		dir := filepath.Dir(*cfgPath)
+		for _, cand := range []string{filepath.Join(dir, "geoip.dat"), "geoip.dat"} {
+			if _, err := os.Stat(cand); err == nil {
+				geoPath = cand
+				break
+			}
+		}
+	}
+	var geo *rule.GeoIP
+	if geoPath != "" {
+		geo, err = rule.LoadGeoIP(geoPath)
+		if err != nil {
+			log.Printf("geoip.dat 加载失败（GEOIP 规则将跳过）: %v", err)
+		} else if geo != nil {
+			log.Printf("geoip.dat 已索引: %s", geoPath)
+		}
+	}
+	// geosite.dat：GEOSITE 规则的数据源。找不到时不是错误，只是 GEOSITE 会记为未实现
+	// （并在启动统计里明确列出来，避免"以为在分流其实是透明规则"）。
+	gsPath := *geositeFlag
+	if gsPath == "" {
+		dir := filepath.Dir(*cfgPath)
+		for _, cand := range []string{filepath.Join(dir, "geosite.dat"), "geosite.dat"} {
+			if _, err := os.Stat(cand); err == nil {
+				gsPath = cand
+				break
+			}
+		}
+	}
+	if gsPath != "" {
+		log.Printf("geosite.dat: %s（GEOSITE 规则出现时才加载）", gsPath)
+	}
+
+	// rule-providers：RULE-SET 的数据源。同样先读缓存，缺缓存才同步拉。
+	var rm *provider.RuleManager
+	if len(cfg.RuleProviders) > 0 {
+		rm = provider.NewRules(cfg.RuleProviders, filepath.Dir(*cfgPath), log.Printf)
+		rp := time.Now()
+		ok := rm.Bootstrap(context.Background())
+		log.Printf("[rule-provider] %d 个 provider：%d 个已加载（%d ms）", rm.Len(), ok, time.Since(rp).Milliseconds())
+	}
+
+	var src rule.Sources
+	if gsPath != "" || rm != nil {
+		src = &provider.Sources{GeoPath: gsPath, Rules: rm, Logf: log.Printf}
+	}
+
+	engine := rule.CompileWithSources(cfg.Rules, geo, src)
+	compileMS := time.Since(t1).Milliseconds()
+	geo = nil // 原始数据只在编译期用，之后交给 GC
+	runtime.GC()
+
+	printStats(cfg, engine, loadMS, compileMS)
+
+	if *statsOnly {
+		return
+	}
+	if *bench {
+		runBench(engine, *benchN)
+		return
+	}
+
+	r, err := router.New(cfg, engine)
+	if err != nil {
+		log.Fatalf("构建路由失败: %v", err)
+	}
+	defer r.Close()
+	r.SetGeoPath(geoPath)
+	if src != nil {
+		r.SetSources(src) // 热重载时用它重新展开 GEOSITE / RULE-SET
+	}
+	if pm != nil {
+		r.SetProviders(pm) // 之后每次热重载都会先注入 provider 节点
+	}
+
+	port := cfg.MixedPort
+	if port == 0 {
+		port = cfg.Port
+	}
+	if port == 0 {
+		port = 7890
+	}
+	if *mixedPort != 0 {
+		port = *mixedPort
+	}
+
+	if *debug {
+		outbound.Debug = true
+	}
+
+	probeTSV = *tsv
+
+	tunCfg := tun.Config{
+		Name: *tunName, MTU: *tunMTU, Addr: *tunAddr, DNS: *tunDNS,
+		IPv6: *tunV6, Timeout: 5 * time.Minute, Verbose: *tunVerbose,
+		MaxUDP: *tunMaxUDP, MaxUDPPer: *tunMaxUDPPer, MaxTCP: *tunMaxTCP, DNSBypass: *tunDNSBypass, FakeIP: *tunFakeIP, FakeIPRange: *tunFakeRange, Steal: *tunSteal,
+	}
+	// TUN 网卡被系统删掉（睡眠唤醒/驱动重置）时，内核已经救不回来：
+	// 退出进程让守护进程重建，而不是留一个"路由指向不存在的隧道"的假分流在跑。
+	// 退出时 /1 路由随网卡一起消失，系统会立刻回到直连，不会断网。
+	tunCfg.OnFatal = func(msg string) {
+		log.Printf("[TUN 致命] %s；内核退出，交给守护进程重建", msg)
+		os.Exit(3)
+	}
+	if *tunVerbose {
+		tunCfg.Logf = log.Printf
+	} else {
+		tunCfg.Logf = func(string, ...any) {}
+	}
+	if *tunCheck {
+		lines := tun.Check(tunCfg)
+		for _, l := range lines {
+			log.Printf("[TUN 检查] %s", l)
+		}
+		return
+	}
+
+	if !*health {
+		r.SetHealth(false)
+	}
+
+	{
+		nt, np := normTarget(*probeTarget, *probePath)
+		probeTarget, probePath = &nt, &np
+	}
+
+	if *udpProbe != "" {
+		runUDPProbe(r, *udpProbe, *udpTarget, *probeTimeout)
+		return
+	}
+	if *probeName != "" {
+		runProbe(r, *probeName, *probeTarget, *probePath, *probeTimeout)
+		return
+	}
+	if *probeAll {
+		runProbeAll(r, cfg, *probeTarget, *probePath, *probeTimeout, *probeConc)
+		return
+	}
+
+	listenOn := fmt.Sprintf("127.0.0.1:%d", port)
+	if cfg.AllowLan {
+		// 只有显式 allow-lan 才可能监听 0.0.0.0，默认绝不把代理暴露到局域网
+		host := cfg.BindAddress
+		if host == "" || host == "*" {
+			host = "0.0.0.0"
+		}
+		listenOn = net.JoinHostPort(host, fmt.Sprint(port))
+	}
+	ln, err := net.Listen("tcp", listenOn)
+	if err != nil {
+		log.Fatalf("监听 %s 失败: %v", listenOn, err)
+	}
+	mx := inbound.NewMixed(ln, r.Decide)
+	go func() {
+		// Serve 只在 Accept 失败且不是"换端口"时返回，所以不用再判空。
+		log.Printf("入站停止: %v", mx.Serve())
+	}()
+	log.Printf("混合入站已监听 %s", listenOn)
+
+	addr := cfg.ExternalController
+	if addr == "" {
+		addr = "127.0.0.1:9090"
+	}
+	if *apiAddr != "" {
+		addr = *apiAddr
+	}
+	sc := cfg.Secret
+	if *secret != "" {
+		sc = *secret
+	}
+	tm := &trafficSrc{mx: mx}
+	as := api.New(addr, sc, r, cfg, tm)
+	// 端口/allow-lan 热改：换监听器，并同步系统代理里指向本机的端口，
+	// 否则面板改完端口后系统代理仍指着旧端口，用户就上不了网了。
+	as.SetInbound(mx)
+	as.SetOnPortChange(func(oldAddr, newAddr string) {
+		log.Printf("[入站] 监听地址已切换 %s → %s", oldAddr, newAddr)
+		fixSystemProxy(oldAddr, newAddr)
+	})
+	if pm != nil {
+		as.SetProviders(pm) // 暴露 /providers/proxies 与手动刷新
+	}
+	if rm != nil {
+		as.SetRuleProviders(rm) // 暴露 /providers/rules 与手动刷新
+	}
+	// 面板或脚本调 PUT /configs 时，走同一条热重载路径（读盘 → 编译 → 原子切换）。
+	var wt *watcher
+	if *watch {
+		wt = newWatcher(*cfgPath, r)
+	}
+	as.SetReloader(func(p string, force bool) error {
+		if p == "" {
+			p = *cfgPath
+			if wt != nil {
+				p = wt.current()
+			}
+		}
+		if wt == nil {
+			_, err := r.ReloadFromFile(p, force)
+			return err
+		}
+		return wt.reload(p, force)
+	})
+	// "已监听"只在真正 bind 成功后才打（端口占用/写法非法时不会假报成功）。
+	as.SetOnReady(func(a net.Addr) {
+		log.Printf("external-controller 已监听 %s（secret=%v）", a, sc != "")
+	})
+	go func() {
+		if err := as.ListenAndServe(); err != nil {
+			log.Printf("API 停止: %v", err)
+		}
+	}()
+
+	if wt != nil {
+		log.Printf("已监听配置文件变化（%s，每 2s 检查）", *cfgPath)
+		go wt.run()
+	}
+
+	// provider / rule-provider 的定时刷新：成功后统一走一条热重载路径，
+	// 新节点、新规则集合都要重新编译才会生效。
+	if pm != nil || rm != nil {
+		reloadNow := func(why string) {
+			p := *cfgPath
+			if wt != nil {
+				p = wt.current()
+			}
+			if _, err := r.ReloadFromFile(p, false); err != nil {
+				log.Printf("[%s] 刷新后重载失败，继续用旧配置: %v", why, err)
+				return
+			}
+			log.Printf("[%s] 已刷新并热重载（节点 %d，规则 %d）", why, len(r.Nodes())-2, r.Engine().Len())
+		}
+		if pm != nil {
+			go pm.Run(context.Background(), func() { reloadNow("provider") })
+		}
+		if rm != nil {
+			go rm.Run(context.Background(), func() { reloadNow("rule-provider") })
+		}
+	}
+
+	// TUN 放在入站/API 都起来之后：它一开就接管全网，前面任何一步失败都不该先把网断掉。
+	// 运行期由 tunCtl 管：-tun 决定启动时是否直接接管，PATCH /configs 可以随时起停。
+	tc := &tunCtl{cfg: tunCfg, r: r, tm: tm, statePath: *tunState}
+	as.SetTUN(tc)
+	defer tc.Close()
+	if *tunOn {
+		if err := tc.SetTUNEnable(true); err != nil {
+			log.Printf("[TUN] 启动失败（继续只提供 Mixed 入站）: %v", err)
+		} else {
+			log.Printf("[TUN] 已接管系统流量（退出时会删路由）")
+		}
+	} else if restored, err := tc.restore(); restored {
+		if err != nil {
+			log.Printf("[TUN] %v（继续只提供 Mixed 入站）", err)
+		} else {
+			log.Printf("[TUN] 按上次状态自动接管系统流量（-tun-state %s）", *tunState)
+		}
+	}
+
+	// 周期性输出运行态，便于观察内存曲线
+	go func() {
+		t := time.NewTicker(30 * time.Second)
+		defer t.Stop()
+		for range t.C {
+			act, tot, up, down := mx.Stats()
+			if tu := tm.tun.Load(); tu != nil {
+				tuUp, tuDown, tuAct := tu.Traffic()
+				up += tuUp
+				down += tuDown
+				act += tuAct
+			}
+			log.Printf("[运行态] 活跃连接=%d 累计=%d 上行=%s 下行=%s",
+				act, tot, human(up), human(down))
+		}
+	}()
+
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+	<-sig
+	log.Print("正在退出…")
+	_ = as.Close()
+	_ = mx.Close()
+}
+
+// trafficSrc 汇总各入站的流量：Mixed 与 TUN 的计数相加。
+// TUN 在 API 起来之后才启动，所以用原子指针后挂。
+// 早先 /traffic 只看 Mixed，开 TUN 时 down 恒为 0（TUN 侧把两个方向都丢了）。
+type trafficSrc struct {
+	mx  *inbound.Mixed
+	tun atomic.Pointer[tun.Tun]
+}
+
+func (t *trafficSrc) Snapshot() (up, down, active int64) {
+	up, down, active = t.mx.Snapshot()
+	if tu := t.tun.Load(); tu != nil {
+		tuUp, tuDown, tuAct := tu.Traffic()
+		up += tuUp
+		down += tuDown
+		active += tuAct
+	}
+	return up, down, active
+}
+
+func printStats(cfg *config.Config, engine *rule.Engine, loadMS, compileMS int64) {
+	st := cfg.Stats
+	es := engine.Stats()
+
+	log.Printf("配置解析: %d ms，节点 %d（失败 %d），分组 %d，规则 %d，rule-providers %d",
+		loadMS, st.Proxies, st.ProxyFailed, st.Groups, st.Rules, st.RuleProviders)
+	log.Printf("规则编译: %d ms，可匹配 %d 条，未实现 %d 条，集合展开 %d 项",
+		compileMS, len(engine.Raw()), es.Unsupported, es.Expanded)
+
+	kinds := make([]string, 0, len(es.ByKind))
+	for k := range es.ByKind {
+		kinds = append(kinds, string(k))
+	}
+	sort.Strings(kinds)
+	for _, k := range kinds {
+		log.Printf("  %-16s %d", k, es.ByKind[rule.Kind(k)])
+	}
+	if len(es.UnsupportedK) > 0 {
+		uk := make([]string, 0, len(es.UnsupportedK))
+		for k := range es.UnsupportedK {
+			uk = append(uk, string(k))
+		}
+		sort.Strings(uk)
+		for _, k := range uk {
+			log.Printf("  [未实现] %-16s %d", k, es.UnsupportedK[rule.Kind(k)])
+		}
+	}
+	for _, w := range st.Warnings {
+		log.Printf("  [告警] %s", w)
+	}
+}
+
+func runBench(engine *rule.Engine, n int) {
+	ctxs := buildCtxs(engine)
+	if len(ctxs) == 0 {
+		log.Print("没有可用于基准测试的规则")
+		return
+	}
+	log.Printf("基准：%d 条上下文 × %d 轮，规则数 %d", len(ctxs), n, engine.Len())
+
+	run := func(name string, fn func(*rule.Ctx) rule.Result) {
+		// 预热
+		for _, c := range ctxs {
+			fn(c)
+		}
+		start := time.Now()
+		hit := 0
+		for i := 0; i < n; i++ {
+			if fn(ctxs[i%len(ctxs)]).Matched {
+				hit++
+			}
+		}
+		d := time.Since(start)
+		per := float64(d.Nanoseconds()) / float64(n)
+		log.Printf("%-12s 总耗时 %8.1f ms  单次 %7.0f ns  命中率 %.1f%%",
+			name, float64(d.Milliseconds()), per, float64(hit)*100/float64(n))
+	}
+
+	run("索引匹配", engine.Match)
+	run("线性扫描", engine.MatchLinear)
+}
+
+func buildCtxs(engine *rule.Engine) []*rule.Ctx {
+	var ctxs []*rule.Ctx
+	seen := make(map[string]bool)
+	for _, raw := range engine.Raw() {
+		e, err := rule.Parse(raw)
+		if err != nil {
+			continue
+		}
+		switch e.Kind {
+		case rule.KDomain:
+			if !seen[e.Payload] && len(ctxs) < 500 {
+				seen[e.Payload] = true
+				ctxs = append(ctxs, &rule.Ctx{Host: e.Payload, DstPort: 443, Network: "tcp"})
+			}
+		case rule.KDomainSuffix:
+			h := "www." + strings.TrimPrefix(e.Payload, ".")
+			if !seen[h] && len(ctxs) < 500 {
+				seen[h] = true
+				ctxs = append(ctxs, &rule.Ctx{Host: h, DstPort: 443, Network: "tcp"})
+			}
+		}
+	}
+	// 补一些必然不命中的域名，避免只测命中路径
+	for i := 0; len(ctxs) < 500 && i < 100; i++ {
+		h := fmt.Sprintf("no-such-host-%d.example.invalid", i)
+		ctxs = append(ctxs, &rule.Ctx{Host: h, DstPort: 443, Network: "tcp"})
+	}
+	return ctxs
+}
+
+func human(b int64) string {
+	const unit = 1024
+	if b < unit {
+		return fmt.Sprintf("%d B", b)
+	}
+	div, exp := int64(unit), 0
+	for n := b / unit; n >= unit; n /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %cB", float64(b)/float64(div), "KMGTPE"[exp])
+}

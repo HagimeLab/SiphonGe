@@ -1,0 +1,178 @@
+package router
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"net/netip"
+	"strconv"
+	"sync"
+	"time"
+
+	"pv/internal/netx"
+	"pv/internal/outbound"
+	"pv/internal/rule"
+	"pv/internal/track"
+	"pv/internal/tun"
+)
+
+// TUNBridge 把 TUN 里的每一条连接接到路由上：
+// 用目的地址（fake-ip 时用反查出来的域名）构造匹配上下文 → 选路拿租约 → 拨号 → 把租约绑到连接生命周期。
+//
+// 这样 TUN 和 Mixed 入站走的是**同一套规则与同一套出站**，
+// 不会出现"浏览器走代理是一个节点、游戏走 TUN 是另一个节点"的割裂。
+type TUNBridge struct {
+	R *Router
+
+	// 域名 → 真实 IP 的短缓存。fake-ip 场景下 DstIP 是假的，
+	// 而 GEOIP / IP-CIDR 规则（本机订阅 123 + 11 + 2 条）必须拿真 IP 才能判对，
+	// 所以按域名解析一次，5 分钟内复用。解析走 netx.Resolve（绑物理网卡，不会回环进 TUN）。
+	mu  sync.Mutex
+	ips map[string]dnsIP
+}
+
+type dnsIP struct {
+	ip  netip.Addr
+	exp time.Time
+}
+
+var _ tun.Handler = (*TUNBridge)(nil)
+
+func (b *TUNBridge) resolve(host string) netip.Addr {
+	b.mu.Lock()
+	if e, ok := b.ips[host]; ok && time.Now().Before(e.exp) {
+		b.mu.Unlock()
+		return e.ip
+	}
+	b.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	addrs, err := netx.Resolve(ctx, host)
+	if err != nil || len(addrs) == 0 {
+		return netip.Addr{}
+	}
+	ip := addrs[0]
+
+	b.mu.Lock()
+	if b.ips == nil || len(b.ips) > 8192 {
+		b.ips = make(map[string]dnsIP, 256)
+	}
+	b.ips[host] = dnsIP{ip: ip, exp: time.Now().Add(5 * time.Minute)}
+	b.mu.Unlock()
+	return ip
+}
+
+
+// target 生成真正要拨的目标：有域名就拨域名（DNS 由出站或直连自己解析）。
+func target(dst netip.AddrPort, host string) string {
+	if host != "" {
+		return net.JoinHostPort(host, strconv.Itoa(int(dst.Port())))
+	}
+	return dst.String()
+}
+
+// fillDst 把目的地址填进匹配上下文（4 字节 / 16 字节，规则引擎按长度区分 IPv4/IPv6）。
+func fillDst(c *rule.Ctx, a netip.Addr) {
+	ip := a.Unmap()
+	if ip.Is4() {
+		c.DstIP = ip.AsSlice()
+		return
+	}
+	a16 := ip.As16()
+	c.DstIP = a16[:]
+}
+
+// route 选路，并返回给面板看的决策。域名场景走两段：
+//
+//	第一段：不带 DstIP 直接匹配。命中的规则前面没有 IP 类规则时，结果就是最终结果，
+//	        一次 DNS 都不用做（被墙域名的系统解析要 2 秒超时才失败，白等）。
+//	第二段：命中位置之前存在 GEOIP/IP-CIDR 这类规则，必须拿真 IP 才能判对，
+//	        解析一次（5 分钟缓存）后重新匹配。
+func (b *TUNBridge) route(dst netip.AddrPort, host, network string) (*outbound.Lease, *track.Decision) {
+	c := &rule.Ctx{Network: network, DstPort: dst.Port(), Host: host}
+	if host == "" {
+		fillDst(c, dst.Addr())
+		return b.R.Decide(c)
+	}
+
+	first, idx, d := b.R.DecideIdx(c)
+	if idx >= 0 && !b.R.NeedsIPBefore(idx) {
+		return first, d
+	}
+	first.Release()
+
+	if real := b.resolve(host); real.IsValid() {
+		fillDst(c, real)
+	}
+	return b.R.Decide(c)
+}
+
+func addrString(a netip.Addr) string {
+	if !a.IsValid() {
+		return ""
+	}
+	return a.Unmap().String()
+}
+
+func (b *TUNBridge) DialTCP(ctx context.Context, src, dst netip.AddrPort, host string) (net.Conn, func(), error) {
+	ls, d := b.route(dst, host, "tcp")
+	if ls == nil {
+		return nil, nil, fmt.Errorf("没有可用出站")
+	}
+	conn, err := ls.OB.Dial(ctx, "tcp", target(dst, host))
+	if err != nil {
+		ls.Release()
+		return nil, nil, fmt.Errorf("%s: %w", ls.OB.Tag(), err)
+	}
+	tc := track.Default().Add(track.Meta{
+		Network:  "tcp",
+		Type:     "TUN",
+		SrcIP:    addrString(src.Addr()),
+		SrcPort:  src.Port(),
+		DstIP:    addrString(dst.Addr()),
+		DstPort:  dst.Port(),
+		Host:     host,
+		Decision: *d,
+	}, func() error { return conn.Close() })
+	// TUN 侧只拿得到远端连接：写 = 上行，读 = 下行。
+	wrapped := track.WrapRemote(conn, tc)
+	release := func() {
+		tc.Done()
+		ls.Release()
+	}
+	return wrapped, release, nil
+}
+
+func (b *TUNBridge) OpenUDP(ctx context.Context, src, dst netip.AddrPort, host string) (tun.UDPSession, func(), error) {
+	ls, d := b.route(dst, host, "udp")
+	if ls == nil {
+		return nil, nil, fmt.Errorf("没有可用出站")
+	}
+	uo, ok := ls.OB.(outbound.UDPOutbound)
+	if !ok {
+		ls.Release()
+		return nil, nil, fmt.Errorf("出站 %s 不支持 UDP", ls.OB.Tag())
+	}
+	s, err := uo.OpenUDP(ctx)
+	if err != nil {
+		ls.Release()
+		return nil, nil, fmt.Errorf("%s: %w", ls.OB.Tag(), err)
+	}
+	tc := track.Default().Add(track.Meta{
+		Network:  "udp",
+		Type:     "TUN-UDP",
+		SrcIP:    addrString(src.Addr()),
+		SrcPort:  src.Port(),
+		DstIP:    addrString(dst.Addr()),
+		DstPort:  dst.Port(),
+		Host:     host,
+		Decision: *d,
+	}, func() error { return s.Close() })
+	wrapped := track.WrapSession(s, tc)
+	release := func() {
+		tc.Done()
+		ls.Release()
+	}
+	return wrapped, release, nil
+}
