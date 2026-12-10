@@ -1117,6 +1117,19 @@ $env:GOPROXY='https://goproxy.cn,direct'; $env:GOSUMDB='off'; $env:GOTOOLCHAIN='
 C:\Go\bin\go.exe build -trimpath -ldflags "-s -w" -o bin\siphonge-core.exe .\cmd\siphonge-core
 ```
 
+### TUN 另外需要 `wintun.dll`（仓库里没有）
+
+`bin/` 和 `*.exe` 都在 `.gitignore` 里，所以 clone 下来能编译，但**直接跑 TUN 会失败**——
+`wintun.dll` 是内核态的网卡驱动，代码只负责加载，不负责携带。
+
+- 查找顺序：`exe 同目录` → 当前目录 → `C:\Windows\System32`；三处都没有就报
+  `找不到 wintun.dll：…；把它放到 exe 同目录`
+- 起 TUN 之前先自检：`.\bin\siphonge-core.exe -f <profile.yaml> -tun-check`
+  （会打印实际用到的 `wintun.dll` 路径、是否管理员、是否已有同名适配器）
+- 获取：<https://www.wintun.net/> 下 `wintun-0.14.1.zip`，解压后取 `bin\amd64\wintun.dll`
+  放进 `bin\`。本项目实测用的是 0.14.1（2021-10-17 签名版）
+- **必须用官方签名版**：驱动未签名会被 Windows 拒绝加载，自行编译的一般装不上
+
 调试开关：`-debug` 打印拨号各阶段（TCP / REALITY / TLS / WS / 响应头）；
 环境变量 `PV_VISION_RAW=1` 跳过 Vision 封装直接发裸流，用于排查"服务端是否认 Vision"。
 
