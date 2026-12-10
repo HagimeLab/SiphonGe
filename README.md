@@ -10,6 +10,13 @@
 > 控制面版本串 `v1.19.0-SiphonGe`。
 > **故意不改的三处**：TUN 适配器名仍是 `pv-tun`（改名后旧机器上遗留的 wintun 适配器会被 `otherTunnel()` 认成"别人的 TUN"而拒绝启动）、
 > IPC 客户端 URL 里的假 host `http://pv`、环境变量 `PV_TUN_NETS`。
+>
+> **许可证：GPL-3.0**（全文见 `LICENSE`，第三方代码归属见 `NOTICE.md`）。选它的原因不是偏好，
+> 而是 `internal/congestion` / `internal/congestionv2` 是从 mihomo（GPL-3.0）逐字节移植的，
+> 分发含它们的二进制必须整体按 GPL-3.0 走。要 MIT 就得先把这两个包摘掉。
+>
+> 文档里的节点域名、DNS、本机与网关地址**全部是占位符**（`node-a.example.net`、`192.0.2.x`），
+> 不是真实环境；数字（耗时、速率、命中率）是实测值，只隐去了能定位到具体服务商和网络的部分。
 
 ---
 
@@ -1321,7 +1328,7 @@ tuic 与 hy2 建连后各调一次。`congestion-controller` / `cwnd` / `bbr-pro
   `golang.org/x/exp/constraints` 与标准库 —— 所以是逐字节搬运，只改了包路径 / 包名，
   并删掉 `minmax_go120.go`（SiphonGe 要求 Go ≥ 1.27，`//go:build !go1.21` 的分支永远不会编译）
 - **许可证**：这两个包按 **GPL-3.0** 进入 SiphonGe（更上游是 Google quiche / Apache-2.0）。
-  分发含这两个包的 SiphonGe 二进制需遵守 GPL-3.0 的传染性要求（最典型：必须提供完整对应源码），声明写在 `NOTICE.md`
+  也因此**整个仓库按 GPL-3.0 分发**（`LICENSE`），归属与源码获取说明写在 `NOTICE.md`
 - 两个包各带一份 `staticcheck.conf`，只关掉 `U1000` / `S1008` / `S1023` / `S1019` / `ST*`：
   上游保留的死字段与 quiche 风格命名不改，SiphonGe 自己的代码仍按默认检查集全量过
 - `go mod tidy` 把 `github.com/metacubex/randv2 v0.2.0` 与 `golang.org/x/exp` 从 indirect 提成了直接依赖
