@@ -78,6 +78,12 @@ type Result struct {
 	Target  string
 	Index   int
 	Rule    string
+
+	// Kind / Payload 是命中规则在编译期就定下来的类型与载荷。
+	// 直接带出来，调用方（面板 / 日志）不必再 Parse 一遍原始行——
+	// 那是每条连接一次的正则+切分+分配，纯浪费。
+	Kind    Kind
+	Payload string
 }
 
 // Stats 是编译统计。

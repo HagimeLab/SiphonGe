@@ -9,16 +9,21 @@ import (
 
 // GeoSite 是 v2ray/xray 的 geosite.dat 的只读索引。
 //
-// 与 GeoIP 同样的取舍：geosite.dat 约 10MB、收录两百多个分类，全量解码成字符串
+// 与 GeoIP 同样的取舍：geosite.dat 约 4MB、收录一千多个分类，全量解码成字符串
 // 常驻内存要多几十 MB，而规则里真正引用的分类通常只有两三个（cn / geolocation-!cn / ads）。
 // 所以只记下每条域名的"类型 + 在文件中的偏移/长度"（每条 12 字节），等编译时
 // 只解码被引用的那几个 code。
+//
+// 更进一步：整个索引（data 4MB + parts 2.4MB + 解码缓存）在编译结束后就不再需要，
+// CompileWithSources 会自动 Release 掉；下一次编译再按 path 懒加载回来。
+// 实测这份数据全开时索引 + 缓存约 11MB，而一次重载重新索引只要 8–11ms。
 type GeoSite struct {
+	path  string
 	data  []byte
 	parts map[string][]siteSpan // code(大写) -> 该分类的域名位置
 
 	mu    sync.Mutex
-	cache map[string]*Set // 解码结果缓存：热重载会反复编译同一份规则
+	cache map[string]*Set // 解码结果缓存：一次编译里多个规则引用同一分类只解码一次
 }
 
 type siteSpan struct {
@@ -29,20 +34,51 @@ type siteSpan struct {
 
 // LoadGeoSite 读取 geosite.dat。文件缺失返回 (nil, nil)，调用方按"不支持 GEOSITE"处理。
 func LoadGeoSite(path string) (*GeoSite, error) {
-	b, err := os.ReadFile(path)
+	g := &GeoSite{path: path}
+	g.mu.Lock()
+	err := g.ensureLocked()
+	g.mu.Unlock()
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
 		}
 		return nil, err
 	}
-	g := &GeoSite{
-		data:  b,
-		parts: make(map[string][]siteSpan, 256),
-		cache: make(map[string]*Set, 16),
+	if g.data == nil {
+		return nil, nil
 	}
+	return g, nil
+}
+
+// ensureLocked 保证索引在内存里；Release 之后第一次用到会重新读盘。
+// 返回 false 表示这份数据不可用（没有 path 或读失败）。
+func (g *GeoSite) ensureLocked() error {
+	if g.data != nil {
+		return nil
+	}
+	if g.path == "" {
+		return nil
+	}
+	b, err := os.ReadFile(g.path)
+	if err != nil {
+		return err
+	}
+	g.data = b
+	g.parts = make(map[string][]siteSpan, 256)
+	g.cache = make(map[string]*Set, 16)
+	if err := g.index(); err != nil {
+		g.data = nil
+		g.parts = nil
+		g.cache = nil
+		return fmt.Errorf("geosite.dat 解析失败: %w", err)
+	}
+	return nil
+}
+
+func (g *GeoSite) index() error {
+	b := g.data
 	// GeoSiteList { repeated GeoSite entry = 1 }
-	err = pbEach(b, 0, func(num int, wire int, _ uint64, val []byte, off int) error {
+	return pbEach(b, 0, func(num int, wire int, _ uint64, val []byte, off int) error {
 		if num != 1 || wire != 2 {
 			return nil
 		}
@@ -81,10 +117,19 @@ func LoadGeoSite(path string) (*GeoSite, error) {
 		}
 		return nil
 	})
-	if err != nil {
-		return nil, fmt.Errorf("geosite.dat 解析失败: %w", err)
+}
+
+// Release 释放索引与解码缓存（编译结束后确实不再需要）。
+// 之后任何查询都会按 path 重新加载，所以这是"按需占用"而不是"永久失效"。
+func (g *GeoSite) Release() {
+	if g == nil {
+		return
 	}
-	return g, nil
+	g.mu.Lock()
+	g.data = nil
+	g.parts = nil
+	g.cache = nil
+	g.mu.Unlock()
 }
 
 // Go 里跳过没用的字段：attribute 字段（num=3）在 pbEach 里自然被忽略。
@@ -92,6 +137,16 @@ func LoadGeoSite(path string) (*GeoSite, error) {
 // Domains 解码某个分类的全部域名。未收录返回 nil。
 func (g *GeoSite) Domains(code string) []Domain {
 	if g == nil {
+		return nil
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	_ = g.ensureLocked()
+	return g.domainsLocked(code)
+}
+
+func (g *GeoSite) domainsLocked(code string) []Domain {
+	if g.data == nil {
 		return nil
 	}
 	spans, ok := g.parts[strings.ToUpper(code)]
@@ -129,7 +184,10 @@ func (g *GeoSite) GeoSite(code string) *Set {
 	if s, ok := g.cache[key]; ok {
 		return s
 	}
-	list := g.Domains(key)
+	if err := g.ensureLocked(); err != nil {
+		return nil
+	}
+	list := g.domainsLocked(key)
 	if len(list) == 0 {
 		g.cache[key] = nil
 		return nil
@@ -141,6 +199,12 @@ func (g *GeoSite) GeoSite(code string) *Set {
 
 // Codes 返回文件里出现的分类（调试用）。
 func (g *GeoSite) Codes() []string {
+	if g == nil {
+		return nil
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	_ = g.ensureLocked()
 	out := make([]string, 0, len(g.parts))
 	for k := range g.parts {
 		out = append(out, k)

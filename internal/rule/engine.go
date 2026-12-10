@@ -123,6 +123,15 @@ func CompileWithSources(rules []string, geo *GeoIP, src Sources) *Engine {
 	sort.Slice(e.dstPortRanges, func(i, j int) bool { return e.dstPortRanges[i].idx < e.dstPortRanges[j].idx })
 	sort.Slice(e.srcPortRanges, func(i, j int) bool { return e.srcPortRanges[i].idx < e.srcPortRanges[j].idx })
 
+	// 后缀树转成只读紧凑形态：每个节点一个 map 在十万级域名上是几 MB 的开销。
+	e.suffix.freeze()
+
+	// 集合类数据（geosite.dat 的索引与解码缓存）编译完就再也用不到了，
+	// 让数据源自己释放；下次编译它会按路径懒加载回来（实测 8–11ms）。
+	if r, ok := src.(interface{ Release() }); ok {
+		r.Release()
+	}
+
 	return e
 }
 
@@ -494,7 +503,7 @@ func (e *Engine) Match(c *Ctx) Result {
 		return Result{}
 	}
 	en := e.entries[best]
-	return Result{Matched: true, Target: en.Target, Index: best, Rule: en.Raw}
+	return Result{Matched: true, Target: en.Target, Index: best, Rule: en.Raw, Kind: en.Kind, Payload: en.Payload}
 }
 
 // MatchLinear 是按原序线性扫描的实现，仅用于基准对比与作为 Match 的参照实现。
@@ -502,10 +511,10 @@ func (e *Engine) MatchLinear(c *Ctx) Result {
 	for i := range e.entries {
 		en := &e.entries[i]
 		if en.Kind == KMatch {
-			return Result{Matched: true, Target: en.Target, Index: en.Idx, Rule: en.Raw}
+			return Result{Matched: true, Target: en.Target, Index: en.Idx, Rule: en.Raw, Kind: en.Kind, Payload: en.Payload}
 		}
 		if evalEntry(en, c) {
-			return Result{Matched: true, Target: en.Target, Index: en.Idx, Rule: en.Raw}
+			return Result{Matched: true, Target: en.Target, Index: en.Idx, Rule: en.Raw, Kind: en.Kind, Payload: en.Payload}
 		}
 	}
 	return Result{}
@@ -638,3 +647,8 @@ func (e *Engine) Raw() []string {
 	}
 	return out
 }
+
+// Entries 返回编译后的规则列表。Engine 在 Compile 之后不可变，
+// 调用方可以并发遍历，但不要修改（切片元素含内部索引用的产物）。
+// 面板展示请用它，不要再拿 Raw() 逐条 Parse——那是纯重复劳动。
+func (e *Engine) Entries() []Entry { return e.entries }

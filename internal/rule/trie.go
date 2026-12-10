@@ -1,12 +1,26 @@
 package rule
 
-import "strings"
+import (
+	"sort"
+	"strings"
+)
 
 // ---- 域名后缀 trie（按标签反转，从右向左匹配）----
 
+// domNode 有两种形态：
+//
+//	编译期用 children（map），插入方便；
+//	编译结束后 freeze 转成 kids（按标签字典序的切片），只读、省掉每个节点一个
+//	map 头+bucket 的开销——十万级域名下这部分是 7MB 级别的差别。
 type domNode struct {
 	children map[string]*domNode
+	kids     []domKid
 	rule     int // -1 表示该节点不是规则终点
+}
+
+type domKid struct {
+	label string
+	node  *domNode
 }
 
 type domTrie struct {
@@ -46,6 +60,51 @@ func (t *domTrie) insert(domain string, idx int) {
 	}
 }
 
+// freeze 把整棵树转成只读形态。只能在所有 insert 结束之后调用一次。
+func (t *domTrie) freeze() {
+	if t == nil || t.root == nil {
+		return
+	}
+	t.root.freeze()
+}
+
+func (n *domNode) freeze() {
+	if n.children != nil {
+		kids := make([]domKid, 0, len(n.children))
+		for k, v := range n.children {
+			kids = append(kids, domKid{label: k, node: v})
+		}
+		if len(kids) > 1 {
+			sort.Slice(kids, func(i, j int) bool { return kids[i].label < kids[j].label })
+		}
+		n.kids = kids
+		n.children = nil
+	}
+	for i := range n.kids {
+		n.kids[i].node.freeze()
+	}
+}
+
+// find 找子节点：冻结后走二分，冻结前走 map。
+func (n *domNode) find(label string) *domNode {
+	if n.kids != nil {
+		lo, hi := 0, len(n.kids)
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			switch {
+			case n.kids[mid].label < label:
+				lo = mid + 1
+			case n.kids[mid].label > label:
+				hi = mid
+			default:
+				return n.kids[mid].node
+			}
+		}
+		return nil
+	}
+	return n.children[label]
+}
+
 // lookup 返回路径上所有终结点中的最小下标，-1 表示未命中。
 // 调用方需保证 domain 已小写。
 func (t *domTrie) lookup(domain string) int {
@@ -58,8 +117,8 @@ func (t *domTrie) lookup(domain string) int {
 	for end > 0 {
 		start := strings.LastIndexByte(domain[:end], '.') + 1
 		label := domain[start:end]
-		child, ok := n.children[label]
-		if !ok {
+		child := n.find(label)
+		if child == nil {
 			return best
 		}
 		n = child

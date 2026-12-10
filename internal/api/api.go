@@ -20,7 +20,6 @@ import (
 	"github.com/HagimeLab/SiphonGe/internal/outbound"
 	"github.com/HagimeLab/SiphonGe/internal/provider"
 	"github.com/HagimeLab/SiphonGe/internal/router"
-	"github.com/HagimeLab/SiphonGe/internal/rule"
 )
 
 // Traffic 提供实时流量与连接数。
@@ -631,13 +630,11 @@ func (s *Server) getRules(w http.ResponseWriter, r *http.Request) error {
 		Payload string `json:"payload"`
 		Proxy   string `json:"proxy"`
 	}
-	items := make([]ruleItem, 0, eng.Len())
-	for _, raw := range eng.Raw() {
-		e, err := rule.Parse(raw)
-		if err != nil {
-			continue
-		}
-		items = append(items, ruleItem{Type: string(e.Kind), Payload: e.Payload, Proxy: e.Target})
+	entries := eng.Entries()
+	items := make([]ruleItem, 0, len(entries))
+	for i := range entries {
+		en := &entries[i]
+		items = append(items, ruleItem{Type: string(en.Kind), Payload: en.Payload, Proxy: en.Target})
 	}
 	return json.NewEncoder(w).Encode(map[string]any{"rules": items})
 }
