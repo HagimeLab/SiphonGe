@@ -6,13 +6,13 @@ import (
 	"log"
 	"strings"
 
-	"pv/internal/sysproxy"
+	"github.com/HagimeLab/SiphonGe/internal/sysproxy"
 )
 
 // fixSystemProxy 在入站端口变化后，把"指向本机旧端口"的系统代理改到新端口。
 //
-// 为什么必须做：pv-svc 启动时把系统代理设成 127.0.0.1:<旧端口>，面板热改端口后
-// 系统代理仍指着已经没人监听的端口——表现是"浏览器上不了网，但 pv 一切正常"。
+// 为什么必须做：siphonge-svc 启动时把系统代理设成 127.0.0.1:<旧端口>，面板热改端口后
+// 系统代理仍指着已经没人监听的端口——表现是"浏览器上不了网，但 SiphonGe 一切正常"。
 //
 // 只改"正好等于旧地址"的条目：用户在别处配了 PAC 或别的代理，一律不碰。
 func fixSystemProxy(oldAddr, newAddr string) {

@@ -19,16 +19,16 @@ import (
 	"syscall"
 	"time"
 
-	"pv/internal/api"
-	"pv/internal/config"
-	"pv/internal/inbound"
-	"pv/internal/logbuf"
-	"pv/internal/outbound"
-	"pv/internal/provider"
-	"pv/internal/router"
-	"pv/internal/rule"
-	"pv/internal/sub"
-	"pv/internal/tun"
+	"github.com/HagimeLab/SiphonGe/internal/api"
+	"github.com/HagimeLab/SiphonGe/internal/config"
+	"github.com/HagimeLab/SiphonGe/internal/inbound"
+	"github.com/HagimeLab/SiphonGe/internal/logbuf"
+	"github.com/HagimeLab/SiphonGe/internal/outbound"
+	"github.com/HagimeLab/SiphonGe/internal/provider"
+	"github.com/HagimeLab/SiphonGe/internal/router"
+	"github.com/HagimeLab/SiphonGe/internal/rule"
+	"github.com/HagimeLab/SiphonGe/internal/sub"
+	"github.com/HagimeLab/SiphonGe/internal/tun"
 )
 
 func main() {

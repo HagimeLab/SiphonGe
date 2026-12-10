@@ -24,7 +24,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"pv/internal/outbound"
+	"github.com/HagimeLab/SiphonGe/internal/outbound"
 )
 
 const (

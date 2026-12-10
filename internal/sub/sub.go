@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"pv/internal/config"
+	"github.com/HagimeLab/SiphonGe/internal/config"
 )
 
 // 订阅入口：用户给的东西可能是

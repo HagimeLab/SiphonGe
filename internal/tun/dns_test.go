@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"pv/internal/netx"
+	"github.com/HagimeLab/SiphonGe/internal/netx"
 )
 
 // 缓存命中 / single-flight 等待者拿到的应答带着"第一个查询"的 transaction ID，

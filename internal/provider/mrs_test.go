@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"pv/internal/config"
-	"pv/internal/rule"
+	"github.com/HagimeLab/SiphonGe/internal/config"
+	"github.com/HagimeLab/SiphonGe/internal/rule"
 )
 
 func readFixture(t *testing.T, name string) []byte {

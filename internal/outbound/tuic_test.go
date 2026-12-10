@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/HagimeLab/SiphonGe/internal/config"
 	"github.com/metacubex/quic-go"
-	"pv/internal/config"
 )
 
 // ---- 测试用的最小 TUIC v5 服务端 ----

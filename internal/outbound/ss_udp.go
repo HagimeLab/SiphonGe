@@ -11,7 +11,7 @@ import (
 	"strconv"
 	"time"
 
-	"pv/internal/netx"
+	"github.com/HagimeLab/SiphonGe/internal/netx"
 )
 
 // ss 的 UDP 与 TCP 完全不是一套封装：每个数据报自成一体，一次 AEAD 就封完。

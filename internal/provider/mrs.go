@@ -32,8 +32,8 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 
-	"pv/internal/config"
-	"pv/internal/rule"
+	"github.com/HagimeLab/SiphonGe/internal/config"
+	"github.com/HagimeLab/SiphonGe/internal/rule"
 )
 
 var (

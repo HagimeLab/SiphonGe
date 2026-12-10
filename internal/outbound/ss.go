@@ -19,7 +19,7 @@ import (
 	"golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/crypto/hkdf"
 
-	"pv/internal/netx"
+	"github.com/HagimeLab/SiphonGe/internal/netx"
 )
 
 const ssMaxPayload = 0x3FFF

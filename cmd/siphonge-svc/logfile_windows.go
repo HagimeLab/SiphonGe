@@ -13,7 +13,7 @@ import (
 //
 // 为什么需要：装成 SCM 服务跑的时候进程没有控制台，log.Printf 的输出直接丢掉，
 // 服务起不来/内核反复崩这种问题就只能靠猜。日志固定写
-// %ProgramData%\pv\pv-svc.log，超过 4 MB 就地截断重开（不滚动保留历史，够定位就行）。
+// %ProgramData%\SiphonGe\siphonge-svc.log，超过 4 MB 就地截断重开（不滚动保留历史，够定位就行）。
 func setupLogging(path string) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return

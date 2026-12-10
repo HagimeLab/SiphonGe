@@ -16,11 +16,11 @@ import (
 	"sync"
 	"time"
 
-	"pv/internal/config"
-	"pv/internal/outbound"
-	"pv/internal/provider"
-	"pv/internal/router"
-	"pv/internal/rule"
+	"github.com/HagimeLab/SiphonGe/internal/config"
+	"github.com/HagimeLab/SiphonGe/internal/outbound"
+	"github.com/HagimeLab/SiphonGe/internal/provider"
+	"github.com/HagimeLab/SiphonGe/internal/router"
+	"github.com/HagimeLab/SiphonGe/internal/rule"
 )
 
 // Traffic 提供实时流量与连接数。
@@ -236,7 +236,7 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 
 func (s *Server) version(w http.ResponseWriter, r *http.Request) error {
 	return json.NewEncoder(w).Encode(map[string]any{
-		"version": "v1.19.0-pv",
+		"version": "v1.19.0-SiphonGe",
 		"meta":    true,
 	})
 }

@@ -10,7 +10,7 @@ import (
 // TestParseDefaultRoutes 锁住"只认 0.0.0.0/0、按 metric 升序、按列位置解析"这三点。
 //
 // 这条解析是 TUN 自环修复的核心：TUN 起来后 UDP 探测会返回 TUN 自己的 index，
-// 所以物理出口必须从默认路由里取（pv 只加 /1，默认路由永远指向物理网卡）。
+// 所以物理出口必须从默认路由里取（SiphonGe 只加 /1，默认路由永远指向物理网卡）。
 func TestParseDefaultRoutes(t *testing.T) {
 	// 中文 Windows 的真实输出形态：表头是中文，数据行按列固定。
 	out := `

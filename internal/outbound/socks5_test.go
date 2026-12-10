@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"pv/internal/config"
+	"github.com/HagimeLab/SiphonGe/internal/config"
 )
 
 // ---- 测试用的最小 SOCKS5 服务端（只实现测试需要的路径）----

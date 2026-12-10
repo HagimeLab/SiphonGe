@@ -20,9 +20,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/HagimeLab/SiphonGe/internal/config"
+	"github.com/HagimeLab/SiphonGe/internal/netx"
 	"golang.org/x/crypto/blake2b"
-	"pv/internal/config"
-	"pv/internal/netx"
 
 	"github.com/metacubex/quic-go"
 	"github.com/metacubex/quic-go/http3"

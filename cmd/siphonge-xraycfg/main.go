@@ -1,11 +1,11 @@
 package main
 
-// pv-xraycfg 把 Clash 配置转换成"一个节点一个 socks 入口"的 Xray 配置，
+// siphonge-xraycfg 把 Clash 配置转换成"一个节点一个 socks 入口"的 Xray 配置，
 // 用于做对等性验收：官方客户端能连的节点，我们的内核也必须能连。
 //
 // 用法：
 //
-//	pv-xraycfg -f profile.yaml -out xray.json -base-port 20000 > map.tsv
+//	siphonge-xraycfg -f profile.yaml -out xray.json -base-port 20000 > map.tsv
 //
 // map.tsv 每行：端口<TAB>节点名<TAB>协议
 
@@ -18,7 +18,7 @@ import (
 	"strconv"
 	"strings"
 
-	"pv/internal/config"
+	"github.com/HagimeLab/SiphonGe/internal/config"
 )
 
 func main() {

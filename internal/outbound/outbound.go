@@ -7,8 +7,8 @@ import (
 	"net"
 	"time"
 
-	"pv/internal/config"
-	"pv/internal/netx"
+	"github.com/HagimeLab/SiphonGe/internal/config"
+	"github.com/HagimeLab/SiphonGe/internal/netx"
 )
 
 // Outbound 是一个可拨号的出站。

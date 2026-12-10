@@ -18,11 +18,11 @@ import (
 	"runtime"
 	"sync/atomic"
 
-	"pv/internal/config"
-	"pv/internal/outbound"
-	"pv/internal/rule"
-	"pv/internal/sub"
-	"pv/internal/track"
+	"github.com/HagimeLab/SiphonGe/internal/config"
+	"github.com/HagimeLab/SiphonGe/internal/outbound"
+	"github.com/HagimeLab/SiphonGe/internal/rule"
+	"github.com/HagimeLab/SiphonGe/internal/sub"
+	"github.com/HagimeLab/SiphonGe/internal/track"
 )
 
 // Group 是一个策略组。选择状态放在组内（atomic），重载时由 Router 继承过来。

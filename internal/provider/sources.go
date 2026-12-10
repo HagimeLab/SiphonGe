@@ -3,7 +3,7 @@ package provider
 import (
 	"sync"
 
-	"pv/internal/rule"
+	"github.com/HagimeLab/SiphonGe/internal/rule"
 )
 
 // Sources 把 geosite.dat 与 rule-providers 合起来，实现 rule.Sources。

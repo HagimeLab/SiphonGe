@@ -3,7 +3,7 @@ package outbound
 // VMess 的多路复用：MUX.Cool（Xray 的那一套，线格式见 xray-core common/mux）。
 //
 // 与 sing-box / mihomo 的 smux 不是一回事：smux 打给 Xray 服务端会直接被拒，
-// 所以这里只做 MUX.Cool，保证"Xray 能连上的节点 pv 也能连上"。
+// 所以这里只做 MUX.Cool，保证"Xray 能连上的节点 SiphonGe 也能连上"。
 //
 // 线格式（每个帧）：
 //

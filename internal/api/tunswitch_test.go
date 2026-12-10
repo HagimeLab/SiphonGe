@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"pv/internal/config"
-	"pv/internal/router"
+	"github.com/HagimeLab/SiphonGe/internal/config"
+	"github.com/HagimeLab/SiphonGe/internal/router"
 )
 
 // errStub 用来验证"起 TUN 失败"时接口与状态机的行为。

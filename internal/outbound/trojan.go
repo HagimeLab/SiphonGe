@@ -14,8 +14,8 @@ import (
 
 	"github.com/gorilla/websocket"
 
-	"pv/internal/config"
-	"pv/internal/netx"
+	"github.com/HagimeLab/SiphonGe/internal/config"
+	"github.com/HagimeLab/SiphonGe/internal/netx"
 )
 
 // Trojan 出站。协议本身极简：

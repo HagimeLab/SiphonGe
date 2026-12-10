@@ -35,9 +35,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/HagimeLab/SiphonGe/internal/config"
+	"github.com/HagimeLab/SiphonGe/internal/netx"
 	"github.com/metacubex/quic-go"
-	"pv/internal/config"
-	"pv/internal/netx"
 )
 
 const (

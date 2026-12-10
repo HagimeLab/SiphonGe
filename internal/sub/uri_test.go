@@ -7,7 +7,7 @@ import (
 	"reflect"
 	"testing"
 
-	"pv/internal/config"
+	"github.com/HagimeLab/SiphonGe/internal/config"
 )
 
 const testUUID = "3adfe03d-ad2e-4da8-9323-1224f80b3a63"
@@ -29,7 +29,7 @@ func mustParse(t *testing.T, link string) (config.Proxy, []string) {
 }
 
 // 回归：grpc 的 serviceName 以前整条丢失，出站会落到默认 GunService，
-// 服务端认不出这条流，表现是"Clash 能连、pv 连不上"。
+// 服务端认不出这条流，表现是"Clash 能连、SiphonGe 连不上"。
 func TestURIGrpcServiceName(t *testing.T) {
 	cases := []struct {
 		q    url.Values

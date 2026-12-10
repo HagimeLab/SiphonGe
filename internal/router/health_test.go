@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"pv/internal/outbound"
+	"github.com/HagimeLab/SiphonGe/internal/outbound"
 )
 
 // 造一个只含分组与健康计数的快照，用来单测"探测结果如何变成选路"。

@@ -79,7 +79,7 @@ func (s *ipcServer) Close() {
 // grantUsersAccess 让普通用户（GUI 的权限）也能连这个套接字。
 //
 // 用 SID 而不是组名：中文/英文系统上组名不一样，SID 恒定。
-// 代价是同一台机器上的其它用户也能控制 pv——桌面单用户场景下可接受，
+// 代价是同一台机器上的其它用户也能控制 SiphonGe——桌面单用户场景下可接受，
 // 需要更严的隔离时把这条换成"只授权当前登录用户 SID"。
 func grantUsersAccess(dir string) {
 	_ = exec.Command("icacls", dir, "/grant", "*S-1-5-32-545:(OI)(CI)M").Run()
@@ -172,7 +172,7 @@ func (s *ipcServer) configs(w http.ResponseWriter, r *http.Request) {
 
 // ---- 客户端（-ctl）----
 
-// ctlCommand 供命令行/GUI 联调用：pv-svc -ctl status。
+// ctlCommand 供命令行/GUI 联调用：siphonge-svc -ctl status。
 func ctlCommand(cmd, sockPath string) error {
 	cli := &http.Client{
 		Timeout: 15 * time.Second,

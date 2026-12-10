@@ -9,11 +9,11 @@ import (
 	"sync"
 	"time"
 
-	"pv/internal/netx"
-	"pv/internal/outbound"
-	"pv/internal/rule"
-	"pv/internal/track"
-	"pv/internal/tun"
+	"github.com/HagimeLab/SiphonGe/internal/netx"
+	"github.com/HagimeLab/SiphonGe/internal/outbound"
+	"github.com/HagimeLab/SiphonGe/internal/rule"
+	"github.com/HagimeLab/SiphonGe/internal/track"
+	"github.com/HagimeLab/SiphonGe/internal/tun"
 )
 
 // TUNBridge 把 TUN 里的每一条连接接到路由上：

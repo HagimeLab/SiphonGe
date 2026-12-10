@@ -8,8 +8,8 @@ import (
 	"github.com/metacubex/quic-go"
 	qc "github.com/metacubex/quic-go/congestion"
 
-	"pv/internal/congestion"
-	congestionv2 "pv/internal/congestionv2"
+	"github.com/HagimeLab/SiphonGe/internal/congestion"
+	congestionv2 "github.com/HagimeLab/SiphonGe/internal/congestionv2"
 )
 
 // applyCongestion 在 QUIC 连接建好后换拥塞控制算法，语义对齐 mihomo 的

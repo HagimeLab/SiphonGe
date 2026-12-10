@@ -19,7 +19,7 @@ import (
 	"testing"
 	"time"
 
-	"pv/internal/config"
+	"github.com/HagimeLab/SiphonGe/internal/config"
 )
 
 // 自签证书：trojan 天生跑在 TLS 上，测试服务端必须提供 TLS。

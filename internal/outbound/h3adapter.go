@@ -11,7 +11,7 @@ import (
 //
 // fork 的 http3 用的是 github.com/metacubex/http（net/http 的 fork）的 Request/Response，
 // 与标准库类型不兼容（RoundTrip 签名对不上），所以在边界上做一次字段级转换。
-// 只覆盖 pv 实际用到的字段：xhttp 只看 StatusCode / Status / Header / Body / ContentLength。
+// 只覆盖 SiphonGe 实际用到的字段：xhttp 只看 StatusCode / Status / Header / Body / ContentLength。
 // URL、Header、Body、context 都是两边的公共底层类型（net/url、map[string][]string、
 // io.ReadCloser、context），直接复用，不做拷贝。
 type h3Transport struct {

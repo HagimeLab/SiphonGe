@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"pv/internal/config"
-	"pv/internal/router"
+	"github.com/HagimeLab/SiphonGe/internal/config"
+	"github.com/HagimeLab/SiphonGe/internal/router"
 )
 
 // stubInc 模拟入站监听器：记下每次 Rebind 的目标地址。

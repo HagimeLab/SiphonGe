@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"pv/internal/outbound"
-	"pv/internal/rule"
-	"pv/internal/track"
+	"github.com/HagimeLab/SiphonGe/internal/outbound"
+	"github.com/HagimeLab/SiphonGe/internal/rule"
+	"github.com/HagimeLab/SiphonGe/internal/track"
 )
 
 // 端到端验证 SOCKS5 UDP ASSOCIATE：客户端 → 混合入站 → DIRECT 出站 → 本地 UDP 回声。

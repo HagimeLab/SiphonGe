@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"pv/internal/netx"
+	"github.com/HagimeLab/SiphonGe/internal/netx"
 )
 
 // UDPSession 是一条面向多目标的 UDP 会话。

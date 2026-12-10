@@ -10,9 +10,9 @@ import (
 	"strconv"
 	"sync"
 
-	"pv/internal/outbound"
-	"pv/internal/rule"
-	"pv/internal/track"
+	"github.com/HagimeLab/SiphonGe/internal/outbound"
+	"github.com/HagimeLab/SiphonGe/internal/rule"
+	"github.com/HagimeLab/SiphonGe/internal/track"
 )
 
 // SOCKS5 UDP ASSOCIATE（RFC 1928 第 7 节）。

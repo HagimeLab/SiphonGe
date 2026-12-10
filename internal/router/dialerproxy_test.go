@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"pv/internal/config"
-	"pv/internal/outbound"
+	"github.com/HagimeLab/SiphonGe/internal/config"
+	"github.com/HagimeLab/SiphonGe/internal/outbound"
 )
 
 func testSnapshot(t *testing.T, c *config.Config) *Snapshot {

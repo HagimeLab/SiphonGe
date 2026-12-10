@@ -1,4 +1,4 @@
-module pv
+module github.com/HagimeLab/SiphonGe
 
 go 1.27.4
 

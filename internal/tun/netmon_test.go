@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"pv/internal/netx"
+	"github.com/HagimeLab/SiphonGe/internal/netx"
 )
 
 // 换网自愈的核心行为：当绑定失效（网卡 index 变了/拔线）时，监视器必须把

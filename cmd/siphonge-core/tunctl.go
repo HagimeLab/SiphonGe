@@ -7,8 +7,8 @@ import (
 	"path/filepath"
 	"sync"
 
-	"pv/internal/router"
-	"pv/internal/tun"
+	"github.com/HagimeLab/SiphonGe/internal/router"
+	"github.com/HagimeLab/SiphonGe/internal/tun"
 )
 
 // tunCtl 是 TUN 的运行期开关。
@@ -26,7 +26,7 @@ type tunCtl struct {
 	cur *tun.Tun
 
 	// statePath 非空时把开关状态落盘：内核崩溃由守护进程重建后还能回到用户想要的状态。
-	// 只有显式传了 -tun-state 才启用，手工跑 pv-core 不会因为历史状态突然接管全网。
+	// 只有显式传了 -tun-state 才启用，手工跑 siphonge-core 不会因为历史状态突然接管全网。
 	statePath string
 }
 

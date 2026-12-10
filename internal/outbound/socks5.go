@@ -22,8 +22,8 @@ import (
 	"sync"
 	"time"
 
-	"pv/internal/config"
-	"pv/internal/netx"
+	"github.com/HagimeLab/SiphonGe/internal/config"
+	"github.com/HagimeLab/SiphonGe/internal/netx"
 )
 
 const (

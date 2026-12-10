@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"strings"
 
-	"pv/internal/config"
+	"github.com/HagimeLab/SiphonGe/internal/config"
 )
 
 // 解析分享链接（vless / vmess / trojan / ss / hysteria2）。
@@ -107,7 +107,7 @@ func splitList(s string) []string {
 
 // fillTransport 把 type/host/path/sni/alpn 这类公共传输参数塞进 Proxy。
 // extra 不是合法 JSON 时返回错误：静默忽略会让节点带着默认填充参数去连，
-// 服务端 IsPaddingValid 不过直接 400，表现成"Clash 能连、pv 连不上"。
+// 服务端 IsPaddingValid 不过直接 400，表现成"Clash 能连、SiphonGe 连不上"。
 func fillTransport(p *config.Proxy, q url.Values) error {
 	network := strings.ToLower(qGet(q, "type", "network"))
 	switch network {
@@ -280,7 +280,7 @@ func anyStrMap(v any) map[string]string {
 }
 
 // applyXHTTPExtra 把分享链接里的 extra（Xray 的 xhttpSettings JSON）映射进 XHTTPOpts。
-// pv 不认识的 key 直接忽略；需要它们的服务端会拒绝连接，不会静默走默认值。
+// SiphonGe 不认识的 key 直接忽略；需要它们的服务端会拒绝连接，不会静默走默认值。
 func applyXHTTPExtra(o *config.XHTTPOpts, raw string) error {
 	var m map[string]any
 	if err := json.Unmarshal([]byte(raw), &m); err != nil {

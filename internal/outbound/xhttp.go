@@ -36,8 +36,8 @@ import (
 	"github.com/metacubex/quic-go/http3"
 	"golang.org/x/net/http2/hpack"
 
-	"pv/internal/config"
-	"pv/internal/netx"
+	"github.com/HagimeLab/SiphonGe/internal/config"
+	"github.com/HagimeLab/SiphonGe/internal/netx"
 )
 
 const defaultXHTTPUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"

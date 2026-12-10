@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"pv/internal/router"
+	"github.com/HagimeLab/SiphonGe/internal/router"
 )
 
 // watcher 盯着配置文件，内容变了就热重载。

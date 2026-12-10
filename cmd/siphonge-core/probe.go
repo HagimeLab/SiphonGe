@@ -13,9 +13,9 @@ import (
 	"sync"
 	"time"
 
-	"pv/internal/config"
-	"pv/internal/outbound"
-	"pv/internal/router"
+	"github.com/HagimeLab/SiphonGe/internal/config"
+	"github.com/HagimeLab/SiphonGe/internal/outbound"
+	"github.com/HagimeLab/SiphonGe/internal/router"
 )
 
 // probeTSV 非空时把结果写成 TSV，供对等性对比脚本使用。

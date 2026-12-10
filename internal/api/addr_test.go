@@ -5,7 +5,7 @@ import "testing"
 // TestNormalizeAddr 覆盖 external-controller / -api 的常见写法。
 //
 // 背景：`-api 9095`（只给端口）曾经让 API 完全起不来，日志却仍打印"已监听"，
-// 上位机（GUI / pv-svc）看到日志以为成功、实际连不上。
+// 上位机（GUI / siphonge-svc）看到日志以为成功、实际连不上。
 func TestNormalizeAddr(t *testing.T) {
 	cases := []struct{ in, want string }{
 		{"", "127.0.0.1:9090"},        // 没配 → 默认回环

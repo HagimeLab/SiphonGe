@@ -1,7 +1,15 @@
-# pv-core — Windows 代理内核
+# siphonge-core — Windows 代理内核
 
 对标 Clash Verge Rev 的替代实现，**只做内核**，不带 UI。
 语言：Go。目标：常驻内存 < 50MB、崩溃不留脏状态、重载不断连。
+
+> 仓库：<https://github.com/HagimeLab/SiphonGe>（原目录名 `pv`，2026-12-10 改名）。
+> 命名口径：Go module = `github.com/HagimeLab/SiphonGe`；二进制 `siphonge-core.exe` / `siphonge-svc.exe` / `siphonge-xraycfg.exe`；
+> Windows 服务名 `SiphonGe`（显示名 `SiphonGe Proxy Core`）；IPC 套接字 `%ProgramData%\SiphonGe\control.sock`；
+> 服务日志 `%ProgramData%\SiphonGe\siphonge-svc.log`、内核日志 `siphonge-core.log`；TUN 状态文件 `siphonge-tun.state`；
+> 控制面版本串 `v1.19.0-SiphonGe`。
+> **故意不改的三处**：TUN 适配器名仍是 `pv-tun`（改名后旧机器上遗留的 wintun 适配器会被 `otherTunnel()` 认成"别人的 TUN"而拒绝启动）、
+> IPC 客户端 URL 里的假 host `http://pv`、环境变量 `PV_TUN_NETS`。
 
 ---
 
@@ -9,7 +17,7 @@
 
 | 项 | 值 |
 |---|---|
-| 二进制 | **pv-core 16.32 MB / pv-svc 7.30 MB / pv-xraycfg 3.23 MB**（`-trimpath -ldflags "-s -w"`；pv-svc 从 3.48 MB 涨到 7.30 MB 是 IPC + 服务端 HTTP 栈；pv-core 涨 0.05 MB 是 mrs 解码 + zstd） |
+| 二进制 | **siphonge-core 16.32 MB / siphonge-svc 7.30 MB / siphonge-xraycfg 3.23 MB**（`-trimpath -ldflags "-s -w"`；siphonge-svc 从 3.48 MB 涨到 7.30 MB 是 IPC + 服务端 HTTP 栈；siphonge-core 涨 0.05 MB 是 mrs 解码 + zstd） |
 | 依赖 | yaml.v3、x/crypto、**utls**、**gorilla/websocket**、**quic-go（含 http3）**、**wireguard/wintun + gVisor netstack（仅 TUN）**，无 CGO |
 | 常驻内存 | 非 TUN：**WorkingSet 30 MB**（不带 geoip）/ **64 MB**（带 geoip 的 19242 条 CN 前缀）；TUN：**79 → 102 MB**；TUN + fake-ip：**68.6 → 106 MB**；provider + geosite 全开（127,698 项展开）：**RSS 42 MB / heap 23 MB**（见 §4.2 / §4.7 / §4.8 / §4.9） |
 | 线程数 | 18（非 TUN）/ 25（TUN） |
@@ -20,7 +28,7 @@
 | 协议 | **VLESS + REALITY + Vision ✅ / VLESS WS+TLS ✅ / SS AEAD-2017 ✅ / Hysteria2 ✅ / Trojan ✅ / VMess(AEAD) ✅**，TCP + **UDP（含 XUDP）** |
 | 出站 | **SOCKS5（CONNECT + 用户名密码 + 可选 TLS + UDP ASSOCIATE）/ HTTP（CONNECT + Basic 认证 + 可选 TLS）**，可直接做链式代理的下一跳（见 §4.11） |
 | 订阅形态 | **`proxies` 直写 / `proxy-providers`（http+file）/ `use`·`include-all` / `rule-providers`(domain·ipcidr·classical) / `GEOSITE`(geosite.dat) / `RULE-SET`** |
-| 服务化 | **pv-svc：守护内核、崩溃自愈、关机/停服/崩溃自动还原系统代理；AF_UNIX 套接字 IPC 给 GUI（见 §16）** |
+| 服务化 | **siphonge-svc：守护内核、崩溃自愈、关机/停服/崩溃自动还原系统代理；AF_UNIX 套接字 IPC 给 GUI（见 §16）** |
 | 热重载 | **快照 + 租约引用计数，换配置/换订阅不重置连接（8–17 ms）** |
 | 全局接管 | **WinTun + `/1` 路由拆分 + fake-ip + 换网自愈**，gstatic 204 / 0.36–0.88s、5MB 2.9–4.5 MB/s、10MB 5.1 MB/s，崩溃后路由/网卡自动消失 |
 
@@ -106,9 +114,9 @@ Vision 节点的 UDP 不能用命令 2，必须走 XUDP。两个最容易踩的�
 
 ---
 
-## 4.3 服务化（pv-svc）
+## 4.3 服务化（siphonge-svc）
 
-**架构：服务守护一个 `pv-core.exe` 子进程，而不是把内核编进服务里。**
+**架构：服务守护一个 `siphonge-core.exe` 子进程，而不是把内核编进服务里。**
 理由是崩溃隔离 —— 内核挂了服务还活着，能立刻清代理、拉起子进程；反过来如果内核崩在服务进程内，服务本身也没了，没人能善后。
 
 三道防线，对应三种"上不了网"的场景：
@@ -131,8 +139,8 @@ Vision 节点的 UDP 不能用命令 2，必须走 XUDP。两个最容易踩的�
 
 ```
 启动：  ProxyEnable 1 → 127.0.0.1:17895，端口监听正常，内核 23.1MB
-强杀：  pv-svc 与 pv-core 同时消失（作业对象生效），代理仍指着死端口 ← 这就是用户遇到的故障现场
-清理：  pv-svc -cleanup → ProxyEnable 0 / 127.0.0.1:9000 / <-loopback>（与接管前完全一致）
+强杀：  siphonge-svc 与 siphonge-core 同时消失（作业对象生效），代理仍指着死端口 ← 这就是用户遇到的故障现场
+清理：  siphonge-svc -cleanup → ProxyEnable 0 / 127.0.0.1:9000 / <-loopback>（与接管前完全一致）
 自愈：  单独杀掉内核 → 6 秒内新 pid 起来，端口仍在监听，代理未中断
 ```
 
@@ -140,16 +148,16 @@ Vision 节点的 UDP 不能用命令 2，必须走 XUDP。两个最容易踩的�
 
 ```powershell
 # 以管理员身份运行
-.\bin\pv-svc.exe -install -f <profile.yaml> -mixed 17895 -api 127.0.0.1:19095
-sc start pvproxy
-sc query pvproxy
-.\bin\pv-svc.exe -uninstall
+.\bin\siphonge-svc.exe -install -f <profile.yaml> -mixed 17895 -api 127.0.0.1:19095
+sc start SiphonGe
+sc query SiphonGe
+.\bin\siphonge-svc.exe -uninstall
 ```
 
 前台调试（不需要管理员，会真的改系统代理，退出时还原）：
 
 ```powershell
-.\bin\pv-svc.exe -run -f <profile.yaml> -mixed 17895
+.\bin\siphonge-svc.exe -run -f <profile.yaml> -mixed 17895
 ```
 
 ---
@@ -363,15 +371,15 @@ HTTP 隧道 204  503ms
 
 验收标准不是"能连多少"，而是 **官方客户端能连的节点，我们必须一个不漏**。为此做了可重复的自动化对比，不靠肉眼。
 
-工具 `cmd/pv-xraycfg` 把 Clash 配置翻译成"一个节点一个 socks 入口"的基线配置，一条命令起一个进程就能全量测：
+工具 `cmd/siphonge-xraycfg` 把 Clash 配置翻译成"一个节点一个 socks 入口"的基线配置，一条命令起一个进程就能全量测：
 
 ```powershell
 # A. xray 基线（VLESS/SS，不支持 Hysteria2）
-.\bin\pv-xraycfg.exe -f <profile.yaml> -out parity.json -base-port 20000 > map.tsv
+.\bin\siphonge-xraycfg.exe -f <profile.yaml> -out parity.json -base-port 20000 > map.tsv
 .\xray.exe run -c parity.json            # 然后 curl socks5h://127.0.0.1:端口
 
 # B. mihomo 基线（全协议，含 Hysteria2）
-.\bin\pv-xraycfg.exe -f <profile.yaml> -fmt listeners -out listeners.yaml -base-port 21000 > mapall.tsv
+.\bin\siphonge-xraycfg.exe -f <profile.yaml> -fmt listeners -out listeners.yaml -base-port 21000 > mapall.tsv
 # 把 listeners.yaml 拼到一个只含 proxies + listeners 的最小配置后面，
 # 用 verge-mihomo.exe -f 跑；目录里必须有 Country.mmdb / geoip.dat / geosite.dat，否则会卡在下载
 ```
@@ -379,7 +387,7 @@ HTTP 隧道 204  503ms
 自测侧输出机器可读结果，直接和基线逐节点 join：
 
 ```powershell
-.\bin\pv-core.exe -f <profile.yaml> -probe-all -probe-conc 8 -probe-timeout 12s `
+.\bin\siphonge-core.exe -f <profile.yaml> -probe-all -probe-conc 8 -probe-timeout 12s `
   -probe-target 'http://cp.cloudflare.com/generate_204' -probe-tsv ours.tsv
 ```
 
@@ -579,13 +587,13 @@ DNS 经隧道 1.1.1.1 返回真实记录（example.com → 172.66.147.243，未�
 
 ```powershell
 # 自检（不建网卡，只报 权限 / dll / 同名适配器）
-.\bin\pv-core.exe -f <profile.yaml> -tun-check
+.\bin\siphonge-core.exe -f <profile.yaml> -tun-check
 
 # 管理员启动（TUN 起来后如果失败，只降级为 Mixed，绝不会把网整断）
-.\bin\pv-core.exe -f <profile.yaml> -mixed 7890 -api 127.0.0.1:9090 -secret t -tun
+.\bin\siphonge-core.exe -f <profile.yaml> -mixed 7890 -api 127.0.0.1:9090 -secret t -tun
 
 # 逐连接日志 + 每 10s 一行统计（tcp/udp 并发、丢弃、DNS 命中/隧道/直连、重点目标）
-.\bin\pv-core.exe -f <profile.yaml> -tun -tun-log
+.\bin\siphonge-core.exe -f <profile.yaml> -tun -tun-log
 ```
 
 | 参数 | 默认 | 说明 |
@@ -707,7 +715,7 @@ RSS                             启动 68.6 MB → 空转 76.7 → 跑完负载 
 
 本机同时跑着 Clash Verge 时，`verge-mihomo` 用默认路由（`NextHop=198.18.0.2`, metric 0）抢全局；
 我们再插 `0.0.0.0/1` + `128.0.0.0/1`，两个 TUN 互相踩踏，
-再加上两边各自把 DNS 劫持到自己的 fake-ip 段（Mihomo `198.18.x` / pv `198.19.x`），
+再加上两边各自把 DNS 劫持到自己的 fake-ip 段（Mihomo `198.18.x` / SiphonGe `198.19.x`），
 结果就是**整机断网**，而且现象极难归因（有时 2 秒超时、有时立刻失败）。
 
 修法：`otherTunnel()` 前置检查——启动时扫默认路由，若指向一张"非物理、非 `pv-tun`"的网卡
@@ -835,12 +843,12 @@ GEOSITE,geolocation-!cn → 节点  google   200 / 0.72s
 | 检查 | 成本 | 动作 |
 |---|---|---|
 | 当前出口网卡 index 是否等于绑定值 | 一次本地 UDP 路由查找（不发包） | 不等则重绑 + 刷新物理网卡/网关 + 重建 DNS 旁路 + 立刻补 `/1` 路由 |
-| TUN 适配器是否还在（`net.InterfaceByName`） | 一次系统调用 | 连续 3 次（约 6s）缺失才认账：打日志并调用 `OnFatal`，内核退出交给 pv-svc 重建 |
+| TUN 适配器是否还在（`net.InterfaceByName`） | 一次系统调用 | 连续 3 次（约 6s）缺失才认账：打日志并调用 `OnFatal`，内核退出交给 siphonge-svc 重建 |
 | `/1` 路由是否还在 | 每 60 秒一次 netsh（对已存在的路由返回 exists，幂等） | 重加 `0.0.0.0/1`、`128.0.0.0/1`（IPv6 同理） |
 
 为什么"TUN 网卡消失"选择退出而不是就地重建：网卡被系统删掉后 gVisor 栈与 wintun 会话都已失效，
 就地重建要重开设备 + 重配地址 + 重起 netstack，风险远大于收益；退出时 `/1` 路由随网卡一起消失，
-系统立刻回到直连（不会断网），由 pv-svc 拉起新内核最干净。
+系统立刻回到直连（不会断网），由 siphonge-svc 拉起新内核最干净。
 
 实测（单测故意把绑定设成不存在的 index 12365）：
 
@@ -881,17 +889,17 @@ proxies:
    直接往 `0.0.0.0` 发 UDP 包必然失败，要退回代理服务器 IP（域名则解析一次）。另外控制用的
    TCP 连接**不能关**，一关服务端立刻释放中继端口，现象是"UDP 前几个包能通，随后全丢"。
 
-### 实测（真实链路：pv → mihomo → 节点）
+### 实测（真实链路：SiphonGe → mihomo → 节点）
 
 | 链路 | 目标 | 结果 |
 |---|---|---|
-| pv(7892) → socks5 → mihomo(7898) | `gstatic/generate_204` | **204 / 0.39s** |
+| SiphonGe(7892) → socks5 → mihomo(7898) | `gstatic/generate_204` | **204 / 0.39s** |
 | 同上 | `github.com` | **200 / 1.12s** |
-| pv(7894) → http CONNECT → mihomo(7899) | `gstatic/generate_204` | **204 / 0.37s**（直连 mihomo 0.40s，开销≈0） |
+| SiphonGe(7894) → http CONNECT → mihomo(7899) | `gstatic/generate_204` | **204 / 0.37s**（直连 mihomo 0.40s，开销≈0） |
 | 同上 | `github.com` / `example.com` | **200 / 1.04s** / **200 / 0.35s** |
 | `-udp-probe` → socks5 → mihomo | `8.8.8.8:53` DNS 查询 | **RTT 7ms，61 字节，ID 匹配，答案 2 条** |
 
-同一台机器上跑的对照：mihomo 自己走 HTTP 前端是 0.40s，pv 套一层后 0.37s——链路层开销在噪声里。
+同一台机器上跑的对照：mihomo 自己走 HTTP 前端是 0.40s，SiphonGe 套一层后 0.37s——链路层开销在噪声里。
 
 排查记录（值得记）：一开始把 http 出站指向 mihomo 的 `7898`，瞬时失败（0.0013s）。原因是
 clash-verge 的 `config.yaml` 里 `socks-port: 7898` / `port: 7899` / `mixed-port: 40858` 是三个不同端口，
@@ -1032,7 +1040,7 @@ clash-verge 的 `config.yaml` 里 `socks-port: 7898` / `port: 7899` / `mixed-por
   cookie 键名 `{key}_{i}`，从 0 连续编号；默认切片范围 header 3000-4000、cookie 2048-3072（低于 64 抬到 64）。
 - 实机（两个变体都通过）：tokenish + queryInHeader + header 数据 **204 / 0.31s、200 / 0.44s**；
   repeat-x + cookie padding + cookie 数据 **204 / 0.25s、200 / 0.48s**。
-- 踩坑：第一次实机全失败（0.75s 秒失败）不是 pv 的问题——**服务端配置写错了**：
+- 踩坑：第一次实机全失败（0.75s 秒失败）不是 SiphonGe 的问题——**服务端配置写错了**：
   `xPaddingBytes` / `uplinkChunkSize` 必须写成字符串区间 `"100-1000"`，写成 `{"from":100,"to":1000}` 时
   xray 直接 `Failed to start: Invalid integer range`（服务端根本没起来）。
 
@@ -1073,33 +1081,33 @@ clash-verge 的 `config.yaml` 里 `socks-port: 7898` / `port: 7899` / `mixed-por
 
 ```powershell
 # 统计（不监听端口）
-.\bin\pv-core.exe -f <profile.yaml> -stats
+.\bin\siphonge-core.exe -f <profile.yaml> -stats
 
 # 带 geosite.dat 的统计（默认会在配置目录/当前目录自动找 geoip.dat、geosite.dat）
-.\bin\pv-core.exe -f <profile.yaml> -geosite .\geosite.dat -stats
+.\bin\siphonge-core.exe -f <profile.yaml> -geosite .\geosite.dat -stats
 
 # 探测单个节点 / 全量排名
-.\bin\pv-core.exe -f <profile.yaml> -probe "节点名" -debug
-.\bin\pv-core.exe -f <profile.yaml> -probe-all -probe-conc 4 -probe-timeout 12s
+.\bin\siphonge-core.exe -f <profile.yaml> -probe "节点名" -debug
+.\bin\siphonge-core.exe -f <profile.yaml> -probe-all -probe-conc 4 -probe-timeout 12s
 
 # 只测某个节点的 UDP 通道（发一个 DNS 查询，不经过入站）
-.\bin\pv-core.exe -f <profile.yaml> -udp-probe "节点名" -udp-target 1.1.1.1:53
+.\bin\siphonge-core.exe -f <profile.yaml> -udp-probe "节点名" -udp-target 1.1.1.1:53
 
 # 正常启动（默认就会监听配置文件变化，改完 2 秒内自动生效）
-.\bin\pv-core.exe -f <profile.yaml> -mixed 7890 -api 127.0.0.1:9090 -secret <token>
+.\bin\siphonge-core.exe -f <profile.yaml> -mixed 7890 -api 127.0.0.1:9090 -secret <token>
 
 # 关掉文件监听（只保留 PUT /configs 手动重载）
-.\bin\pv-core.exe -f <profile.yaml> -mixed 7890 -watch=false
+.\bin\siphonge-core.exe -f <profile.yaml> -mixed 7890 -watch=false
 
 # 规则匹配基准
-.\bin\pv-core.exe -f <profile.yaml> -bench -bench-n 300000
+.\bin\siphonge-core.exe -f <profile.yaml> -bench -bench-n 300000
 ```
 
 编译（本机 Go 不在 PATH）：
 
 ```powershell
 $env:GOPROXY='https://goproxy.cn,direct'; $env:GOSUMDB='off'; $env:GOTOOLCHAIN='local'
-C:\Go\bin\go.exe build -trimpath -ldflags "-s -w" -o bin\pv-core.exe .\cmd\pv-core
+C:\Go\bin\go.exe build -trimpath -ldflags "-s -w" -o bin\siphonge-core.exe .\cmd\siphonge-core
 ```
 
 调试开关：`-debug` 打印拨号各阶段（TCP / REALITY / TLS / WS / 响应头）；
@@ -1140,9 +1148,9 @@ TUN 与 Mixed 共用同一套规则精度。
 ## 7. 工程结构
 
 ```
-pv/
-├─ cmd/pv-core/     main.go（-stats/-bench/-probe/-tun/-tun-check/-debug/-watch/-geoip/-geosite） probe.go udpprobe.go watch.go(热重载)
-├─ cmd/pv-svc/      服务化：守护内核子进程 + 系统代理生命周期
+SiphonGe/
+├─ cmd/siphonge-core/     main.go（-stats/-bench/-probe/-tun/-tun-check/-debug/-watch/-geoip/-geosite） probe.go udpprobe.go watch.go(热重载)
+├─ cmd/siphonge-svc/      服务化：守护内核子进程 + 系统代理生命周期
 ├─ internal/
 │  ├─ config/       model.go parse.go        配置模型与容错解析（含 proxy-groups 的 use/include-all/filter）
 │  ├─ sub/          sub.go uri.go            订阅嗅探 + 分享链接解析（合成分组与 MATCH）
@@ -1156,13 +1164,13 @@ pv/
 │  ├─ api/          api.go                   mihomo 兼容控制面（含 /providers/proxies、/providers/rules）
 │  └─ netx/         netx.go idle.go netx_test.go idle_test.go bind_windows.go bind_other.go
 │                   缓冲池、双向拷贝、半关闭宽限期看门狗、连接空闲超时；网卡绑定（IP_UNICAST_IF）、绑定型 Resolver、Resolve
-└─ bin/            pv-core.exe pv-svc.exe pv-xraycfg.exe wintun.dll
+└─ bin/            siphonge-core.exe siphonge-svc.exe siphonge-xraycfg.exe wintun.dll
 ```
 
 ## 8. 本轮体检与修复（2026-12-10）
 
 体检基线：`go build ./...` / `go vet ./...` 干净、8 包单测全过、`staticcheck` 13 条（多为死字段）。
-按"Clash/xray 能连上的节点 pv 也必须能连上"的口径，逐项修完 P0×3、P1×6，staticcheck 13 → 0。
+按"Clash/xray 能连上的节点 SiphonGe 也必须能连上"的口径，逐项修完 P0×3、P1×6，staticcheck 13 → 0。
 
 ### P0（全部实机复现过，均已修 + 回归）
 
@@ -1193,7 +1201,7 @@ pv/
 
 - `go build ./...` / `go vet ./...` / `staticcheck ./...` 全绿（staticcheck 13 → 0）
 - 8 包单测全过；新增回归：规则子表达式 ×4、netx 空闲超时 ×3 + 方向 ×1、TUN DNS 缓存/ID ×4
-- 真实订阅（某订阅 64 节点）`-probe-all`：**37/64**，与修前基线一致（26 reality + 11 hy2；26 条 ws 全部 RST、xray 基线同样 RST，不是 pv 的锅）
+- 真实订阅（某订阅 64 节点）`-probe-all`：**37/64**，与修前基线一致（26 reality + 11 hy2；26 条 ws 全部 RST、xray 基线同样 RST，不是 SiphonGe 的锅）
 - **TUN 相关四项（5/6/7/9 的 TUN 侧）只做了编译 + 单测验证，没有实机起 TUN**（硬约束：不能把网搞断，且本机 Clash Verge Rev 的 TUN 常驻）
 
 ### 仍未做（P2，功能缺口而非 bug）
@@ -1215,7 +1223,7 @@ keyword/regex 全量线性扫描且 regex 不 break、`/rules` 每次请求重�
 
 语义对齐 mihomo `rules/common/port.go`（`utils.NewUnsignedRanges[uint16]`）：多段用 `/` 分隔，每段 `N` 或 `A-B`，
 上限 28 段，空串 / `*` 表示全通。mihomo 的 `newIntRanges` 会把 `,` 也替换成 `/`（为兼容 YAML 数组写法），
-但规则行本身用逗号分隔字段，所以 pv **只认 `/`**。
+但规则行本身用逗号分隔字段，所以 SiphonGe **只认 `/`**。
 
 - `rule/parse.go`：`ports []portRange` 替换原 `port uint16`，新增 `portRange{lo,hi}` / `has()` / `parsePortRanges` / `parsePortRange`；越界、起点大于终点、非数字都报错并计入 `PARSE-ERROR`
 - `rule/engine.go`：新增 `portRule{lo,hi,idx}` 与 `dstPortRanges` / `srcPortRanges`；单端口仍进哈希表（O(1) 快路径不变），范围进切片；`CompileWithSources` 末尾按 `Idx` 升序 `sort.Slice`，保证 `Match` 里 `break` 即最小下标；`evalEntry` 改为遍历 `en.ports`（AND/OR/NOT 子表达式同样生效）
@@ -1276,7 +1284,7 @@ http / tls 两种 obfs 的首写首读格式（服务端侧按 simple-obfs 的�
 
 ### 10.1 换 metacubex/quic-go fork，接上 `congestion-controller`
 
-上游 `quic-go v0.66.0` 的拥塞控制没有任何公开插拔点（`NewCubicSender` 在 `internal/congestion`，pv 不可 import），
+上游 `quic-go v0.66.0` 的拥塞控制没有任何公开插拔点（`NewCubicSender` 在 `internal/congestion`，SiphonGe 不可 import），
 所以换 fork：`github.com/metacubex/quic-go v0.61.1-0.20260727080200-2548683b76f4`（**MIT**，依赖替换干净）。
 `gvisor`、`x/crypto v0.60.0`、`x/net v0.63.0`、`x/sys v0.51.0` 版本全部不动（升级 gvisor 必炸，已验证）。
 
@@ -1311,11 +1319,11 @@ tuic 与 hy2 建连后各调一次。`congestion-controller` / `cwnd` / `bbr-pro
 
 - 这两个包**不 import mihomo 任何东西**，只依赖 `github.com/metacubex/quic-go`（MIT）、`metacubex/randv2`、
   `golang.org/x/exp/constraints` 与标准库 —— 所以是逐字节搬运，只改了包路径 / 包名，
-  并删掉 `minmax_go120.go`（pv 要求 Go ≥ 1.27，`//go:build !go1.21` 的分支永远不会编译）
-- **许可证**：这两个包按 **GPL-3.0** 进入 pv（更上游是 Google quiche / Apache-2.0）。
-  分发含这两个包的 pv 二进制需遵守 GPL-3.0 的传染性要求（最典型：必须提供完整对应源码），声明写在 `NOTICE.md`
+  并删掉 `minmax_go120.go`（SiphonGe 要求 Go ≥ 1.27，`//go:build !go1.21` 的分支永远不会编译）
+- **许可证**：这两个包按 **GPL-3.0** 进入 SiphonGe（更上游是 Google quiche / Apache-2.0）。
+  分发含这两个包的 SiphonGe 二进制需遵守 GPL-3.0 的传染性要求（最典型：必须提供完整对应源码），声明写在 `NOTICE.md`
 - 两个包各带一份 `staticcheck.conf`，只关掉 `U1000` / `S1008` / `S1023` / `S1019` / `ST*`：
-  上游保留的死字段与 quiche 风格命名不改，pv 自己的代码仍按默认检查集全量过
+  上游保留的死字段与 quiche 风格命名不改，SiphonGe 自己的代码仍按默认检查集全量过
 - `go mod tidy` 把 `github.com/metacubex/randv2 v0.2.0` 与 `golang.org/x/exp` 从 indirect 提成了直接依赖
 
 测试：`internal/outbound/congestion_test.go` 的 `TestApplyCongestionVariants` 在**真实 QUIC 连接**上把 9 种取值
@@ -1384,7 +1392,7 @@ dialer-proxy 下必须报错。
   - reality 出现 1～3 条 `TLS 握手失败: context deadline exceeded`（🇯🇵JP-06 两次都失败）。
     这条路径与本次改动无关：拥塞控制只在 tuic / hy2 的 QUIC 连接上生效，vless+reality 走的是 TCP + TLS。
     同一二进制两次结果不同（35 → 37），属网络波动
-- 三个 exe 于 18:53 重建（pv-core 16.77MB → 16.91MB，多出来的就是两个 sender 包）
+- 三个 exe 于 18:53 重建（siphonge-core 16.77MB → 16.91MB，多出来的就是两个 sender 包）
 - 仍无法实机验收：订阅里没有 tuic 节点，`congestion-controller` 在 tuic 上只有单测背书
 
 
@@ -1443,7 +1451,7 @@ dialer-proxy 下必须报错。
 
 ### 11.3 `/logs` 的级别是启发式的
 
-pv 现在全部用标准库 `log` 打印，没有级别。`internal/logbuf` 按关键字保守分级：
+SiphonGe 现在全部用标准库 `log` 打印，没有级别。`internal/logbuf` 按关键字保守分级：
 含 `失败 / 错误 / error / fatal / panic` → `error`，含 `警告 / warn` → `warning`，其余 `info`。
 这是为了让面板能过滤，**不是语义保证**；要精确分级得引入分级 logger 并改掉全部 `log.Printf` 调用点。
 缓冲 2000 条环形；订阅者通道 256 条，**跟不上就丢**（日志不能反压转发热路径）。
@@ -1468,7 +1476,7 @@ pv 现在全部用标准库 `log` 打印，没有级别。`internal/logbuf` 按�
 ```
 
 - `type`：`Socks5` / `HTTP` / `Socks5-UDP` / `TUN` / `TUN-UDP`
-- `uploadSpeed` / `downloadSpeed` 单位是**字节/秒**（`pv` 额外给的字段，mihomo 没有）
+- `uploadSpeed` / `downloadSpeed` 单位是**字节/秒**（`SiphonGe` 额外给的字段，mihomo 没有）
 - `destinationIP` 为空是正常的：目标是域名时内核不提前解析
 - 成功但不足 1 毫秒的测速按 **1ms** 返回（`msSince`），保证 `0` 只表示"探测失败"
 
@@ -1487,11 +1495,11 @@ pv 现在全部用标准库 `log` 打印，没有级别。`internal/logbuf` 按�
   - `DELETE /connections`（全部）204；重复删除同一条返回 404
   - `/group/🚀节点选择/delay` 一次返回 **66 个成员**的延迟（4 个"剩余流量/到期时间"信息节点为 0，符合预期）
   - `/connections` 的 WebSocket 首帧正常；`/logs` 能读到启动日志并按 `type` 分级
-- 三个 exe 于 **19:22** 重建：pv-core **17,011,200** 字节（+100KB，新增 track/logbuf/api 三个包）、pv-svc 3,644,416、pv-xraycfg 3,382,272
+- 三个 exe 于 **19:22** 重建：siphonge-core **17,011,200** 字节（+100KB，新增 track/logbuf/api 三个包）、siphonge-svc 3,644,416、siphonge-xraycfg 3,382,272
 
 ### 11.6 还没做（P1，GUI 产品化才需要）
 
-- **TUN 运行时起停**：现在只能开机 `-tun` 开；`pv-svc` 的 `startCoreLocked` 只拼 `-f/-mixed/-api`，服务模式永远是系统代理模式
+- **TUN 运行时起停**：现在只能开机 `-tun` 开；`siphonge-svc` 的 `startCoreLocked` 只拼 `-f/-mixed/-api`，服务模式永远是系统代理模式
 - **`PATCH /configs` 只认 `mode`**：端口 / allow-lan / TUN 都不能热改
 - **GUI ↔ 服务控制通道**：没有 IPC，改配置得走 SCM 停服 / 重装服务 / 再启动
 
@@ -1512,14 +1520,14 @@ pv 现在全部用标准库 `log` 打印，没有级别。`internal/logbuf` 按�
 | 拨号失败 | 28，其中目标是 fake-ip 的 **0**；`RST出` 144 → **1** |
 | `dnsDirect` 失败 | **0**（此前每轮十几条 `i/o timeout`） |
 | 出站重绑 | 全程只有启动时一次 `index=20`，再无"出口网卡变化" |
-| 收尾 | 无残留 `/1` 路由、pv-tun 网卡消失、默认路由回到 if=20、无 pv-core 进程 |
+| 收尾 | 无残留 `/1` 路由、pv-tun 网卡消失、默认路由回到 if=20、无 siphonge-core 进程 |
 
-### 12.2 根因：换网自愈把 pv 的出站绑进了自己的隧道
+### 12.2 根因：换网自愈把 SiphonGe 的出站绑进了自己的隧道
 
 `internal/tun/netmon_windows.go` 的换网自愈每 2 秒调一次 `physicalInterfaceIndex()`，
 而它原来的做法是"UDP 连接公网地址，看内核选的源地址，再反查网卡"。
 TUN 起来以后 `/1` 路由比默认路由更长，探测包的源地址变成 TUN 自己的 `198.18.0.1`，
-于是探测返回 **TUN 的 index**，自愈逻辑认为"出口网卡变了"，把 pv 的出站重绑到自己的隧道上：
+于是探测返回 **TUN 的 index**，自愈逻辑认为"出口网卡变了"，把 SiphonGe 的出站重绑到自己的隧道上：
 
 ```
 20:22:32 [TUN] 本进程出站绑定网卡 index=20
@@ -1527,7 +1535,7 @@ TUN 起来以后 `/1` 路由比默认路由更长，探测包的源地址变成 
 20:22:40 [TUN] 已切到物理网卡 pv-tun（网关 ，index=90）
 ```
 
-后果：pv 自己的 DNS 与节点 TCP 拨号全部进自己的隧道 → 节点域名解析超时 → TUN 转发没有出口 →
+后果：SiphonGe 自己的 DNS 与节点 TCP 拨号全部进自己的隧道 → 节点域名解析超时 → TUN 转发没有出口 →
 整机 curl 000。此前六轮一直卡在这里，并被误判成"`IP_UNICAST_IF` 在本机无效"。
 
 ### 12.3 判定实验（推翻"绑定无效"这个误判）
@@ -1547,13 +1555,13 @@ TUN 起来以后 `/1` 路由比默认路由更长，探测包的源地址变成 
 
 1. `IP_UNICAST_IF` 的 IPv4 值**必须是网络字节序**（`htonl`）。曾一度改成"主机字节序优先"，
    实测不开 TUN 就直接报 WSAEADDRNOTAVAIL，已回退。
-2. 绑定在 TUN 下**完全有效**，pv 自己的出站能逃出隧道。问题从来不在绑定，而在于**绑错了网卡**。
+2. 绑定在 TUN 下**完全有效**，SiphonGe 自己的出站能逃出隧道。问题从来不在绑定，而在于**绑错了网卡**。
 
 ### 12.4 修复
 
 - `internal/tun/tun_windows.go`
   - `physicalInterfaceIndex(excludeNames ...string)` 改成：**优先读 `route print -4` 里的默认路由**
-    （pv 只加 `/1`、从不加默认路由，所以默认路由永远指向物理网卡），按 metric 升序取第一条可用；
+    （SiphonGe 只加 `/1`、从不加默认路由，所以默认路由永远指向物理网卡），按 metric 升序取第一条可用；
     读不到才退回 UDP 探测，探测结果同样要过排除。
   - 新增 `tunnelIfIndexes()`：用 `GetAdaptersAddresses` 找出 `IF_TYPE_TUNNEL(131)` 的适配器
     （wintun 的 pv-tun、mihomo 的 Meta Tunnel 都属于这一类），默认路由与探测结果都跳过它们。
@@ -1577,7 +1585,7 @@ TUN 起来以后 `/1` 路由比默认路由更长，探测包的源地址变成 
   所以旁路只在 `t.fake == nil` 时加；fake-ip 模式下系统 DNS 一并进 TUN 由本地合成应答。
 - `Config.Logf` 默认空函数，`main.go` 只在 `-tun-log` 时接 `log.Printf` —— 排查 TUN 必须带 `-tun-log`。
 - `go vet ./...` 在 `-mod=mod` 下会因 goproxy.cn 不可达而挂死，必须 `GOPROXY=off` 离线跑；单测要逐包跑。
-- mihomo/Clash TUN 常驻时 pv 会拒绝启动（保护逻辑实测有效）；`-tun-steal` 强制接管是已知死路
+- mihomo/Clash TUN 常驻时 SiphonGe 会拒绝启动（保护逻辑实测有效）；`-tun-steal` 强制接管是已知死路
   （两个 TUN 抢路由 = 整机断网）。
 
 ### 12.6 遗留
@@ -1605,9 +1613,9 @@ TUN 起来以后 `/1` 路由比默认路由更长，探测包的源地址变成 
 | DNS 探针（300 次） | 300/300 成功，p50=0ms（fake-ip 本地合成） |
 | NTP 探针（20 次） | 0/20，全部 read timeout |
 
-TUN 在启动 7s 后接管系统流量；收尾后 `/1` 路由、pv-tun 网卡、pv-core 进程全部清空，自检 204。
+TUN 在启动 7s 后接管系统流量；收尾后 `/1` 路由、pv-tun 网卡、siphonge-core 进程全部清空，自检 204。
 
-### 13.2 192 个失败全是"坏目标"，不是 pv 的问题
+### 13.2 192 个失败全是"坏目标"，不是 SiphonGe 的问题
 
 fail 里 191 个是 `eof`，数量约等于 939/5 —— 恰好是 5 个压测目标里那一个的占比。A/B 逐一验证
 （同节点、走 mixed 端口、不开 TUN）：
@@ -1638,16 +1646,16 @@ fail 里 191 个是 `eof`，数量约等于 939/5 —— 恰好是 5 个压测�
    `TUN-UDP … -> x.x.x.x:123 … up=48 down=0`** —— 会话建立、去程包发出、**回程 0 字节**。
    这说明 TUN 的 UDP 通路是通的，卡在"节点不回包"。
 
-### 13.4 UDP 归属判定：不是 pv 的 bug，是节点不放行 UDP 中继
+### 13.4 UDP 归属判定：不是 SiphonGe 的 bug，是节点不放行 UDP 中继
 
 用本机 Clash Verge 自带的 `verge-mihomo.exe` 做独立实现对照，同一节点、同一条 SOCKS5 UDP 探针：
 
 | 场景 | TCP | UDP → NTP |
 | --- | --- | --- |
-| pv + `DIRECT` | — | **4/4 ok**（stratum=2，281–298ms） |
-| pv + `JP-03`（vless+reality+vision） | 204 | 0/N |
+| SiphonGe + `DIRECT` | — | **4/4 ok**（stratum=2，281–298ms） |
+| SiphonGe + `JP-03`（vless+reality+vision） | 204 | 0/N |
 | mihomo + `JP-03`（同节点） | 204 / 0.41s | **0/5** |
-| pv + `US-01`（hysteria2） | 204 / 0.83s | 0/4 |
+| SiphonGe + `US-01`（hysteria2） | 204 / 0.83s | 0/4 |
 | mihomo + `US-01`（同节点，固定端口） | 204 / 2.07s | **0/5** |
 | mihomo + `MATCH,DIRECT` | — | 4/4 ok（探针自校验） |
 
@@ -1655,16 +1663,16 @@ fail 里 191 个是 `eof`，数量约等于 939/5 —— 恰好是 5 个压测�
 - `8.8.8.8:53` 在本网被封（DIRECT 下也 0/3），不能当可达性判据，已弃用。
 - **两套独立实现 × 两种协议（vless / hysteria2）结论完全一致：TCP 通、UDP 全部 0**。
 - 因此结论是：**该机场节点的 UDP 中继能力被关闭/不提供**（vless 侧是 XUDP 不回包，hy2 侧是
-  QUIC 流不回包），pv 在 TUN 下 NTP/QUIC 失败**不是 pv 的缺陷**；pv 自己的 UDP 路径
+  QUIC 流不回包），SiphonGe 在 TUN 下 NTP/QUIC 失败**不是 SiphonGe 的缺陷**；SiphonGe 自己的 UDP 路径
   （入站 `serveUDPAssociate` + 出站 DIRECT 转发）已在 DIRECT 下实测 4/4 验证通过。
 
 ### 13.5 控制面语义核对（与 mihomo 实测对照）
 
 上一轮记下的两条"疑似 bug"（`DELETE /proxies/{name}` 返回 400、带 emoji + `|` 的节点名 `PUT` 返回 400）
 本轮用本机 `verge-mihomo.exe` 搭了同结构配置（`SEL` 是 selector 且含 `DIRECT`，`AUTO` 是 url-test，
-再加一个名叫 `🇯🇵A|B` 的节点）逐条打过去对照，结论是**这两条都不是 bug，pv 的行为与 mihomo 完全一致**：
+再加一个名叫 `🇯🇵A|B` 的节点）逐条打过去对照，结论是**这两条都不是 bug，SiphonGe 的行为与 mihomo 完全一致**：
 
-| 请求 | mihomo | pv |
+| 请求 | mihomo | SiphonGe |
 | --- | --- | --- |
 | `PUT /proxies/SEL {"name":"DIRECT"}` | 204 | 204 |
 | `PUT /proxies/AUTO {"name":"DIRECT"}` | 400 `proxy not exist` | 400 `"DIRECT" 不在分组 "AUTO" 内` |
@@ -1680,8 +1688,8 @@ fail 里 191 个是 `eof`，数量约等于 939/5 —— 恰好是 5 个压测�
   两边都返回 400。面板（yacd）也确实只在这些组上显示重置按钮。
 - 带 emoji + `|` 的节点名在 path 编码前后都能正常选中；上一轮那次 400 是**传入的节点名不在该组内**
   （`🚀节点选择` 里没有那个成员），属于正确拒绝，不是解析 bug。
-- `TUN up 后约 100ms 的 DNS 空窗`同样不是 pv 的问题：那 10 次失败是**探针自己的 `sendto` 拿到
-  `WSAEHOSTUNREACH`**（应用侧此刻还没有到 192.0.2.53 的路由），查询根本没进 pv，
+- `TUN up 后约 100ms 的 DNS 空窗`同样不是 SiphonGe 的问题：那 10 次失败是**探针自己的 `sendto` 拿到
+  `WSAEHOSTUNREACH`**（应用侧此刻还没有到 192.0.2.53 的路由），查询根本没进 SiphonGe，
   所以在 `dnsDirect` 里加重试不会有任何作用。任何 TUN 在"网卡建好 → 路由生效"之间都有这个窗口。
 
 ### 13.6 本轮实际修掉的 bug：`-api` 只写端口时 API 静默起不来
@@ -1694,7 +1702,7 @@ fail 里 191 个是 `eof`，数量约等于 939/5 —— 恰好是 5 个压测�
 ```
 
 两个问题叠在一起：`addr` 没做归一化就直接交给 `net.Listen`，而"已监听"这句日志打在 bind **之前**，
-于是出现"先说成功、再说停止"的自相矛盾——上位机（GUI / `pv-svc`）看日志会误判 API 已经可用。
+于是出现"先说成功、再说停止"的自相矛盾——上位机（GUI / `siphonge-svc`）看日志会误判 API 已经可用。
 
 修复：
 
@@ -1717,9 +1725,9 @@ fail 里 191 个是 `eof`，数量约等于 939/5 —— 恰好是 5 个压测�
 
 ### 13.7 遗留
 
-1. pv 的 SOCKS5 UDP 打到 vless 节点时曾出现一次 **14 字节短包**，未复现、未定性。
+1. SiphonGe 的 SOCKS5 UDP 打到 vless 节点时曾出现一次 **14 字节短包**，未复现、未定性。
 2. QUIC / UDP 类应用在"节点不放行 UDP"时是**静默失败**，GUI 应在节点测速里显式标注 UDP 能力。
-3. TUN 启动瞬间（约 100ms）应用侧无路由，属 TUN 接管机制固有窗口；GUI 若在意，可等 pv 打出
+3. TUN 启动瞬间（约 100ms）应用侧无路由，属 TUN 接管机制固有窗口；GUI 若在意，可等 SiphonGe 打出
    "已接管系统流量"后再放业务重试。
 
 ---
@@ -1741,15 +1749,15 @@ GET   /configs                             # → "tun":{"enable":bool,"device":"
 
 ### 14.2 实现
 
-- 新增 `cmd/pv-core/tunctl.go`：`tunCtl` 用一个 mutex 独占 TUN 生命周期，`SetTUNEnable(on)` **幂等**
+- 新增 `cmd/siphonge-core/tunctl.go`：`tunCtl` 用一个 mutex 独占 TUN 生命周期，`SetTUNEnable(on)` **幂等**
   （已经在跑再开一次什么都不做，已经停着再关一次也什么都不做）。
 - `internal/api` 只认接口 `TUNController{SetTUNEnable/TUNEnabled/TUNDevice}`，不依赖 wintun：
   单测用假实现覆盖"开 / 重复开 / 关 / 类型非法 / 控制器缺失 / 起失败不改状态"。
 - `main.go` 由 `-tun` 决定启动时是否直接接管，其余交给 `tunCtl`；进程退出 `defer tc.Close()` 兜底。
 - 状态落盘：`-tun-state <path>`（可选）。每次起停原子写 `{"enable":bool}`，
   启动时若 `-tun` 没给、状态文件说 true，就按上次的选择自动接管。
-  **不传这个参数就完全不受历史状态影响**——手工跑 pv-core 不会因为上一轮开着就突然接管全网。
-- `pv-svc` 新增 `-tun`（默认关）与 `-tun-state`（默认 `<安装目录>\pv-tun.state`），
+  **不传这个参数就完全不受历史状态影响**——手工跑 siphonge-core 不会因为上一轮开着就突然接管全网。
+- `siphonge-svc` 新增 `-tun`（默认关）与 `-tun-state`（默认 `<安装目录>\pv-tun.state`），
   并抽出 `coreArgs()` 让"服务启动"和"安装服务写进去的命令行"共用一份，避免两处漂移。
 
 ### 14.3 实机验收（UAC 一次跑完）
@@ -1763,7 +1771,7 @@ GET   /configs                             # → "tun":{"enable":bool,"device":"
 | 停后 `/1` 路由 | **0 条**；默认路由仍是 `192.0.2.1 if20`；curl `204 / 0.55s` |
 | 状态文件 | `{"enable":true}` → `{"enable":false}`，与 `GET /configs` 一致 |
 | 强杀进程 | 路由随进程消失，curl 立刻回到直连；重启后按状态文件自动 `[TUN] 已启动` 并恢复接管 |
-| 收尾 | 无 pv-core 进程、无 `/1` 路由、无指向死网卡的残留，curl `204` |
+| 收尾 | 无 siphonge-core 进程、无 `/1` 路由、无指向死网卡的残留，curl `204` |
 
 起 TUN 的 7 秒里，真正的系统调用只有"建 wintun 适配器"那 0.9s；另外 **7.7s 是 12 个外部进程**
 （2 次 PowerShell、2 次 `route print`、8 次 netsh）的启动开销。停只要 0.7 秒，因为删路由 + 关设备是本地动作。
@@ -1776,7 +1784,7 @@ GET   /configs                             # → "tun":{"enable":bool,"device":"
 - **停的顺序不可交换**：`tun.Close()` 先立 `closing` 再删路由，最后关设备。
   反过来的话，换网自愈协程可能在"删完路由"之后又补一条指回死网卡的 `/1`，直接表现为全网上不了。
 - **状态文件原子写**（临时文件 + rename）：服务被强杀时不会留下半截 JSON。
-- **崩溃恢复**：内核被系统杀掉（睡眠唤醒、驱动重置）后由 `pv-svc` 重建，
+- **崩溃恢复**：内核被系统杀掉（睡眠唤醒、驱动重置）后由 `siphonge-svc` 重建，
   只要传了 `-tun-state` 就回到用户想要的状态；不传就老老实实只跑 Mixed 入站。
 
 ### 14.5 遗留
@@ -1818,7 +1826,7 @@ GET   /configs                                        # 回显真实监听端口
   归一化后地址没变就不动 listener。
 - `/configs` 报的端口改为**运行期状态**（不是 `cfg.MixedPort`）：`-mixed 7894` 覆盖配置文件时
   也能报准；这个字段加了 `mixMu` 保护，不去写被路由快照共享的 `cfg`。
-- `cmd/pv-core/porthook_windows.go`：监听地址变化后，若系统代理**正好指向旧地址**，
+- `cmd/siphonge-core/porthook_windows.go`：监听地址变化后，若系统代理**正好指向旧地址**，
   自动改成新端口。只改完全相等的那一条，用户自己配的 PAC/别的代理一律不碰。
 
 ### 15.3 实机验收
@@ -1845,7 +1853,7 @@ GET   /configs                                        # 回显真实监听端口
 
 - `socks-port` / `port`（HTTP 独立端口）目前没有独立监听器，`PATCH` 里传了也不会生效，
   统一走 `mixed-port`。要做的话需要 `Mixed` 之外再加两个监听器。
-- `pv-svc` 的系统代理地址仍取自它自己的 `-mixed`；若面板把端口改掉，
+- `siphonge-svc` 的系统代理地址仍取自它自己的 `-mixed`；若面板把端口改掉，
   内核会把系统代理跟着改，但**服务重启后会写回 `-mixed` 的值**。
   要彻底一致，得让 svc 从内核 `/configs` 读真实端口（等 GUI IPC 那条一起做）。
   → 已在第 16 节做完：服务现在问内核要真实端口，`-mixed` 只是内核的启动参数。
@@ -1859,7 +1867,7 @@ GET   /configs                                        # 回显真实监听端口
 - **不需要 go-winio**：go1.27 在 Windows 上原生支持 AF_UNIX（本轮先单独写了 listen+dial+echo
   探针验证过，收发正常），模块缓存里也确实没有 winio。
 - 代价是 **AF_UNIX 路径长度上限约 104 字符**。默认路径放在
-  `%ProgramData%\pv\control.sock`（短、且服务账户可写），不放在 workspace 这种长路径下。
+  `%ProgramData%\SiphonGe\control.sock`（短、且服务账户可写），不放在 workspace 这种长路径下。
 
 ### 16.2 接口
 
@@ -1882,8 +1890,8 @@ GET  /configs            内核 /configs 原样透传
 {
   "service": {"running": true, "pid": 27420, "mode": "service",
               "since": "2026-12-10T21:21:55+08:00",
-              "ipc": "C:\\ProgramData\\pv\\control.sock"},
-  "core":    {"running": true, "reachable": true, "pid": 24380, "version": "v1.19.0-pv",
+              "ipc": "C:\\ProgramData\\SiphonGe\\control.sock"},
+  "core":    {"running": true, "reachable": true, "pid": 24380, "version": "v1.19.0-SiphonGe",
               "mixed_port": 7894, "tun": false, "tun_device": "pv-tun", "allow_lan": false},
   "sysproxy":{"enable": 1, "server": "127.0.0.1:7894", "ours": true}
 }
@@ -1895,16 +1903,16 @@ GET  /configs            内核 /configs 原样透传
 
 ### 16.3 实现
 
-- `cmd/pv-svc/ipc.go`：`ipcServer{h, ln, srv}`；`newIPCServer()` 建目录 →
+- `cmd/siphonge-svc/ipc.go`：`ipcServer{h, ln, srv}`；`newIPCServer()` 建目录 →
   `icacls <dir> /grant *S-1-5-32-545:(OI)(CI)M`（授权 Users 组）→ 删上次残留的套接字文件 →
   `net.Listen("unix", …)`。用 SID 不用组名，中英文系统上都恒定。
-- `cmd/pv-svc/coreapi.go`：服务访问内核的小客户端（`/configs`、`/version`、`PATCH /configs`）。
+- `cmd/siphonge-svc/coreapi.go`：服务访问内核的小客户端（`/configs`、`/version`、`PATCH /configs`）。
   两个超时：普通 5s，**开 TUN 走 90s**——TUN 实机要 2.2–2.3s（优化前 7.2s），5s 会让 GUI 看到"失败但其实成功了"
   （第一版就踩了这个，见 16.4）。
-- `cmd/pv-svc/status.go`：`status()` 拼三段状态；`applyProxy()` 先问内核真实端口再写系统代理；
+- `cmd/siphonge-svc/status.go`：`status()` 拼三段状态；`applyProxy()` 先问内核真实端口再写系统代理；
   `restartCore()` 杀旧 → 等它真退出 → 起新 → 等控制面答话（最多 10s）。
-- `cmd/pv-svc/main.go`：
-  - 新增 `-ipc`（默认 `%ProgramData%\pv\control.sock`，传 `none` 关闭）与 `-ctl`；
+- `cmd/siphonge-svc/main.go`：
+  - 新增 `-ipc`（默认 `%ProgramData%\SiphonGe\control.sock`，传 `none` 关闭）与 `-ctl`；
   - **IPC 在 `start()` 的第 0 步就起来**，早于内核。理由是内核起不来时服务会返回错误，
     但 GUI 至少还能连上并读到 `core.reachable:false`，而不是"连不上、也不知道为什么"；
   - `start()` 原第 4 步的 `waitPort`（TCP 探活）换成 `waitCorePortLocked()`：问内核
@@ -1912,7 +1920,7 @@ GET  /configs            内核 /configs 原样透传
   - `watch()` 增"被手动重启接替"判断：`h.cmd != c` 说明 IPC 已经换过进程，老 watcher 只记一行
     就退出，不会和新进程打架；
   - `shutdown()` 先关 IPC 再还原代理。
-- `cmd/pv-svc/console_windows.go`：`-ctl` 分支把控制台输入/输出代码页切到 UTF-8
+- `cmd/siphonge-svc/console_windows.go`：`-ctl` 分支把控制台输入/输出代码页切到 UTF-8
   （conhost 默认 936，不切码页中文就是乱码）；面向终端的错误文案同时改成 ASCII，
   这样即使被重定向进 GBK 管道也不会花屏。GUI 走 JSON，不受影响。
 - `-install` 装服务时会显式带上 `-ipc <当前路径>`（或 `-ipc none`）：`coreArgs()` 里的
@@ -1921,20 +1929,20 @@ GET  /configs            内核 /configs 原样透传
 - `-ctl` 客户端用 `http.Transport.DialContext` 直连 unix socket（URL 里的 host 是假的 `http://pv`），
   支持的子命令：`status` / `proxy-on` / `proxy-off` / `restart` / `tun-on` / `tun-off` / `stop` / `configs`。
   它就是 GUI 的参考实现：GUI 里换成 socket 客户端 + 同样的 JSON 即可。
-- `cmd/pv-svc/logfile_windows.go`：日志同时进控制台和 `%ProgramData%\pv\pv-svc.log`
+- `cmd/siphonge-svc/logfile_windows.go`：日志同时进控制台和 `%ProgramData%\SiphonGe\siphonge-svc.log`
   （超 4 MB 就地截断）。SCM 模式下进程没有控制台，没有这个文件就完全无从查证。
   这里有个坑：**不能用 `io.MultiWriter`**，服务里 `os.Stderr` 是无效句柄，
   写它报错会让 MultiWriter 直接返回，文件那份一条都写不进去（实测日志 0 字节），
   所以换成自己写的 `teeWriter`，逐个写、互不短路。
 
-### 16.4 实机验收（UAC，`pv-svc -run` + `-ctl`）
+### 16.4 实机验收（UAC，`siphonge-svc -run` + `-ctl`）
 
 | 场景 | 结果 |
 | --- | --- |
-| 不带 `-ipc` 启动（走默认路径） | 套接字落在 `C:\ProgramData\pv\control.sock`，`-ctl` 免参数即可连 |
+| 不带 `-ipc` 启动（走默认路径） | 套接字落在 `C:\ProgramData\SiphonGe\control.sock`，`-ctl` 免参数即可连 |
 | 服务启动 → IPC 可用 | **0.32–0.34s** 就能 `GET /status`，此时内核还在初始化；套接字 ACL 显示 `BUILTIN\Users:(I)(M)` |
 | 内核就绪 | **2.3–2.8s** 后代理链路首个 `204`（前 2s 卡在 url-test 组首轮健康检查，见 16.6） |
-| `status` 端口 | `mixed_port: 7894`（与 `-mixed` 一致），`version: v1.19.0-pv` |
+| `status` 端口 | `mixed_port: 7894`（与 `-mixed` 一致），`version: v1.19.0-SiphonGe` |
 | `configs` 透传 | 与内核 `GET /configs` 逐字段一致（`mixed-port`/`tun`/`allow-lan`/`bind-address`…） |
 | 面板 `PATCH {"mixed-port":7895}` → `proxy-on` | 204，系统代理变 `127.0.0.1:7895`；`7895` 通 `204/0.39s`，旧 `7894` 立即 `000` |
 | `tun-on` | **7.16–7.33s → ok**（当时的实测；§19 优化后是 **2.2–2.4s**。修复前 5s 超时误报 `context deadline exceeded`，但 TUN 其实开成功了） |
@@ -1964,9 +1972,9 @@ GUI 的"退出"按钮走 `POST /service/stop`。它必须回 `202` 再动手—�
 | 场景 | 结果 |
 | --- | --- |
 | 前台 `-run`：`ctl stop` | 响应 **0.02s** 返 `202 {"message":"stopping","mode":"foreground"}`；进程 **0.3s** 退出；套接字文件被删；代理还原 `enable=0 server=127.0.0.1:9000` |
-| 服务模式 `-install` + `Start-Service` | `StartName=LocalSystem`、`StartMode=Auto`；服务命令行带 `-ipc C:\ProgramData\pv\control.sock`；`status.service.mode=service` |
+| 服务模式 `-install` + `Start-Service` | `StartName=LocalSystem`、`StartMode=Auto`；服务命令行带 `-ipc C:\ProgramData\SiphonGe\control.sock`；`status.service.mode=service` |
 | 服务模式：`ctl stop` | 响应 0.02s；服务 **0.45s** 变 `Stopped` |
-| **观察 20s（关键）** | +5s / +10s / +15s / +20s 四次采样全是 `Stopped`、无 pv-svc/pv-core 进程——**恢复策略没有把它拉起来** |
+| **观察 20s（关键）** | +5s / +10s / +15s / +20s 四次采样全是 `Stopped`、无 siphonge-svc/siphonge-core 进程——**恢复策略没有把它拉起来** |
 | 停止后 | 用户 HKCU 代理还原成 `enable=0 server=127.0.0.1:9000`；套接字被删；服务日志完整记下 `已向 SCM 请求停止服务` → `已停止，系统代理已还原` |
 | 卸载 | `-uninstall` 后服务 `absent`，无残留进程，`/1` 路由 0，直连 `204` |
 
@@ -1981,13 +1989,13 @@ GUI 的"退出"按钮走 `POST /service/stop`。它必须回 `202` 再动手—�
   于是 GUI 收到超时错误、TUN 却已经开了。现在该路径单独用 90s 客户端。
 - **真 bug（已修）**：`-ctl` 的中文错误在 conhost/管道里是乱码，现已切 UTF-8 代码页 + ASCII 文案。
 - **不是 bug**：服务启动后 0~2.3s 内走代理会 `000`。用 mihomo 同样配置对照，冷启动也要等
-  url-test 组首轮健康检查推出活节点；pv 的日志是
+  url-test 组首轮健康检查推出活节点；SiphonGe 的日志是
   `[健康检查] 冷启动首个活节点 …，立即提为当前选择`。GUI 该做的是等 `core.reachable && mixed_port>0`
   再提示"已就绪"，不要拿启动瞬间的失败当故障。
 
 ### 16.7 安全取舍
 
-- 套接字目录授权给 **Users 组**：同机其它用户也能控制 pv（改系统代理、起停 TUN、重启内核）。
+- 套接字目录授权给 **Users 组**：同机其它用户也能控制 SiphonGe（改系统代理、起停 TUN、重启内核）。
   桌面单用户机器上这是"够用"，不是"最优"。要收紧就把 `grantUsersAccess()` 里的
   `*S-1-5-32-545` 换成当前登录用户的 SID（`whoami /user`），代价是多用户切换场景下要重新授权。
 - IPC 不监听任何网络端口，也不读 `%ProgramData%` 之外的路径；
@@ -2000,7 +2008,7 @@ GUI 的"退出"按钮走 `POST /service/stop`。它必须回 `202` 再动手—�
 
 - `/status` 在服务执行 `start()` 期间会等锁（最长约 10s，即 `waitCorePortLocked` 的上限）。
   GUI 若在启动动画里轮询，可能看到一次慢响应——不是卡死。
-- 日志只做"超 4 MB 就地截断"，不滚动归档；定位历史问题要靠内核自己的 `pv-core.log`。
+- 日志只做"超 4 MB 就地截断"，不滚动归档；定位历史问题要靠内核自己的 `siphonge-core.log`。
 - `POST /service/stop` 停掉的是**服务**，不是"退出 GUI 但保留代理"。
   后者 GUI 自己关窗口即可，不需要 IPC。
 - `-ctl` 只是调试/联调入口。正式 GUI 不需要它，直接按 16.2 的接口发请求即可。

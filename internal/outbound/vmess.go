@@ -26,8 +26,8 @@ import (
 
 	"golang.org/x/crypto/chacha20poly1305"
 
-	"pv/internal/config"
-	"pv/internal/netx"
+	"github.com/HagimeLab/SiphonGe/internal/config"
+	"github.com/HagimeLab/SiphonGe/internal/netx"
 )
 
 // VMess (AEAD) 出站。
@@ -170,7 +170,7 @@ func NewVMess(p config.Proxy) (*VMess, error) {
 			}
 			v.muxOnlyTCP = p.Mux.OnlyTCP
 		default:
-			log.Printf("[vmess] %s: mux protocol=%q 不支持（pv 只实现 Xray 的 MUX.Cool），该节点按不启用 mux 处理", p.Name, p.Mux.Protocol)
+			log.Printf("[vmess] %s: mux protocol=%q 不支持（SiphonGe 只实现 Xray 的 MUX.Cool），该节点按不启用 mux 处理", p.Name, p.Mux.Protocol)
 		}
 	}
 	return v, nil

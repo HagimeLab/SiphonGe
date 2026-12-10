@@ -3,8 +3,8 @@ package router
 import (
 	"testing"
 
-	"pv/internal/config"
-	"pv/internal/rule"
+	"github.com/HagimeLab/SiphonGe/internal/config"
+	"github.com/HagimeLab/SiphonGe/internal/rule"
 )
 
 func decideRouter(t *testing.T, c *config.Config, rules []string) *Router {

@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"pv/internal/config"
+	"github.com/HagimeLab/SiphonGe/internal/config"
 )
 
 // 最小 HTTP CONNECT 代理。故意把"200 响应头"和隧道的首批数据**一次写出**，

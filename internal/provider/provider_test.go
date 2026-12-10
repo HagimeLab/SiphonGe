@@ -10,7 +10,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"pv/internal/config"
+	"github.com/HagimeLab/SiphonGe/internal/config"
 )
 
 const airYAML = `proxies:

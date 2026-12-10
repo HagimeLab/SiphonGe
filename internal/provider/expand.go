@@ -3,7 +3,7 @@ package provider
 import (
 	"fmt"
 
-	"pv/internal/config"
+	"github.com/HagimeLab/SiphonGe/internal/config"
 )
 
 // Apply 把 provider 里的节点注入配置，并展开 proxy-groups 的 use / include-all。

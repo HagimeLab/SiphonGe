@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"net"
 
-	"pv/internal/config"
-	"pv/internal/outbound"
+	"github.com/HagimeLab/SiphonGe/internal/config"
+	"github.com/HagimeLab/SiphonGe/internal/outbound"
 )
 
 // maxDialerDepth 是 dialer-proxy 链的运行时深度上限。

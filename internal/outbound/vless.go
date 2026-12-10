@@ -18,8 +18,8 @@ import (
 
 	"github.com/gorilla/websocket"
 
-	"pv/internal/config"
-	"pv/internal/netx"
+	"github.com/HagimeLab/SiphonGe/internal/config"
+	"github.com/HagimeLab/SiphonGe/internal/netx"
 )
 
 // flowVision 是 Xray 的 xtls-rprx-vision 标识。

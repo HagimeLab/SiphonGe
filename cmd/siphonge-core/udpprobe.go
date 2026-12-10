@@ -7,8 +7,8 @@ import (
 	"log"
 	"time"
 
-	"pv/internal/outbound"
-	"pv/internal/router"
+	"github.com/HagimeLab/SiphonGe/internal/outbound"
+	"github.com/HagimeLab/SiphonGe/internal/router"
 )
 
 // runUDPProbe 直接对某个节点的 UDP 通道做一次 DNS 查询，用来验证出站 UDP 是否真的通。

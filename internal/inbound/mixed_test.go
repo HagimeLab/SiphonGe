@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"pv/internal/outbound"
-	"pv/internal/rule"
-	"pv/internal/track"
+	"github.com/HagimeLab/SiphonGe/internal/outbound"
+	"github.com/HagimeLab/SiphonGe/internal/rule"
+	"github.com/HagimeLab/SiphonGe/internal/track"
 )
 
 func startProxy(t *testing.T, pick func(*rule.Ctx) string) (*Mixed, string) {

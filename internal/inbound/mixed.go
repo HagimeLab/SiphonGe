@@ -14,10 +14,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"pv/internal/netx"
-	"pv/internal/outbound"
-	"pv/internal/rule"
-	"pv/internal/track"
+	"github.com/HagimeLab/SiphonGe/internal/netx"
+	"github.com/HagimeLab/SiphonGe/internal/outbound"
+	"github.com/HagimeLab/SiphonGe/internal/rule"
+	"github.com/HagimeLab/SiphonGe/internal/track"
 )
 
 // RouteFunc 根据匹配上下文选出一个出站，并返回带引用计数的租约与这次选路的决策。

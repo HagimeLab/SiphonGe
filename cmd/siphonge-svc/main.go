@@ -1,8 +1,8 @@
 //go:build windows
 
-// pv-svc：把内核跑成 Windows 服务，并负责系统代理的生命周期。
+// siphonge-svc：把内核跑成 Windows 服务，并负责系统代理的生命周期。
 //
-// 设计取舍：服务不内嵌内核，而是**守护一个 pv-core.exe 子进程**。
+// 设计取舍：服务不内嵌内核，而是**守护一个 siphonge-core.exe 子进程**。
 // 理由是崩溃隔离 —— 内核挂了服务还活着，能立刻清代理、重启子进程；
 // 反过来如果内核崩在服务进程里，服务本身也没了，没人能善后。
 package main
@@ -21,14 +21,14 @@ import (
 	"time"
 	"unsafe"
 
-	"pv/internal/sysproxy"
+	"github.com/HagimeLab/SiphonGe/internal/sysproxy"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
 )
 
-const serviceName = "pvproxy"
+const serviceName = "SiphonGe"
 
 type options struct {
 	cfg       string
@@ -56,27 +56,27 @@ func main() {
 	flag.IntVar(&opt.mixed, "mixed", 7890, "混合入站端口")
 	flag.StringVar(&opt.api, "api", "127.0.0.1:9090", "控制面地址")
 	flag.StringVar(&opt.secret, "secret", "", "控制面密钥")
-	flag.StringVar(&opt.coreExe, "exe", "", "pv-core.exe 路径（默认同目录）")
+	flag.StringVar(&opt.coreExe, "exe", "", "siphonge-core.exe 路径（默认同目录）")
 	flag.StringVar(&opt.statePath, "state", "", "代理快照文件（默认同目录 sysproxy-state.json）")
 	flag.BoolVar(&opt.tun, "tun", false, "内核启动时直接接管 TUN（默认关；GUI 可用 PATCH /configs 随时开）")
-	flag.StringVar(&opt.tunState, "tun-state", "", "TUN 开关状态文件（默认同目录 pv-tun.state）")
-	flag.StringVar(&opt.ipcPath, "ipc", "", "GUI↔服务 的本地套接字（默认 %ProgramData%\\pv\\control.sock，传 none 关闭）")
+	flag.StringVar(&opt.tunState, "tun-state", "", "TUN 开关状态文件（默认同目录 siphonge-tun.state）")
+	flag.StringVar(&opt.ipcPath, "ipc", "", "GUI↔服务 的本地套接字（默认 %ProgramData%\\SiphonGe\\control.sock，传 none 关闭）")
 	flag.StringVar(&opt.ctl, "ctl", "", "客户端模式：status/proxy-on/proxy-off/restart/tun-on/tun-off/stop/configs")
 	flag.Parse()
 
 	exe, _ := os.Executable()
 	dir := filepath.Dir(exe)
 	if opt.coreExe == "" {
-		opt.coreExe = filepath.Join(dir, "pv-core.exe")
+		opt.coreExe = filepath.Join(dir, "siphonge-core.exe")
 	}
 	if opt.statePath == "" {
 		opt.statePath = filepath.Join(dir, "sysproxy-state.json")
 	}
 	if opt.tunState == "" {
-		opt.tunState = filepath.Join(dir, "pv-tun.state")
+		opt.tunState = filepath.Join(dir, "siphonge-tun.state")
 	}
 	if opt.ipcPath == "" {
-		opt.ipcPath = filepath.Join(os.Getenv("ProgramData"), "pv", "control.sock")
+		opt.ipcPath = filepath.Join(os.Getenv("ProgramData"), "SiphonGe", "control.sock")
 	}
 	if strings.EqualFold(opt.ipcPath, "none") {
 		opt.ipcPath = ""
@@ -95,7 +95,7 @@ func main() {
 
 	// 落一份日志文件。SCM 模式下 stderr 没有接收方，出问题会完全无从查证；
 	// 前台调试时两边都写，方便同时看控制台和事后翻。
-	setupLogging(filepath.Join(os.Getenv("ProgramData"), "pv", "pv-svc.log"))
+	setupLogging(filepath.Join(os.Getenv("ProgramData"), "SiphonGe", "siphonge-svc.log"))
 
 	switch {
 	case *cleanup:
@@ -105,7 +105,7 @@ func main() {
 		if err := installService(exe); err != nil {
 			log.Fatalf("安装服务失败: %v", err)
 		}
-		fmt.Println("已安装服务", serviceName, "，可用 `sc start pvproxy` 启动")
+		fmt.Println("已安装服务", serviceName, "，可用 `sc start SiphonGe` 启动")
 		return
 	case *uninstall:
 		if err := uninstallService(); err != nil {
@@ -326,7 +326,7 @@ func (h *handler) startCoreLocked() error {
 	args := coreArgs()
 	cmd := exec.Command(opt.coreExe, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
-	logPath := filepath.Join(filepath.Dir(opt.statePath), "pv-core.log")
+	logPath := filepath.Join(filepath.Dir(opt.statePath), "siphonge-core.log")
 	if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
 		cmd.Stdout = f
 		cmd.Stderr = f
@@ -498,8 +498,8 @@ func installService(exe string) error {
 		args = append(args, "-ipc", opt.ipcPath)
 	}
 	s, err := m.CreateService(serviceName, exe, mgr.Config{
-		DisplayName: "PV Proxy Core",
-		Description: "pv-core 代理内核守护进程：崩溃自愈、关机/停服自动还原系统代理",
+		DisplayName: "SiphonGe Proxy Core",
+		Description: "SiphonGe 代理内核守护进程：崩溃自愈、关机/停服自动还原系统代理",
 		StartType:   mgr.StartAutomatic,
 	}, args...)
 	if err != nil {

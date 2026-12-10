@@ -1,6 +1,6 @@
 // Package logbuf 把内核的日志接成"可回看 + 可订阅"的环形缓冲，供 /logs 接口使用。
 //
-// pv 现在全部用标准库 log 打印，没有级别，所以这里按关键字做保守分级：
+// SiphonGe 现在全部用标准库 log 打印，没有级别，所以这里按关键字做保守分级：
 // 命中"失败/错误/error/fatal/panic"算 error，命中"警告/warn"算 warning，其余算 info。
 // 这是为了让面板能过滤，不是语义保证 —— 真要精确分级得改所有调用点。
 package logbuf

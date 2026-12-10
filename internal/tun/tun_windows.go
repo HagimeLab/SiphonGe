@@ -2,7 +2,7 @@
 
 // Package tun 是 Windows 的 WinTun 落地层：
 //
-//	wintun.dll 适配器 → gVisor netstack（用户态 TCP/IP）→ 转发给内核路由（pv 的出站）
+//	wintun.dll 适配器 → gVisor netstack（用户态 TCP/IP）→ 转发给内核路由（SiphonGe 的出站）
 //
 // 为什么必须走 netstack：TUN 只给"裸 IP 包"，没有 socket。要让应用以为自己连上了，
 // 必须在用户态把 TCP 三次握手、拥塞控制、重组全做完——这就是 gVisor 的 tcpip 栈。
@@ -47,7 +47,7 @@ import (
 	"gvisor.dev/gvisor/pkg/waiter"
 	"golang.org/x/sys/windows"
 
-	"pv/internal/netx"
+	"github.com/HagimeLab/SiphonGe/internal/netx"
 )
 
 // ---------- 启动耗时观测 ----------
@@ -131,7 +131,7 @@ type Config struct {
 	Steal       bool        // 已有其它 TUN 在接管时仍然强制接管（默认拒绝，防止整机断网）
 	Logf      func(format string, a ...any)
 	// OnFatal 在"内核自己已经救不回来"的情况下被调用（目前是 TUN 网卡被系统删掉）。
-	// 上层据此退出进程并让守护进程（pv-svc）重建内核，而不是留一个假分流在跑。
+	// 上层据此退出进程并让守护进程（siphonge-svc）重建内核，而不是留一个假分流在跑。
 	OnFatal func(string)
 }
 
@@ -334,7 +334,7 @@ func Start(cfg Config, h Handler) (*Tun, error) {
 	pt.mark("检查其它TUN")
 
 	// 先取物理网卡索引并绑定出站。
-	// 现在优先读默认路由（pv 只加 /1，默认路由永远指向物理网卡），
+	// 现在优先读默认路由（SiphonGe 只加 /1，默认路由永远指向物理网卡），
 	// 并且排除隧道型适配器；以前用"UDP 探测源地址"，TUN 起来后会把出站绑进自己的隧道。
 	physIdx, physErr := physicalInterfaceIndex(cfg.Name)
 	if physErr != nil {
@@ -1362,11 +1362,11 @@ func findWintunDLL() (string, error) {
 //
 // **绝对不能只看"UDP 连接公网地址的源地址"**：TUN 起来以后 /1 路由比默认路由更长，
 // 探测包的源地址会变成 TUN 自己的 198.18.0.1，探测就会返回 **TUN 的 index**。
-// 换网自愈（watchNetLoop）每 2 秒探测一次，于是 TUN 起来 2 秒后就把 pv 的出站
+// 换网自愈（watchNetLoop）每 2 秒探测一次，于是 TUN 起来 2 秒后就把 SiphonGe 的出站
 // 从物理网卡重绑到自己的隧道上 —— 节点拨号与 DNS 全部自环，
 // 实测表现：index 20 → 90、所有 curl 000、`dnsDirect read udp4: i/o timeout`。
 //
-// 所以这里改成：**优先读路由表里的默认路由**（pv 只加 /1、从不加默认路由，
+// 所以这里改成：**优先读路由表里的默认路由**（SiphonGe 只加 /1、从不加默认路由，
 // 默认路由永远指向物理网卡），并且任何隧道型适配器（IF_TYPE_TUNNEL：wintun、
 // mihomo 的 Meta Tunnel）都直接排除；只有读不到默认路由时才退回 UDP 探测，
 // 探测结果同样要过隧道排除。
@@ -1399,7 +1399,7 @@ func tunnelIfIndexes() map[int]bool {
 	}
 	if err != nil {
 		// 拿不到适配器类型就退化成"不排除"，靠默认路由本身兜底
-		// （pv 自己不加默认路由，所以默认路由不会是 pv-tun）。
+		// （SiphonGe 自己不加默认路由，所以默认路由不会是 pv-tun）。
 		return out
 	}
 	for aa := (*windows.IpAdapterAddresses)(unsafe.Pointer(&buf[0])); aa != nil; aa = aa.Next {

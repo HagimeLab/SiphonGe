@@ -104,7 +104,7 @@ type H2Opts struct {
 }
 
 // MuxOpts 是节点级多路复用（mihomo 的 mux 字段）。
-// pv 只实现 MUX.Cool（Xray 的协议）；smux / h2mux / yamux 认不出来会告警并忽略，
+// SiphonGe 只实现 MUX.Cool（Xray 的协议）；smux / h2mux / yamux 认不出来会告警并忽略，
 // 因为它们打给 Xray 服务端会被直接拒绝。
 type MuxOpts struct {
 	Enabled        bool

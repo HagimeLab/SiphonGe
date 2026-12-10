@@ -13,8 +13,8 @@ import (
 
 	"github.com/gorilla/websocket"
 
-	"pv/internal/logbuf"
-	"pv/internal/track"
+	"github.com/HagimeLab/SiphonGe/internal/logbuf"
+	"github.com/HagimeLab/SiphonGe/internal/track"
 )
 
 // wsUpgrader 把 /traffic、/memory、/logs、/connections 升级成 WebSocket。

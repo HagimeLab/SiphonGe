@@ -7,7 +7,7 @@ import (
 	"net/netip"
 	"time"
 
-	"pv/internal/netx"
+	"github.com/HagimeLab/SiphonGe/internal/netx"
 )
 
 // 换网自愈。
@@ -43,7 +43,7 @@ func (t *Tun) watchNetLoop(interval time.Duration) {
 			if err == nil {
 				noNet = 0
 				// 硬保护：绝不能把出站绑到自己的 TUN 网卡上。
-				// 绑上去 = pv 的 DNS 与节点拨号全进自己的隧道，自环超时（实测 index 20 → 90）。
+				// 绑上去 = SiphonGe 的 DNS 与节点拨号全进自己的隧道，自环超时（实测 index 20 → 90）。
 				if own := t.ownTunIndex(); own > 0 && idx == own {
 					t.logf("[TUN] 探测到的出口网卡是自己（index=%d），忽略这次重绑", idx)
 				} else if cur := netx.BoundInterface(); idx != cur {

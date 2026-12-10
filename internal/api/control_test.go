@@ -15,11 +15,11 @@ import (
 
 	"github.com/gorilla/websocket"
 
-	"pv/internal/config"
-	"pv/internal/logbuf"
-	"pv/internal/outbound"
-	"pv/internal/router"
-	"pv/internal/track"
+	"github.com/HagimeLab/SiphonGe/internal/config"
+	"github.com/HagimeLab/SiphonGe/internal/logbuf"
+	"github.com/HagimeLab/SiphonGe/internal/outbound"
+	"github.com/HagimeLab/SiphonGe/internal/router"
+	"github.com/HagimeLab/SiphonGe/internal/track"
 )
 
 const testSecret = "sek"
@@ -304,7 +304,7 @@ func TestConnectionsWebSocket(t *testing.T) {
 
 // fakeSocks5 起一个只做握手的 SOCKS5 服务：握手成功就算"这个节点可用"。
 //
-// 不能拿 DIRECT 测本地监听：pv 的直连拨号绑物理网卡（防 TUN 回环），拨不通 127.0.0.1。
+// 不能拿 DIRECT 测本地监听：SiphonGe 的直连拨号绑物理网卡（防 TUN 回环），拨不通 127.0.0.1。
 func fakeSocks5(t *testing.T) (host string, port int) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"time"
 
-	"pv/internal/sysproxy"
+	"github.com/HagimeLab/SiphonGe/internal/sysproxy"
 )
 
 // ipcStatus 是 GET /status 的返回结构。GUI 只靠它就够画出主界面：
