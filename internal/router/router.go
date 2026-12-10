@@ -12,6 +12,7 @@ package router
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
@@ -39,6 +40,9 @@ type Group struct {
 	Interval  int // 秒
 	Timeout   int // 毫秒
 	Tolerance int // 毫秒
+
+	// probeKey 是分组专用探测规格的键（"" 表示默认规格，统计走全局 stats）。
+	probeKey string
 
 	cur   atomic.Value // string：用户钉住
 	auto  atomic.Value // string：健康检查结果
@@ -109,6 +113,19 @@ type Snapshot struct {
 	retired atomic.Bool
 	closed  sync.Once
 	done    chan struct{} // 退休时关闭，健康检查循环据此退出
+
+	// fp 记录每个节点的配置指纹（name + 序列化后的配置），供下一代复用出站时比对。
+	fp map[string]string
+
+	// ownMu 保护 adopted / closedFlag：热重载把旧快照的出站"过户"给新快照时，
+	// 旧快照的 close 不能把已经过户的那几个关掉。
+	ownMu      sync.Mutex
+	adopted    map[outbound.Outbound]bool
+	closedFlag bool
+
+	// inherited 记录本快照从上一代继承来的出站（出站 → 上一代快照）。
+	// 构建完却没能上膛时靠它把所有权还回去，否则上一代永远不关这些会话。
+	inherited map[outbound.Outbound]*Snapshot
 	promoted atomic.Bool // 冷启动后第一轮里是否已经有过"首个探活节点即上位"
 
 	// 指向 Router 的退休计数，用来观察"重载后旧快照是否迟迟没释放"。
@@ -127,9 +144,17 @@ func (s *Snapshot) Release() {
 
 func (s *Snapshot) close() {
 	s.closed.Do(func() {
+		s.ownMu.Lock()
+		s.closedFlag = true
+		skip := s.adopted
+		s.adopted = nil
+		s.ownMu.Unlock()
 		for name, ob := range s.nodes {
 			if name == "DIRECT" || name == "REJECT" {
 				continue
+			}
+			if skip[ob] {
+				continue // 已经过户给下一代快照，关它等于掐断新配置的会话
 			}
 			_ = ob.Close()
 		}
@@ -137,6 +162,36 @@ func (s *Snapshot) close() {
 			s.reg.n.Add(-1)
 		}
 	})
+}
+
+// adopt 把本快照的某个出站所有权过户给下一代；本快照已关或已退休则拒绝。
+// 拒绝时调用方必须自己新建出站，绝不能去用一个可能要关的实例。
+func (s *Snapshot) adopt(ob outbound.Outbound) bool {
+	s.ownMu.Lock()
+	defer s.ownMu.Unlock()
+	if s.closedFlag || s.retired.Load() {
+		return false
+	}
+	if s.adopted == nil {
+		s.adopted = make(map[outbound.Outbound]bool, 8)
+	}
+	s.adopted[ob] = true
+	return true
+}
+
+// unadopt 撤销过户（下一代没上膛时用），把出站还给本快照，退休时重新负责关闭。
+func (s *Snapshot) unadopt(ob outbound.Outbound) {
+	s.ownMu.Lock()
+	delete(s.adopted, ob)
+	s.ownMu.Unlock()
+}
+
+// discard 放弃一份没能上膛的新快照：把继承来的出站还回上一代。
+func (s *Snapshot) discard() {
+	for ob, prev := range s.inherited {
+		prev.unadopt(ob)
+	}
+	s.inherited = nil
 }
 
 // retire 标记退休：没有在途连接就立刻关，否则等最后一个租约归还。
@@ -239,6 +294,9 @@ type Router struct {
 
 	ret     *retiredReg
 	stats   sync.Map // 节点名 → *nodeStat，跨重载保留（节点名是最稳定的键）
+	// specStats：分组专用探测规格（自己配了 url / timeout）的结果，键是 "规格\x00节点名"。
+	// 和 stats 分开，是为了"某组测自己的 URL，不把别的组的排序带歪"。
+	specStats sync.Map
 	healthOn atomic.Bool
 	applyMu sync.Mutex // 串行化 applyHealth：探测中途就提选择，和轮末那次不能并发改组状态
 
@@ -275,13 +333,30 @@ func (r *Router) build(c *config.Config, eng *rule.Engine) (*Snapshot, error) {
 		nodes:  make(map[string]outbound.Outbound, len(c.Proxies)+2),
 		groups: make(map[string]*Group, len(c.ProxyGroups)),
 		hops:   make(map[string]string),
+		fp:     make(map[string]string, len(c.Proxies)),
 		reg:    r.ret,
 		done:   make(chan struct{}),
 	}
 	s.nodes["DIRECT"] = r.direct
 	s.nodes["REJECT"] = r.reject
 
+	// 上一代快照：配置没变的 hy2 / tuic 出站直接过户过来，省掉重新握手
+	// （尤其 QUIC 的 DNS + 握手 + 认证，一次一两百毫秒起步）。
+	prev := r.cur.Load()
 	for _, p := range c.Proxies {
+		if _, dup := s.nodes[p.Name]; dup {
+			continue
+		}
+		fp := proxyFingerprint(p)
+		if ob, ok := reuseTarget(prev, p, fp); ok && prev.adopt(ob) {
+			s.nodes[p.Name] = ob
+			s.fp[p.Name] = fp
+			if s.inherited == nil {
+				s.inherited = make(map[outbound.Outbound]*Snapshot, 8)
+			}
+			s.inherited[ob] = prev
+			continue
+		}
 		ob, err := outbound.New(p)
 		if ob == nil {
 			if err != nil {
@@ -289,10 +364,8 @@ func (r *Router) build(c *config.Config, eng *rule.Engine) (*Snapshot, error) {
 			}
 			continue
 		}
-		if _, dup := s.nodes[p.Name]; dup {
-			continue
-		}
 		s.nodes[p.Name] = ob
+		s.fp[p.Name] = fp
 	}
 
 	for _, g := range c.ProxyGroups {
@@ -305,7 +378,7 @@ func (r *Router) build(c *config.Config, eng *rule.Engine) (*Snapshot, error) {
 			seen[m] = true
 			members = append(members, m)
 		}
-		s.groups[g.Name] = &Group{
+		grp := &Group{
 			Name:      g.Name,
 			Type:      g.Type,
 			Members:   members,
@@ -314,6 +387,10 @@ func (r *Router) build(c *config.Config, eng *rule.Engine) (*Snapshot, error) {
 			Timeout:   g.Timeout,
 			Tolerance: g.Tolerance,
 		}
+		// 探测规格在编译期定死（url / timeout 不支持运行期热改），
+		// 空串表示用默认规格、统计走全局那份。
+		grp.probeKey = groupProbeSpec(grp).key
+		s.groups[g.Name] = grp
 		s.order = append(s.order, g.Name)
 	}
 	for _, p := range c.Proxies {
@@ -331,8 +408,42 @@ func (r *Router) build(c *config.Config, eng *rule.Engine) (*Snapshot, error) {
 	return s, nil
 }
 
-func normalizeMode(m string) string {
-	switch m {
+// proxyFingerprint 把一份节点配置压成指纹：名字 + 配置内容的序列化结果。
+// encoding/json 对结构体字段和 map 键都有稳定顺序，同一份配置永远得到同一个串。
+func proxyFingerprint(p config.Proxy) string {
+	b, err := json.Marshal(p)
+	if err != nil {
+		// 序列化不了就当成"每次都不一样"，宁可不复用也不要错用旧会话。
+		return p.Name + "\x00!"
+	}
+	return p.Name + "\x00" + string(b)
+}
+
+// reuseTarget 判断上一代快照里的同名出站能不能直接过户。
+//
+// 只搬 hysteria2 / tuic：它们的会话重建最贵（DNS + QUIC 握手 + 认证），
+// 而且 SSH、ss、vmess 这类无状态出站重建本来就没有成本。
+// 带 dialer-proxy 的不搬——那个出站里装着指向上一个快照的拨号闭包，
+// 搬过来会继续按旧配置的下一跳解析，还会把旧快照钉在内存里。
+func reuseTarget(prev *Snapshot, p config.Proxy, fp string) (outbound.Outbound, bool) {
+	if prev == nil || p.DialerProxy != "" {
+		return nil, false
+	}
+	if prev.fp[p.Name] != fp {
+		return nil, false
+	}
+	ob, ok := prev.nodes[p.Name]
+	if !ok {
+		return nil, false
+	}
+	switch ob.Kind() {
+	case "hysteria2", "tuic":
+		return ob, true
+	}
+	return nil, false
+}
+
+func normalizeMode(m string) string {	switch m {
 	case "global", "direct", "rule":
 		return m
 	default:
@@ -431,11 +542,9 @@ func (r *Router) decideOn(s *Snapshot, c *rule.Ctx) (outbound.Outbound, int, *tr
 		if res := s.engine.Match(c); res.Matched {
 			ob, chain := s.resolveChain(res.Target, 0, nil)
 			d := s.decisionOf(res.Target, chain)
-			// res.Rule 是命中的原始规则行；解析失败只影响展示，不影响选路。
-			if e, err := rule.Parse(res.Rule); err == nil {
-				d.Rule = string(e.Kind)
-				d.RulePayload = e.Payload
-			}
+			// Rule/RulePayload 直接用编译期就有的类型与载荷，不再回解析原始行。
+			d.Rule = string(res.Kind)
+			d.RulePayload = res.Payload
 			return ob, res.Index, d
 		}
 	}
@@ -563,6 +672,7 @@ func (r *Router) Reload(c *config.Config, eng *rule.Engine, force bool) error {
 		return err
 	}
 	if len(ns.nodes) <= 2 {
+		ns.discard() // 继承来的出站还回去，否则上一代永远不会关它们
 		return fmt.Errorf("新配置 %d 个节点全部构建失败，拒绝替换", len(c.Proxies))
 	}
 

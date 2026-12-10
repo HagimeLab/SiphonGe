@@ -2,6 +2,7 @@ package tun
 
 import (
 	"net/netip"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -55,6 +56,10 @@ func newFakePool(prefix netip.Prefix) *fakePool {
 	if p.size == 0 {
 		p.size = 1
 	}
+	// 域名上限不能超过地址空间，否则必然走到"池满"那条整表清空的分支。
+	if int(p.size) < p.maxDomains {
+		p.maxDomains = int(p.size)
+	}
 	p.next = 1
 	return p
 }
@@ -83,9 +88,10 @@ func (p *fakePool) Get(domain string) netip.Addr {
 		return e.ip
 	}
 	if len(p.byDomain) >= p.maxDomains {
-		// 直接回卷：假 IP 本来就是可丢弃的缓存，清掉比维护 LRU 便宜
-		p.byDomain = make(map[string]*fakeEnt, 256)
-		p.byAddr = make(map[netip.Addr]*fakeEnt, 256)
+		// 满表：先清过期，仍然满就淘汰到期最早的一批。
+		// 以前这里是整表重建——正在用的映射会跟着一起没，那些流下一个包
+		// 就按 198.18.x.x 这个假地址去拨，等于全断。淘汰最老的一批只牺牲冷门域名。
+		p.evictLocked(now)
 	}
 	for i := uint32(0); i < p.size; i++ {
 		off := p.next
@@ -113,6 +119,39 @@ func (p *fakePool) Get(domain string) netip.Addr {
 	p.byAddr[e.ip] = e
 	p.next = 2
 	return e.ip
+}
+
+// evictLocked 在满表时腾位置：先扫掉已过期的，仍然满就淘汰到期最早的 1/8。
+// 16k 条目排序一次约 2ms，而且只在满表时发生，可以接受。
+func (p *fakePool) evictLocked(now time.Time) {
+	for d, e := range p.byDomain {
+		if !now.Before(e.exp) {
+			delete(p.byDomain, d)
+			delete(p.byAddr, e.ip)
+		}
+	}
+	if len(p.byDomain) < p.maxDomains {
+		return
+	}
+	type kv struct {
+		d   string
+		exp time.Time
+	}
+	list := make([]kv, 0, len(p.byDomain))
+	for d, e := range p.byDomain {
+		list = append(list, kv{d, e.exp})
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].exp.Before(list[j].exp) })
+	n := len(list) / 8
+	if n < 1 {
+		n = 1
+	}
+	for _, it := range list[:n] {
+		if e, ok := p.byDomain[it.d]; ok {
+			delete(p.byDomain, it.d)
+			delete(p.byAddr, e.ip)
+		}
+	}
 }
 
 // Lookup 反查：这个假 IP 属于哪个域名。

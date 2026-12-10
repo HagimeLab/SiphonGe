@@ -67,6 +67,19 @@ type Hysteria2 struct {
 
 	mu   sync.Mutex
 	sess *hy2Session
+	// pending 是进行中的拨号。getSession 只在锁内做状态判断，
+	// QUIC 握手（DNS + 数次 RTT + 认证）一律在锁外跑——否则一条弱网节点
+	// 会把指向它的所有连接一起堵在 mu 上，ctx 超时也退不出来。
+	pending *hy2Dial
+	// epoch 每次 Close 自增：拨号期间被关掉的会话不能留下来。
+	epoch uint64
+}
+
+// hy2Dial 是一次进行中的拨号，多个调用方共享结果（singleflight）。
+type hy2Dial struct {
+	done chan struct{}
+	sess *hy2Session
+	err  error
 }
 
 type portRange struct{ lo, hi int }
@@ -121,6 +134,7 @@ func (h *Hysteria2) Kind() string { return "hysteria2" }
 
 func (h *Hysteria2) Close() error {
 	h.mu.Lock()
+	h.epoch++
 	s := h.sess
 	h.sess = nil
 	h.mu.Unlock()
@@ -173,23 +187,66 @@ func (h *Hysteria2) dropSession(s *hy2Session) {
 }
 
 func (h *Hysteria2) getSession(ctx context.Context) (*hy2Session, error) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.sess != nil {
-		select {
-		case <-h.sess.conn.Context().Done():
-			_ = h.sess.close()
-			h.sess = nil
-		default:
-			return h.sess, nil
+	for {
+		h.mu.Lock()
+		if h.sess != nil {
+			select {
+			case <-h.sess.conn.Context().Done():
+				s := h.sess
+				h.sess = nil
+				h.mu.Unlock()
+				_ = s.close()
+				continue
+			default:
+				s := h.sess
+				h.mu.Unlock()
+				return s, nil
+			}
 		}
+		if p := h.pending; p != nil {
+			// 有人在拨：等它的结果，但等待本身可被 ctx 取消。
+			h.mu.Unlock()
+			select {
+			case <-p.done:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			if p.err != nil {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				return nil, p.err
+			}
+			continue // 回到头部复用刚建好的会话；它若已失效就自己当 leader 重拨
+		}
+		p := &hy2Dial{done: make(chan struct{})}
+		h.pending = p
+		epoch := h.epoch
+		h.mu.Unlock()
+
+		s, err := h.dialAndAuth(ctx)
+
+		h.mu.Lock()
+		h.pending = nil
+		if err == nil && h.epoch != epoch {
+			err = fmt.Errorf("%s: 会话在拨号期间被关闭", h.tag)
+			h.mu.Unlock()
+			_ = s.close()
+			p.err = err
+			close(p.done)
+			return nil, err
+		}
+		if err == nil {
+			h.sess = s
+		}
+		p.sess, p.err = s, err
+		h.mu.Unlock()
+		close(p.done)
+		if err != nil {
+			return nil, err
+		}
+		return s, nil
 	}
-	s, err := h.dialAndAuth(ctx)
-	if err != nil {
-		return nil, err
-	}
-	h.sess = s
-	return s, nil
 }
 
 // ---- 连接与认证 ----

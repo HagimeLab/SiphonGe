@@ -90,6 +90,18 @@ type TUIC struct {
 
 	mu   sync.Mutex
 	sess *tuicSession
+	// pending 是进行中的拨号（singleflight）。握手在锁外跑，
+	// 否则一个弱网节点的 QUIC 握手会把所有并发连接堵在 mu 上。
+	pending *tuicDial
+	// epoch 每次 Close 自增：拨号期间被关掉的会话不能留下来。
+	epoch uint64
+}
+
+// tuicDial 是一次进行中的拨号，多个调用方共享结果。
+type tuicDial struct {
+	done chan struct{}
+	sess *tuicSession
+	err  error
 }
 
 type tuicSession struct {
@@ -194,6 +206,7 @@ func (t *TUIC) Kind() string { return "tuic" }
 
 func (t *TUIC) Close() error {
 	t.mu.Lock()
+	t.epoch++
 	s := t.sess
 	t.sess = nil
 	t.mu.Unlock()
@@ -241,23 +254,65 @@ func (t *TUIC) dropSession(s *tuicSession) {
 }
 
 func (t *TUIC) getSession(ctx context.Context) (*tuicSession, error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.sess != nil {
-		select {
-		case <-t.sess.conn.Context().Done():
-			t.sess.close()
-			t.sess = nil
-		default:
-			return t.sess, nil
+	for {
+		t.mu.Lock()
+		if t.sess != nil {
+			select {
+			case <-t.sess.conn.Context().Done():
+				s := t.sess
+				t.sess = nil
+				t.mu.Unlock()
+				s.close()
+				continue
+			default:
+				s := t.sess
+				t.mu.Unlock()
+				return s, nil
+			}
 		}
+		if p := t.pending; p != nil {
+			t.mu.Unlock()
+			select {
+			case <-p.done:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			if p.err != nil {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				return nil, p.err
+			}
+			continue
+		}
+		p := &tuicDial{done: make(chan struct{})}
+		t.pending = p
+		epoch := t.epoch
+		t.mu.Unlock()
+
+		s, err := t.dialAndAuth(ctx)
+
+		t.mu.Lock()
+		t.pending = nil
+		if err == nil && t.epoch != epoch {
+			err = fmt.Errorf("%s: 会话在拨号期间被关闭", t.tag)
+			t.mu.Unlock()
+			s.close()
+			p.err = err
+			close(p.done)
+			return nil, err
+		}
+		if err == nil {
+			t.sess = s
+		}
+		p.sess, p.err = s, err
+		t.mu.Unlock()
+		close(p.done)
+		if err != nil {
+			return nil, err
+		}
+		return s, nil
 	}
-	s, err := t.dialAndAuth(ctx)
-	if err != nil {
-		return nil, err
-	}
-	t.sess = s
-	return s, nil
 }
 
 func (t *TUIC) dialAndAuth(ctx context.Context) (*tuicSession, error) {

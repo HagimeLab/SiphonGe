@@ -29,6 +29,14 @@ type TUNBridge struct {
 	// 所以按域名解析一次，5 分钟内复用。解析走 netx.Resolve（绑物理网卡，不会回环进 TUN）。
 	mu  sync.Mutex
 	ips map[string]dnsIP
+	// pending 合并同域名的并发解析：一个页面几十个请求同时打到同一个新域名时，
+	// 只该发一次 DNS。后来的等前一个出结果，超时上限由解析本身（3s）兜住。
+	pending map[string]*resolveCall
+}
+
+type resolveCall struct {
+	done chan struct{}
+	ip   netip.Addr
 }
 
 type dnsIP struct {
@@ -44,22 +52,48 @@ func (b *TUNBridge) resolve(host string) netip.Addr {
 		b.mu.Unlock()
 		return e.ip
 	}
+	if c := b.pending[host]; c != nil {
+		b.mu.Unlock()
+		<-c.done // 最多等 3 秒（解析自己的超时），比并发打一遍 DNS 便宜
+		return c.ip
+	}
+	c := &resolveCall{done: make(chan struct{})}
+	if b.pending == nil {
+		b.pending = make(map[string]*resolveCall, 8)
+	}
+	b.pending[host] = c
 	b.mu.Unlock()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	addrs, err := netx.Resolve(ctx, host)
-	if err != nil || len(addrs) == 0 {
-		return netip.Addr{}
+	var ip netip.Addr
+	if addrs, err := netx.Resolve(ctx, host); err == nil && len(addrs) > 0 {
+		ip = addrs[0]
 	}
-	ip := addrs[0]
 
 	b.mu.Lock()
-	if b.ips == nil || len(b.ips) > 8192 {
-		b.ips = make(map[string]dnsIP, 256)
+	delete(b.pending, host)
+	if ip.IsValid() {
+		if b.ips == nil {
+			b.ips = make(map[string]dnsIP, 256)
+		}
+		if len(b.ips) > 8192 {
+			// 只清过期项；一个都没过期才整表回卷（缓存可丢，但别每次都丢）
+			now := time.Now()
+			for k, v := range b.ips {
+				if !now.Before(v.exp) {
+					delete(b.ips, k)
+				}
+			}
+			if len(b.ips) > 8192 {
+				b.ips = make(map[string]dnsIP, 256)
+			}
+		}
+		b.ips[host] = dnsIP{ip: ip, exp: time.Now().Add(5 * time.Minute)}
 	}
-	b.ips[host] = dnsIP{ip: ip, exp: time.Now().Add(5 * time.Minute)}
+	c.ip = ip
 	b.mu.Unlock()
+	close(c.done)
 	return ip
 }
 
