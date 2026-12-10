@@ -945,7 +945,16 @@ func (t *Tun) startStack() error {
 	})
 	st.SetTransportProtocolHandler(udp.ProtocolNumber, udpFwd.HandlePacket)
 
-	// 把 TUN 设备的包灌进 netstack
+	// 把 TUN 设备的包灌进 netstack。
+	//
+	// 设备缓冲是复用的，而 netstack 会长期持有 payload（TCP 重传队列），
+	// 所以每个包必须复制一份。复制用的缓冲走 sync.Pool：gVisor 的
+	// PacketBufferOptions.OnRelease 在最后一个引用释放时回调，正好把数组还回去。
+	// 池容量按 MTU 固定，读缓冲区也是 MTU 大小，所以 sz 不会超。
+	pktPool := sync.Pool{New: func() any {
+		b := make([]byte, t.cfg.MTU)
+		return &b
+	}}
 	go func() {
 		bufs := make([][]byte, 32)
 		sizes := make([]int, 32)
@@ -964,11 +973,10 @@ func (t *Tun) startStack() error {
 				return
 			}
 			for i := 0; i < n; i++ {
-				if sizes[i] == 0 {
+				sz := sizes[i]
+				if sz == 0 {
 					continue
 				}
-				pkt := buffer.MakeWithData(append([]byte(nil), bufs[i][:sizes[i]]...))
-				pkb := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: pkt})
 				var proto tcpip.NetworkProtocolNumber
 				switch bufs[i][0] >> 4 {
 				case 4:
@@ -976,17 +984,29 @@ func (t *Tun) startStack() error {
 				case 6:
 					proto = header.IPv6ProtocolNumber
 				default:
-					pkb.DecRef()
 					continue
 				}
+				bp := pktPool.Get().(*[]byte)
+				data := (*bp)[:sz]
+				copy(data, bufs[i][:sz])
+				pkt := buffer.MakeWithData(data)
+				pkb := stack.NewPacketBuffer(stack.PacketBufferOptions{
+					Payload: pkt,
+					OnRelease: func() {
+						*bp = data[:0]
+						pktPool.Put(bp)
+					},
+				})
 				ep.InjectInbound(proto, pkb)
 				pkb.DecRef()
 			}
 		}
 	}()
 
-	// netstack 的回包写回设备
+	// netstack 的回包写回设备。AsSlices 可能给出多段，拼进一块复用的暂存区
+	// （dev.Write 会拷进环形缓冲，只在这一轮有效，所以可以复用）。
 	go func() {
+		var scratch []byte
 		for {
 			pkt := ep.ReadContext(context.Background())
 			if pkt == nil {
@@ -997,13 +1017,13 @@ func (t *Tun) startStack() error {
 					continue
 				}
 			}
-			var view []byte
+			scratch = scratch[:0]
 			for _, s := range pkt.AsSlices() {
-				view = append(view, s...)
+				scratch = append(scratch, s...)
 			}
-			if len(view) > 0 {
-				countPktFlags(t, view)
-				if _, err := t.dev.Write([][]byte{view}, 0); err != nil {
+			if len(scratch) > 0 {
+				countPktFlags(t, scratch)
+				if _, err := t.dev.Write([][]byte{scratch}, 0); err != nil {
 					select {
 					case <-t.done:
 						pkt.DecRef()
