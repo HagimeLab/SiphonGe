@@ -5,6 +5,7 @@ go 1.27.4
 require (
 	github.com/gorilla/websocket v1.5.3
 	github.com/klauspost/compress v1.17.4
+	github.com/metacubex/blake3 v0.1.0
 	github.com/metacubex/http v0.1.7
 	github.com/metacubex/quic-go v0.61.1-0.20260727080200-2548683b76f4
 	github.com/metacubex/randv2 v0.2.0

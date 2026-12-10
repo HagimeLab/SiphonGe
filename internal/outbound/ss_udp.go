@@ -41,6 +41,14 @@ func (s *SS) OpenUDP(ctx context.Context) (UDPSession, error) {
 		_ = c.Close()
 		return nil, err
 	}
+	if s.m22 != nil {
+		u, uerr := newSS2022UDP(s.m22, c, server)
+		if uerr != nil {
+			_ = c.Close()
+			return nil, uerr
+		}
+		return u, nil
+	}
 	return &ssUDP{s: s, c: c, server: server, rbuf: make([]byte, ssMaxUDPDatagram)}, nil
 }
 

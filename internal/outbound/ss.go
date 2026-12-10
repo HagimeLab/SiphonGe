@@ -58,6 +58,7 @@ type SS struct {
 	tag    string
 	server string
 	spec   ssSpec
+	m22    *ss2022 // 非 nil 表示 SS-2022（SIP022），走完全不同的封装
 	key    []byte
 	plugin ssPlugin // SIP003 插件层，nil 表示裸 ss
 
@@ -73,8 +74,14 @@ func NewSS(tag, server, cipherName, password string) (Outbound, error) {
 // headers 是 plugin-opts.headers（mihomo 扩展），只对 v2ray-plugin 的 WS 升级有意义。
 // 插件名或参数不认时直接报错：按裸 ss 拨号必然连不上，而且看不出原因。
 func NewSSPlugin(tag, server, cipherName, password, plugin string, opts, headers map[string]string) (Outbound, error) {
-	spec, err := ssSpecOf(cipherName)
-	if err != nil {
+	var m22 *ss2022
+	var spec ssSpec
+	var err error
+	if strings.HasPrefix(strings.ToLower(cipherName), "2022-") {
+		if m22, err = newSS2022(cipherName, password); err != nil {
+			return nil, fmt.Errorf("%s: %w", tag, err)
+		}
+	} else if spec, err = ssSpecOf(cipherName); err != nil {
 		return nil, err
 	}
 	host, port, err := net.SplitHostPort(server)
@@ -85,14 +92,18 @@ func NewSSPlugin(tag, server, cipherName, password, plugin string, opts, headers
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", tag, err)
 	}
-	return &SS{
+	s := &SS{
 		tag:    tag,
 		server: server,
 		spec:   spec,
-		key:    evpBytesToKey(password, spec.keyLen),
+		m22:    m22,
 		plugin: pl,
 		dialer: netx.Dialer(10 * time.Second),
-	}, nil
+	}
+	if m22 == nil {
+		s.key = evpBytesToKey(password, spec.keyLen)
+	}
+	return s, nil
 }
 
 func (s *SS) Tag() string  { return s.tag }
@@ -114,6 +125,14 @@ func (s *SS) Dial(ctx context.Context, network, addr string) (net.Conn, error) {
 			return nil, fmt.Errorf("%s: ss 插件握手失败: %w", s.tag, perr)
 		}
 		raw = stream // 之后的读写与关闭都走插件层
+	}
+	if s.m22 != nil {
+		c, _, cerr := newSS2022Conn(raw, s.m22, addr)
+		if cerr != nil {
+			raw.Close()
+			return nil, cerr
+		}
+		return c, nil
 	}
 	c := newSSConn(raw, s.spec, s.key)
 	hdr, err := addrHeader(addr)
@@ -192,7 +211,7 @@ func (c *ssConn) Write(p []byte) (int, error) {
 		if n > ssMaxPayload {
 			n = ssMaxPayload
 		}
-		binary.LittleEndian.PutUint16(lenBuf[:], uint16(n))
+		binary.BigEndian.PutUint16(lenBuf[:], uint16(n))
 		out := c.wAEAD.Seal(nil, c.wNonce, lenBuf[:], nil)
 		increment(c.wNonce)
 		if err := writeFull(c.Conn, out); err != nil {
@@ -255,7 +274,7 @@ func (c *ssConn) readChunk() ([]byte, error) {
 		return nil, fmt.Errorf("ss: 长度解密失败: %w", err)
 	}
 	increment(c.rNonce)
-	n := int(binary.LittleEndian.Uint16(plain))
+	n := int(binary.BigEndian.Uint16(plain))
 	if n == 0 || n > ssMaxPayload {
 		return nil, fmt.Errorf("ss: 非法分片长度 %d", n)
 	}

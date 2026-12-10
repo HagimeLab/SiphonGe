@@ -2392,3 +2392,79 @@ rules:
 - PowerShell 的 `Invoke-WebRequest -Proxy` → 同一份配置里落到 `MATCH,dummy`（死节点），
   隧道建立失败 —— 同一端口、同一目标、不同进程走了不同策略，说明匹配确实按来源进程生效；
 - 收尾：无残留进程，系统代理未改动，直连 204。
+
+## 22. Shadowsocks 2022（SIP022）出站
+
+之前只有 2017 版 SS（`aes-*-gcm` / `chacha20-ietf-poly1305`）。2022 换了整套密钥派生和分帧，
+不是"多一个 cipher 名"能覆盖的，所以单独写了 `internal/outbound/ss2022.go`，在 `NewSSPlugin`
+里按 `cipher` 名 `2022-` 前缀分流。
+
+### 22.1 支持范围
+
+| 能力 | 状态 |
+|---|---|
+| `2022-blake3-aes-128-gcm` / `aes-256-gcm` / `chacha20-poly1305` | 支持 |
+| TCP 上行（salt + 固定头 + 变长头 + 分片） | 支持 |
+| TCP 下行（新 salt + 回显 salt 的固定头 + 分片） | 支持 |
+| UDP（AES 的 16 字节块加密头 / chacha 的 24 字节 nonce 头） | 支持 |
+| 多用户（`psk0:psk1` 的 EIH 链） | 支持（chacha 方法按规范不支持，配置会报错） |
+| 53 端口的随机填充 | 支持（≤900 字节） |
+
+### 22.2 和 2017 的差别（实现时容易踩的几处）
+
+- 子密钥 = `blake3.DeriveKey(keyLen, "shadowsocks 2022 session subkey", psk||salt)`，
+  不是 HKDF-SHA1；身份子密钥同样用 BLAKE3，上下文串是 `shadowsocks 2022 identity subkey`。
+- 请求头两块（固定头 `[type][ts][varLen]`、变长头 `[addr][padLen][pad][payload]`）
+  **不带** 2 字节长度前缀，只有它们之后的普通分片才是 `[seal(len)][seal(payload)]`。
+  客户端首段能塞多少 = 最大分片 − 地址长度 − 2，第一块装不下就顺延到普通分片。
+- nonce 从 12 字节全零开始，每 seal/open 一次**小端**递增（2017 也是小端，容易顺手写反）。
+- UDP 两种方法头结构不同：AES 是 16 字节 `[sid][pid]` 用 PSK 做一次块加密，AEAD nonce 取
+  **明文头**最后 12 字节、AEAD key 用 `sessionKey(psk, sid)`；chacha 是 24 字节随机 nonce 前缀 +
+  `XChaCha20-Poly1305(psk)`，`[sid][pid]` 放在明文里。响应明文以服务端 `sid+pid` 开头，
+  跟客户端那一份不是同一个位置。
+
+### 22.3 怎么验证的
+
+没有真实 SS-2022 节点，所以用参考实现做交叉验证：把
+`metacubex/sing-shadowsocks@v0.2.13` 的 `shadowaead` 低层原语（`NewReader`/`NewWriter`/
+`SessionKey`）在仓库外搭成服务端，让本项目的客户端去打它。覆盖：
+
+- TCP 三种方法，各 40 KB 载荷（首段 + 后续普通分片双向都走一遍）；
+- UDP 三种方法，含 53 端口的填充分支；
+- 多用户 EIH（两块 PSK，服务端用 `psk0` 的身份子密钥解 EIH，校验明文是 `sum512(psk1)[:16]`）。
+
+这条链路一次就抓出两个真 bug（见 22.4）。为避免给仓库引入 `sing-shadowsocks` 及其十几个
+间接依赖，交叉验证只在本地临时跑，进仓库的是 `internal/outbound/ss2022_test.go`：服务端按
+规范自己实现，密钥派生用参考实现算出的黄金向量钉住（`sessionKey`、身份子密钥、`sum512` 摘要），
+所以既能当回归用，也不增加任何依赖。
+
+### 22.4 交叉验证揪出的两个 bug
+
+- **AES 方法的 UDP 响应解析偏移错了**。解密后 AES 的明文里已经没有 `sid+pid`（它们在
+  那 16 字节头里，已被剥掉），但解析仍按"明文开头有 16 字节"去跳，读出来就是垃圾头类型。
+  现在解析函数带 `off` 参数：chacha 传 16，AES 传 0。
+- **2017 路径的分片长度前缀用了小端**（`binary.LittleEndian`，读写两侧都是）。规范与所有
+  服务端都是大端，所以这条路径以前只在"自己连自己"的测试里成立，接真实服务端时
+  连首块地址都会解错。已改成大端，并补了一条直接读线上字节的回归测试。
+
+### 22.5 配置
+
+```yaml
+proxies:
+  - name: ss22
+    type: ss
+    server: 203.0.113.10
+    port: 8388
+    cipher: 2022-blake3-aes-128-gcm
+    password: "0J1k0mS1vQ0m8V8m3J0mXQ=="   # 16 字节 PSK 的 base64
+```
+
+- PSK 长度必须等于方法要求（aes-128 16 字节、aes-256/chacha 32 字节）；给长了会按
+  `sha256(psk)[:keyLen]` 折算，给短了直接报错。
+- 多用户：`password: "<用户PSK>:<服务端PSK>"`，末位是会话密钥，前面的按顺序进 EIH 链。
+- 生成：`openssl rand -base64 16`（或 32）。
+- UDP 走的是同一条混合入站的 UDP 会话，`udp: true` 不需要额外开关。
+
+局限：**没有用真实服务端做过连通性冒烟**（手上没有 2022 节点），目前的把握来自上面的交叉
+验证 + 黄金向量。拿到节点后建议先跑 `curl -x http://127.0.0.1:7894 https://cp.cloudflare.com/generate_204`
+和一次 `dig @127.0.0.1 -p 7894` 走 UDP，两端都通再上生产。
