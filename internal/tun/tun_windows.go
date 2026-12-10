@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/netip"
 	"os"
@@ -48,6 +49,49 @@ import (
 
 	"pv/internal/netx"
 )
+
+// ---------- 启动耗时观测 ----------
+//
+// 开 TUN 实测要 7 秒多，但这 7 秒花在哪以前全靠猜。这里把 Start 拆成几个阶段分别计时，
+// 并统计外部命令（netsh / route / powershell）的调用次数与总耗时——Windows 上每起一个
+// netsh 进程要 100~250ms，PowerShell 更是 500ms+，数量一多就是好几秒。
+var (
+	extCmdCount atomic.Int64
+	extCmdNanos atomic.Int64
+)
+
+func extCmdReset() {
+	extCmdCount.Store(0)
+	extCmdNanos.Store(0)
+}
+
+func extCmdAdd(d time.Duration) {
+	extCmdCount.Add(1)
+	extCmdNanos.Add(int64(d))
+}
+
+// phaseTimer 记录 Start 各阶段耗时，最后汇总成一行日志。
+type phaseTimer struct {
+	t0, last time.Time
+	parts    []string
+}
+
+func newPhaseTimer() *phaseTimer {
+	now := time.Now()
+	return &phaseTimer{t0: now, last: now}
+}
+
+func (p *phaseTimer) mark(name string) {
+	now := time.Now()
+	p.parts = append(p.parts, fmt.Sprintf("%s=%dms", name, now.Sub(p.last).Milliseconds()))
+	p.last = now
+}
+
+func (p *phaseTimer) summary() string {
+	return fmt.Sprintf("合计 %dms（%s）；外部命令 %d 次共 %dms",
+		time.Since(p.t0).Milliseconds(), strings.Join(p.parts, " "),
+		extCmdCount.Load(), time.Duration(extCmdNanos.Load()).Milliseconds())
+}
 
 // Handler 是 TUN 与内核路由之间的唯一接口。tun 包不认代理协议，只认它。
 type Handler interface {
@@ -268,6 +312,8 @@ func Check(cfg Config) []string {
 // Start 建网卡 → 配地址 → 起 netstack → 加路由。任何一步失败都会把前面的动作回滚。
 func Start(cfg Config, h Handler) (*Tun, error) {
 	cfg.fill()
+	extCmdReset()
+	pt := newPhaseTimer()
 	if !IsElevated() {
 		return nil, errors.New("TUN 需要管理员权限（创建虚拟网卡、改路由都是特权操作）")
 	}
@@ -285,6 +331,7 @@ func Start(cfg Config, h Handler) (*Tun, error) {
 				"请先退出它（Clash Verge / Mihomo 关掉 TUN 模式），或加 -tun-steal 强制接管", name)
 		}
 	}
+	pt.mark("检查其它TUN")
 
 	// 先取物理网卡索引并绑定出站。
 	// 现在优先读默认路由（pv 只加 /1，默认路由永远指向物理网卡），
@@ -296,11 +343,13 @@ func Start(cfg Config, h Handler) (*Tun, error) {
 		netx.BindToInterface(physIdx)
 		cfg.Logf("[TUN] 本进程出站绑定网卡 index=%d", physIdx)
 	}
+	pt.mark("物理网卡")
 
 	dev, err := tun.CreateTUN(cfg.Name, cfg.MTU)
 	if err != nil {
 		return nil, fmt.Errorf("创建 WinTun 适配器失败: %w", err)
 	}
+	pt.mark("建适配器")
 	t := &Tun{cfg: cfg, dev: dev, h: h, done: make(chan struct{}), dstCount: make(map[string]int64, 256), physIdx: physIdx}
 	if cfg.FakeIP {
 		pfx, err := netip.ParsePrefix(cfg.FakeIPRange)
@@ -318,9 +367,11 @@ func Start(cfg Config, h Handler) (*Tun, error) {
 	if physErr == nil {
 		t.physicalNet(physIdx)
 	}
+	pt.mark("物理网关")
 
 	// 擦掉上一轮崩溃可能留下的路由/地址，避免叠加
 	t.clearStale()
+	pt.mark("清残留")
 
 	if err := t.configureIPv4(); err != nil {
 		t.Close()
@@ -332,11 +383,13 @@ func Start(cfg Config, h Handler) (*Tun, error) {
 			cfg.IPv6 = false
 		}
 	}
+	pt.mark("配地址")
 
 	if err := t.startStack(); err != nil {
 		t.Close()
 		return nil, err
 	}
+	pt.mark("起栈")
 	// fake-ip 与 DNS 旁路互斥：旁路是为了防止"系统 DNS 进隧道 → 重试风暴"，
 	// 而 fake-ip 下 A 查询在本地合成、根本不走上游，风暴不存在；
 	// 反过来若还做旁路，系统 DNS 查询永远进不了 TUN，应用拿到的全是真 IP，
@@ -346,15 +399,20 @@ func Start(cfg Config, h Handler) (*Tun, error) {
 	} else if t.fake != nil {
 		cfg.Logf("[TUN] fake-ip 模式：不做 DNS 旁路，系统 DNS 一并进 TUN 由本地合成应答")
 	}
+	pt.mark("DNS旁路")
 	if err := t.addRoutes(); err != nil {
 		t.Close()
 		return nil, err
 	}
+	pt.mark("加路由")
 	// 换网自愈：出口网卡变了要重绑，TUN 网卡/路由没了要补
 	// wg.Add 必须在 go 之前：否则 Close 的 wg.Wait 可能先跑，就等不到这个循环了。
 	t.wg.Add(1)
 	go t.watchNet()
 	cfg.Logf("[TUN] 已启动 %s addr=%s/%d mtu=%d dns=%s", cfg.Name, cfg.Addr, cfg.PrefixLen, cfg.MTU, cfg.DNS)
+	// 耗时汇总走标准日志而不是 cfg.Logf：后者默认是静音的（只有 -tun-log 才开），
+	// 而"开 TUN 要几秒、慢在哪"是任何模式下都该能看到的东西。
+	log.Printf("[TUN] 启动耗时 %s", pt.summary())
 	if cfg.Verbose {
 		go func() {
 			tk := time.NewTicker(10 * time.Second)
@@ -415,6 +473,8 @@ func (t *Tun) run(args ...string) (string, error) {
 // 必须带超时：网卡驱动异常时 netsh 偶尔会挂住，而路由增删现在都在 routeMu 里串行，
 // 一个挂住的 netsh 会把 Close 一起拖死。
 func runCmd(name string, args ...string) (string, error) {
+	t0 := time.Now()
+	defer func() { extCmdAdd(time.Since(t0)) }()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
@@ -423,28 +483,92 @@ func runCmd(name string, args ...string) (string, error) {
 	return strings.TrimSpace(string(out)), err
 }
 
-func (t *Tun) configureIPv4() error {
-	mask := prefixToMask(t.cfg.PrefixLen)
-	var last string
-	for i := 0; i < 6; i++ {
-		out, err := t.run("interface", "ipv4", "set", "address",
-			"name="+t.cfg.Name, "static", t.cfg.Addr, mask)
-		if err == nil {
-			break
+// routeAdd 加一条路由：优先原生 API，失败（或被 PV_TUN_NETS 禁用）回退 netsh。
+// alias 给 netsh 用，idx 给原生用；nextHop 传 0.0.0.0 / :: 表示 on-link。
+func (t *Tun) routeAdd(alias string, idx int, p netip.Prefix, nextHop netip.Addr, metric uint32) error {
+	if nativeEnabled() && idx > 0 {
+		err := nativeAddRoute(uint32(idx), p, nextHop, metric)
+		if err == nil || errors.Is(err, windows.ERROR_OBJECT_ALREADY_EXISTS) {
+			return nil
 		}
-		last = out
-		time.Sleep(400 * time.Millisecond)
+		log.Printf("[TUN] 原生加路由 %s 失败（%v），回退 netsh", p, err)
 	}
-	if last != "" {
-		return fmt.Errorf("给 %s 配 IP 失败: %s", t.cfg.Name, last)
+	fam := "ipv4"
+	if p.Addr().Is6() {
+		fam = "ipv6"
 	}
-	if t.cfg.DNS != "" {
-		if out, err := t.run("interface", "ipv4", "set", "dnsservers",
-			"name="+t.cfg.Name, "static", t.cfg.DNS, "primary"); err != nil {
-			t.logf("[TUN] 设置 DNS 失败（不影响接管）: %s", out)
-		}
+	args := []string{"interface", fam, "add", "route", p.String(), alias}
+	if p.Addr().Is4() {
+		args = append(args, nextHop.String()) // IPv4 必须给下一跳；IPv6 的 netsh 语法不带
+	}
+	args = append(args, fmt.Sprintf("metric=%d", metric), "store=active")
+	out, err := t.run(args...)
+	if err != nil && !strings.Contains(out, "exists") && !strings.Contains(out, "已存在") {
+		return fmt.Errorf("加路由 %s 失败: %s", p, out)
 	}
 	return nil
+}
+
+// routeDel 删掉某网卡上目的前缀匹配的路由，幂等（本来就没有也算成功）。返回删掉几条。
+func (t *Tun) routeDel(alias string, idx int, p netip.Prefix) int {
+	if nativeEnabled() && idx > 0 {
+		n, err := nativeDelRoutes(uint32(idx), p)
+		if err == nil {
+			return n
+		}
+		log.Printf("[TUN] 原生删路由 %s 失败（%v），回退 netsh", p, err)
+	}
+	fam := "ipv4"
+	if p.Addr().Is6() {
+		fam = "ipv6"
+	}
+	t.run("interface", fam, "delete", "route", p.String(), alias)
+	return 0
+}
+
+func (t *Tun) configureIPv4() error {
+	// 优先原生配地址：netsh set address 一次要 300~600ms，CreateUnicastIpAddressEntry 只要几毫秒。
+	// DNS 仍然走 netsh：SetInterfaceDnsSettings 在本机不可用（见 native_windows.go 的实测记录）。
+	var ifIdx uint32
+	if ifi, ierr := net.InterfaceByName(t.cfg.Name); ierr == nil {
+		ifIdx = uint32(ifi.Index)
+	}
+	done := false
+	if addr, err := netip.ParseAddr(t.cfg.Addr); nativeEnabled() && err == nil && addr.Is4() && ifIdx > 0 {
+		if nerr := nativeSetIPv4(ifIdx, addr, t.cfg.PrefixLen); nerr == nil {
+			done = true
+		} else {
+			log.Printf("[TUN] 原生配地址失败（%v），回退 netsh", nerr)
+		}
+	}
+	if !done {
+		mask := prefixToMask(t.cfg.PrefixLen)
+		var last string
+		for i := 0; i < 6; i++ {
+			out, err := t.run("interface", "ipv4", "set", "address",
+				"name="+t.cfg.Name, "static", t.cfg.Addr, mask)
+			if err == nil {
+				break
+			}
+			last = out
+			time.Sleep(400 * time.Millisecond)
+		}
+		if last != "" {
+			return fmt.Errorf("给 %s 配 IP 失败: %s", t.cfg.Name, last)
+		}
+	}
+	if t.cfg.DNS != "" {
+		t.setDNSNetsh()
+	}
+	return nil
+}
+
+// setDNSNetsh 是设置网卡 DNS 的 netsh 回退路径。
+func (t *Tun) setDNSNetsh() {
+	if out, err := t.run("interface", "ipv4", "set", "dnsservers",
+		"name="+t.cfg.Name, "static", t.cfg.DNS, "primary"); err != nil {
+		t.logf("[TUN] 设置 DNS 失败（不影响接管）: %s", out)
+	}
 }
 
 func (t *Tun) configureIPv6() error {
@@ -461,6 +585,14 @@ func (t *Tun) configureIPv6() error {
 //
 // 一次 PowerShell 调用把路由和网卡都取回来（只在启动时跑一次，约 100ms）。
 func otherTunnel() (string, bool) {
+	// 原生查询只要几毫秒；PowerShell 一次 1.1s，而且开 TUN 要查两遍。
+	if nativeEnabled() {
+		if name, ok, err := otherTunnelNative(); err == nil {
+			return name, ok
+		}
+	}
+	t0 := time.Now()
+	defer func() { extCmdAdd(time.Since(t0)) }()
 	const script = `$a=@{}; Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | ForEach-Object { $a[[string]$_.ifIndex]=$_.InterfaceDescription }; ` +
 		`Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Where-Object { $_.NextHop -ne '0.0.0.0' } | ForEach-Object { "$($_.ifIndex)|" + $a[[string]$_.ifIndex] }`
 	out, err := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", script).Output()
@@ -483,6 +615,28 @@ func otherTunnel() (string, bool) {
 		return desc, true
 	}
 	return "", false
+}
+
+// otherTunnelNative 是 otherTunnel 的原生实现：读路由表 + 网卡描述，不起任何进程。
+// 判据与 PowerShell 版一致：默认路由的下一跳不是 0.0.0.0，且所在网卡既不是物理网卡
+// 也不是 pv-tun 自己。返回 err 只表示"原生查询不可用"，由调用方回退 PowerShell。
+func otherTunnelNative() (string, bool, error) {
+	routes, err := nativeDefaultRoutes()
+	if err != nil {
+		return "", false, err
+	}
+	descs := adapterDescriptions()
+	for _, r := range routes {
+		desc := descs[r.IfIndex]
+		if desc == "" {
+			continue
+		}
+		if strings.HasPrefix(desc, "pv-tun") || isPhysicalName(desc) {
+			continue
+		}
+		return desc, true, nil
+	}
+	return "", false, nil
 }
 
 // isPhysicalName 粗判物理网卡：以太网/WLAN/无线/Intel/Realtek/MediaTek 之类。
@@ -514,24 +668,23 @@ func (t *Tun) addRoutesLocked() error {
 				"请先退出它（Clash Verge / Mihomo 关掉 TUN 模式），或加 -tun-steal 强制接管", name)
 		}
 	}
-	v4 := []string{"0.0.0.0/1", "128.0.0.0/1"}
-	for _, p := range v4 {
-		out, err := t.run("interface", "ipv4", "add", "route", p, t.cfg.Name, "0.0.0.0",
-			"metric=1", "store=active")
-		if err != nil && !strings.Contains(out, "exists") && !strings.Contains(out, "已存在") {
-			return fmt.Errorf("加路由 %s 失败: %s", p, out)
+	idx := t.ownTunIndex()
+	onLink4 := netip.AddrFrom4([4]byte{})
+	for _, s := range []string{"0.0.0.0/1", "128.0.0.0/1"} {
+		p := netip.MustParsePrefix(s)
+		if err := t.routeAdd(t.cfg.Name, idx, p, onLink4, 1); err != nil {
+			return err
 		}
-		t.routes = append(t.routes, p)
+		t.routes = append(t.routes, s)
 	}
 	if t.cfg.IPv6 {
-		for _, p := range []string{"::/1", "8000::/1"} {
-			out, err := t.run("interface", "ipv6", "add", "route", p, t.cfg.Name,
-				"metric=1", "store=active")
-			if err != nil && !strings.Contains(out, "exists") && !strings.Contains(out, "已存在") {
-				t.logf("[TUN] 加 IPv6 路由 %s 失败: %s", p, out)
+		for _, s := range []string{"::/1", "8000::/1"} {
+			p := netip.MustParsePrefix(s)
+			if err := t.routeAdd(t.cfg.Name, idx, p, netip.IPv6Unspecified(), 1); err != nil {
+				t.logf("[TUN] 加 IPv6 路由 %s 失败: %v", p, err)
 				continue
 			}
-			t.routes = append(t.routes, p)
+			t.routes = append(t.routes, s)
 		}
 	}
 	return nil
@@ -539,16 +692,17 @@ func (t *Tun) addRoutesLocked() error {
 
 // removeRoutesLocked 删路由。调用方必须已经持有 routeMu（Close 与换网自愈都会碰它）。
 func (t *Tun) removeRoutesLocked() {
-	for _, p := range t.routes {
-		if strings.Contains(p, ":") {
-			t.run("interface", "ipv6", "delete", "route", p, t.cfg.Name)
-		} else {
-			t.run("interface", "ipv4", "delete", "route", p, t.cfg.Name)
+	idx := t.ownTunIndex()
+	for _, s := range t.routes {
+		if p, err := netip.ParsePrefix(s); err == nil {
+			t.routeDel(t.cfg.Name, idx, p)
 		}
 	}
 	t.routes = nil
-	for _, p := range t.bypass {
-		t.run("interface", "ipv4", "delete", "route", p, t.physAlias)
+	for _, s := range t.bypass {
+		if p, err := netip.ParsePrefix(s); err == nil {
+			t.routeDel(t.physAlias, t.physIdx, p)
+		}
 	}
 	t.bypass = nil
 }
@@ -596,10 +750,13 @@ func (t *Tun) setupDNSBypassLocked() {
 		if t.bypassSet != nil && t.bypassSet[p] {
 			continue
 		}
-		out, err := t.run("interface", "ipv4", "add", "route", p, t.physAlias, t.physGW,
-			"metric=1", "store=active")
-		if err != nil && !strings.Contains(out, "exists") && !strings.Contains(out, "已存在") {
-			t.logf("[TUN] DNS 旁路 %s 失败: %s", ip, strings.Split(out, "\n")[0])
+		gw, gerr := netip.ParseAddr(t.physGW)
+		if gerr != nil {
+			t.logf("[TUN] DNS 旁路 %s 跳过：物理网关 %q 解析失败", ip, t.physGW)
+			continue
+		}
+		if err := t.routeAdd(t.physAlias, t.physIdx, netip.PrefixFrom(ip, 32), gw, 1); err != nil {
+			t.logf("[TUN] DNS 旁路 %s 失败: %v", ip, err)
 			continue
 		}
 		if t.bypassSet == nil {
@@ -636,8 +793,20 @@ func (t *Tun) physicalNet(idx int) {
 			break
 		}
 	}
-	if ifIP == "" {
+	if ifIP == "" && !nativeEnabled() {
 		return
+	}
+	// 原生：按 ifIndex 直接取默认路由的下一跳，既不用本机地址也不起进程（route print 一次 ~1s）。
+	if nativeEnabled() {
+		if routes, rerr := nativeDefaultRoutes(); rerr == nil {
+			for _, r := range routes {
+				if int(r.IfIndex) == idx {
+					t.physGW = r.NextHop.String()
+					return
+				}
+			}
+			return // 查到了但这张网卡上没有默认路由：与 route print 的结论一致
+		}
 	}
 	// 从 route print 的 IPv4 路由表里取默认网关：0.0.0.0 0.0.0.0 <gw> <ifIP> <metric>
 	out, err := runCmd("route", "print", "-4")
@@ -697,13 +866,12 @@ func systemDNSv4() []netip.Addr {
 // clearStale 清掉上一轮（例如被强杀）留下的同名适配器上的路由。
 // 这是"崩了不留后遗症"的关键：残留的 /1 路由指向一块死网卡，会直接表现为"全网上不了"。
 func (t *Tun) clearStale() {
-	for _, p := range []string{"0.0.0.0/1", "128.0.0.0/1"} {
-		if out, err := t.run("interface", "ipv4", "delete", "route", p, t.cfg.Name); err == nil {
-			t.logf("[TUN] 清掉残留路由 %s（%s）", p, strings.Split(out, "\n")[0])
+	idx := t.ownTunIndex()
+	for _, s := range []string{"0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"} {
+		p := netip.MustParsePrefix(s)
+		if n := t.routeDel(t.cfg.Name, idx, p); n > 0 {
+			t.logf("[TUN] 清掉残留路由 %s（%d 条）", s, n)
 		}
-	}
-	for _, p := range []string{"::/1", "8000::/1"} {
-		t.run("interface", "ipv6", "delete", "route", p, t.cfg.Name)
 	}
 }
 
@@ -1306,6 +1474,16 @@ func nameExcluded(name string, excludeNames []string) bool {
 
 // defaultRouteIfIndex 取 metric 最小的可用默认路由所在的网卡。
 func defaultRouteIfIndex(skip map[int]bool, excludeNames []string) (int, error) {
+	// 原生：路由表直接给出 ifIndex，不用"route print 再按本机地址反查"（一次 ~830ms）。
+	if nativeEnabled() {
+		idx, err := defaultRouteIfIndexNative(skip, excludeNames)
+		if err == nil {
+			return idx, nil
+		}
+		if !errors.Is(err, errNoNative) {
+			return 0, err // 原生查询成功但没有可用默认路由，交给 probeIfIndex 兜底
+		}
+	}
 	out, err := runCmd("route", "print", "-4")
 	if err != nil {
 		return 0, err
@@ -1335,6 +1513,38 @@ func defaultRouteIfIndex(skip map[int]bool, excludeNames []string) (int, error) 
 		return idx, nil
 	}
 	return 0, fmt.Errorf("默认路由全部落在隧道/排除名单上（候选 %d 条）", len(cands))
+}
+
+// defaultRouteIfIndexNative 是 defaultRouteIfIndex 的原生实现。
+// 返回 errNoNative 包裹的错误表示"原生查询不可用"，调用方回退 route print；
+// 其余错误表示"查到了，但没有可用默认路由"。
+func defaultRouteIfIndexNative(skip map[int]bool, excludeNames []string) (int, error) {
+	routes, err := nativeDefaultRoutes()
+	if err != nil {
+		return 0, fmt.Errorf("%w: %v", errNoNative, err)
+	}
+	if len(routes) == 0 {
+		return 0, errors.New("路由表里没有默认路由")
+	}
+	ifs, ierr := net.Interfaces()
+	if ierr != nil {
+		return 0, fmt.Errorf("%w: %v", errNoNative, ierr)
+	}
+	names := make(map[int]string, len(ifs))
+	for _, ifi := range ifs {
+		names[ifi.Index] = ifi.Name
+	}
+	for _, r := range routes {
+		idx := int(r.IfIndex)
+		if idx == 0 || skip[idx] {
+			continue
+		}
+		if nameExcluded(names[idx], excludeNames) {
+			continue
+		}
+		return idx, nil
+	}
+	return 0, fmt.Errorf("默认路由全部落在隧道/排除名单上（候选 %d 条）", len(routes))
 }
 
 // probeIfIndex 兜底：UDP "连接"公网地址（不发包），用内核选的源地址反查网卡。

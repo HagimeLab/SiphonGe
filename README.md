@@ -1756,7 +1756,7 @@ GET   /configs                             # → "tun":{"enable":bool,"device":"
 
 | 动作 | 结果 |
 | --- | --- |
-| `PATCH enable=true` | 204，耗时 **7234ms**（首次建 wintun 网卡 + netsh 配地址/路由/DNS） |
+| `PATCH enable=true` | 204，耗时 **7234ms**（当时全走 netsh；§19 换成原生 API 后是 **2.2–2.3s**） |
 | 起后 `/1` 路由 | `0.0.0.0/1`、`128.0.0.0/1` → if19（netsh 显示接口名 `pv-tun`，网关 `198.18.0.1`） |
 | 起后连通性 | 直连 curl `204 / 0.42s`；`/connections` 出现 TUN 抓到的连接（`198.19.0.1:443 via DIRECT`） |
 | `PATCH enable=false` | 204，耗时 **746ms** |
@@ -1765,8 +1765,9 @@ GET   /configs                             # → "tun":{"enable":bool,"device":"
 | 强杀进程 | 路由随进程消失，curl 立刻回到直连；重启后按状态文件自动 `[TUN] 已启动` 并恢复接管 |
 | 收尾 | 无 pv-core 进程、无 `/1` 路由、无指向死网卡的残留，curl `204` |
 
-起 TUN 的 7 秒几乎全花在"创建 wintun 适配器 + 配地址 + 下发路由"的系统调用上，且首次还要清理
-遗留的 `pv-tun 1` 孤儿适配器；停只要 0.7 秒，因为删路由 + 关设备是本地动作。
+起 TUN 的 7 秒里，真正的系统调用只有"建 wintun 适配器"那 0.9s；另外 **7.7s 是 12 个外部进程**
+（2 次 PowerShell、2 次 `route print`、8 次 netsh）的启动开销。停只要 0.7 秒，因为删路由 + 关设备是本地动作。
+§19 把这 12 个进程换成原生 API 后降到 2.2–2.3s。
 
 ### 14.4 为什么这样设计
 
@@ -1780,10 +1781,11 @@ GET   /configs                             # → "tun":{"enable":bool,"device":"
 
 ### 14.5 遗留
 
-- 首次开启 7 秒偏慢，后续可以把"配地址/加路由"从 `netsh` 换成 Win32 API（`CreateIpForwardEntry2`）
-  压到几百毫秒；目前这个耗时只影响第一次点开关。
+- ~~首次开启 7 秒偏慢~~ **已做，见 §19**：配地址 / 加删路由 / 查路由表全部换成原生 API
+  （`CreateUnicastIpAddressEntry`、`CreateIpForwardEntry2`、`GetIpForwardTable2`），
+  实测 9.0s → **2.2–2.3s**；DNS 仍走 netsh（`SetInterfaceDnsSettings` 本机不可用，见 §19.4）。
 - `tun.device` / `tun.stack` 不能热改（要重建网卡），GUI 需要在设置页提示"改设备名要重启内核"。
-- TUN 起停期间（约 7s）系统流量仍走原路径，不会断网；但**起的过程中不要同时改系统 DNS**，
+- TUN 起停期间（约 2–3s）系统流量仍走原路径，不会断网；但**起的过程中不要同时改系统 DNS**，
   否则会出现"DNS 指向新网卡、路由还没好"的短暂解析失败。
 
 ---
@@ -1897,7 +1899,7 @@ GET  /configs            内核 /configs 原样透传
   `icacls <dir> /grant *S-1-5-32-545:(OI)(CI)M`（授权 Users 组）→ 删上次残留的套接字文件 →
   `net.Listen("unix", …)`。用 SID 不用组名，中英文系统上都恒定。
 - `cmd/pv-svc/coreapi.go`：服务访问内核的小客户端（`/configs`、`/version`、`PATCH /configs`）。
-  两个超时：普通 5s，**开 TUN 走 90s**——TUN 实机要 7.2s，5s 会让 GUI 看到"失败但其实成功了"
+  两个超时：普通 5s，**开 TUN 走 90s**——TUN 实机要 2.2–2.3s（优化前 7.2s），5s 会让 GUI 看到"失败但其实成功了"
   （第一版就踩了这个，见 16.4）。
 - `cmd/pv-svc/status.go`：`status()` 拼三段状态；`applyProxy()` 先问内核真实端口再写系统代理；
   `restartCore()` 杀旧 → 等它真退出 → 起新 → 等控制面答话（最多 10s）。
@@ -1935,7 +1937,7 @@ GET  /configs            内核 /configs 原样透传
 | `status` 端口 | `mixed_port: 7894`（与 `-mixed` 一致），`version: v1.19.0-pv` |
 | `configs` 透传 | 与内核 `GET /configs` 逐字段一致（`mixed-port`/`tun`/`allow-lan`/`bind-address`…） |
 | 面板 `PATCH {"mixed-port":7895}` → `proxy-on` | 204，系统代理变 `127.0.0.1:7895`；`7895` 通 `204/0.39s`，旧 `7894` 立即 `000` |
-| `tun-on` | **7.16–7.33s → ok**（修复前 5s 超时误报 `context deadline exceeded`，但 TUN 其实开成功了） |
+| `tun-on` | **7.16–7.33s → ok**（当时的实测；§19 优化后是 **2.2–2.4s**。修复前 5s 超时误报 `context deadline exceeded`，但 TUN 其实开成功了） |
 | `tun-on` 后 | `core.tun=true`，`0.0.0.0/1`+`128.0.0.0/1` 两条路由在位，代理链路 `204/0.63s` |
 | `tun-off` | 0.30–0.86s，`core.tun=false`，两条路由清零，代理链路仍 `204` |
 | `restart` | 0.54s，pid `15580 → 34364`，`reachable=true`，端口仍 7894，5s 后代理 `204` |
@@ -1975,7 +1977,7 @@ GUI 的"退出"按钮走 `POST /service/stop`。它必须回 `202` 再动手—�
 
 ### 16.6 顺手修掉的与"看着像 bug 其实不是"
 
-- **真 bug（已修）**：`/core/tun` 用 5s 客户端发 `PATCH /configs`，TUN 建适配器要 7.2s，
+- **真 bug（已修）**：`/core/tun` 用 5s 客户端发 `PATCH /configs`，TUN 建适配器当时要 7.2s（现已 2.2s），
   于是 GUI 收到超时错误、TUN 却已经开了。现在该路径单独用 90s 客户端。
 - **真 bug（已修）**：`-ctl` 的中文错误在 conhost/管道里是乱码，现已切 UTF-8 代码页 + ASCII 文案。
 - **不是 bug**：服务启动后 0~2.3s 内走代理会 `000`。用 mihomo 同样配置对照，冷启动也要等
@@ -2119,4 +2121,85 @@ zstd 解压后：
 - 缓存文件名沿用 `sanitize(name) + ".yaml"` 的规则；format 声明缺失时内容仍是原始字节，
   二次加载靠嗅探，不影响正确性。
 - `RefreshOne`（`PUT /providers/rules/{name}`）沿用了同一套并发安全的加锁写回，但没做多 provider 并发刷新的批量优化。
+
+---
+
+## 19. TUN 开启耗时：把 12 个外部进程换成原生 API
+
+### 19.1 先量再改
+
+以前只说"开 TUN 要 7 秒"，但 7 秒花在哪全靠猜。这次先在 `Start()` 里把每个阶段计时，
+并统计外部命令的次数与总耗时（`internal/tun/tun_windows.go` 的 `phaseTimer` + `extCmdCount`，
+汇总行永远走标准日志，不受 `-tun-log` 影响）：
+
+```
+[TUN] 启动耗时 合计 9007ms（检查其它TUN=2251ms 物理网卡=831ms 建适配器=892ms 物理网关=990ms
+      清残留=264ms 配地址=1162ms 起栈=1ms DNS旁路=0ms 加路由=2613ms）；外部命令 12 次共 7735ms
+```
+
+**86% 的时间在起外部进程**：Windows 上一次 `netsh` 150~750ms、一次 `route print` ~900ms、
+一次 PowerShell（`Get-NetAdapter` + `Get-NetRoute`）1.1s，而开一次 TUN 要用 12 次：
+
+| 用途 | 原实现 | 次数 |
+|---|---|---|
+| 判断有没有别的 TUN 在接管 | PowerShell | 2（`Start` 一次、`addRoutes` 又一次） |
+| 找物理出口网卡 | `route print -4` | 1 |
+| 取物理网关 | `route print -4` | 1 |
+| 清上一轮残留路由 | `netsh ... delete route` | 4 |
+| 配地址 + DNS | `netsh ... set address` / `set dnsservers` | 2 |
+| 加 `/1` 路由 | `netsh ... add route` | 2 |
+
+### 19.2 改法
+
+新增 `internal/tun/native_windows.go`，全部走 iphlpapi 的 *2 系列 API（x/sys 只封装了
+`GetIpForwardTable2` / `FreeMibTable`，其余自己 `NewProc` 声明）：
+
+| 动作 | 原生 API |
+|---|---|
+| 读路由表（默认路由、残留路由、是否存在） | `GetIpForwardTable2`（x/sys 已有） |
+| 加 / 删路由 | `CreateIpForwardEntry2` / `DeleteIpForwardEntry2` |
+| 配网卡 IPv4 地址 | `CreateUnicastIpAddressEntry` |
+| ifIndex ↔ LUID | `ConvertInterfaceIndexToLuid` / `ConvertInterfaceLuidToIndex` |
+| 网卡描述（判断"是不是别人的 TUN"） | `GetAdaptersAddresses`（原来靠 PowerShell） |
+
+要点：
+
+- **netsh 全部保留为回退**：`routeAdd` / `routeDel` / `configureIPv4` 里原生失败就落回 netsh，
+  并用 `log.Printf` 打一行（回退是异常，必须看得见）。设 `PV_TUN_NETS=1` 可强制全走 netsh（A/B 测量、排障）。
+- **删路由按"网卡 + 目的前缀"匹配**，不按下一跳：换网后下一跳会变，删的时候不关心它原来指向哪。
+- **符号缺失不能 panic**：`callIPHLp` 先 `Find()` 再 `Call()`。本机 `iphlpapi.dll` 就没有
+  `GetUnicastIpAddressTable2`——第一次用 `Call()` 直接 panic 在 HTTP 处理协程里，接口返回 500。
+- 路由的 `Protocol` 用 `MIB_IPPROTO_NETMGMT`、`Origin` 用 `NlroManual`，下一跳给 `0.0.0.0`/`::` 表示 on-link。
+
+### 19.3 实测（同机同配置，`PATCH /configs {"tun":{"enable":true}}`）
+
+| 版本 | 开启耗时 | 外部命令 | 关 TUN |
+|---|---|---|---|
+| netsh（`PV_TUN_NETS=1`） | 8745–9407 ms | 12 次 / 7.4–8.1 s | 216–344 ms |
+| 原生（默认） | **2242–2306 ms** | 1 次 / ~0.92 s（DNS） | 86–215 ms |
+
+**9.0s → 2.2s（约 4×）**。剩下的大头是 wintun 建适配器（0.9–1.0s，系统调用，绕不开）
+和 DNS 那一次 netsh（~0.9s）。
+
+两条路径都实机验过：`/1` 两条路由 metric=1 落在 `pv-tun`、网卡地址 `198.18.0.1/16`、
+DNS `1.1.1.1`、TUN 内 `cp.cloudflare.com` 204、关掉后 `/1` 路由 0 条、默认路由仍是
+`192.0.2.1 if20`、系统代理未被改动、直连 204。
+
+### 19.4 没能做掉的：DNS
+
+`SetInterfaceDnsSettings` 试了 7 种结构体变体（Version/Flags/Domain/SearchList/EnableDHCP 组合），
+本机结论是**不可用**：
+
+- `Domain` / `SearchList` 传 NULL → 系统 DLL 里访问违规（`0xc0000005`），整个内核进程被打死；
+- 传空串 → `ERROR_INVALID_PARAMETER(87)`。
+
+在拿到正确的结构体布局之前不再碰它，DNS 继续走 netsh——它现在是 TUN 开启耗时里最大的单项（~0.9s）。
+`native_windows.go` 里留了这段实测记录，免得后人重踩。
+
+### 19.5 遗留
+
+- DNS 那 0.9s：要么等 `SetInterfaceDnsSettings` 的正确布局，要么把 netsh 放到后台协程里
+  与"起栈 + 加路由"并行（后者会引入"TUN 已就绪但 DNS 还没配好"的窗口，暂不做）。
+- wintun 建适配器 0.9s 是驱动侧开销，只能等。
+
 

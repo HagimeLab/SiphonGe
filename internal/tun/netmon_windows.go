@@ -4,6 +4,7 @@ package tun
 
 import (
 	"net"
+	"net/netip"
 	"time"
 
 	"pv/internal/netx"
@@ -104,12 +105,15 @@ func (t *Tun) refreshPhysical(idx int) {
 	if t.closing.Load() {
 		return
 	}
-	t.physIdx = idx
 	prevAlias := t.physAlias
+	prevIdx := t.physIdx
+	t.physIdx = idx
 	t.physAlias, t.physGW = "", ""
-	for _, p := range t.bypass {
+	for _, s := range t.bypass {
 		if prevAlias != "" {
-			t.run("interface", "ipv4", "delete", "route", p, prevAlias)
+			if p, err := netip.ParsePrefix(s); err == nil {
+				t.routeDel(prevAlias, prevIdx, p)
+			}
 		}
 	}
 	t.bypass = nil
@@ -131,12 +135,14 @@ func (t *Tun) repairRoutes() {
 	if t.closing.Load() {
 		return
 	}
-	for _, p := range []string{"0.0.0.0/1", "128.0.0.0/1"} {
-		t.run("interface", "ipv4", "add", "route", p, t.cfg.Name, "0.0.0.0", "metric=1", "store=active")
+	idx := t.ownTunIndex()
+	onLink4 := netip.AddrFrom4([4]byte{})
+	for _, s := range []string{"0.0.0.0/1", "128.0.0.0/1"} {
+		t.routeAdd(t.cfg.Name, idx, netip.MustParsePrefix(s), onLink4, 1)
 	}
 	if t.cfg.IPv6 {
-		for _, p := range []string{"::/1", "8000::/1"} {
-			t.run("interface", "ipv6", "add", "route", p, t.cfg.Name, "metric=1", "store=active")
+		for _, s := range []string{"::/1", "8000::/1"} {
+			t.routeAdd(t.cfg.Name, idx, netip.MustParsePrefix(s), netip.IPv6Unspecified(), 1)
 		}
 	}
 	if t.fake == nil && t.cfg.DNSBypass {
