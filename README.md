@@ -2231,3 +2231,93 @@ DNS `1.1.1.1`、TUN 内 `cp.cloudflare.com` 204、关掉后 `/1` 路由 0 条、
 - wintun 建适配器 0.9s 是驱动侧开销，只能等。
 
 
+
+## 20. 规则 / 出站 / 探测 / 内存的一组优化（2026-12-11）
+
+这一节处理的都是"不影响功能、但每个连接都在付"的税。改动全部有回归测试，18 个包全绿。
+
+### 20.1 规则结果自带元数据（去掉每条连接一次的 Parse）
+
+`rule.Match` 以前只回 `Rule: <原始行>`，路由层拿到 `Result` 后又 `rule.Parse(res.Rule)` 一遍，
+就为了给面板填 `rule` / `rulePayload` 两个字段——每条连接一次切分 + 2–4 次分配。
+
+- `rule.Result` 增加 `Kind` / `Payload`，编译期就有，`Match` / `MatchLinear` 直接带出来；
+- `Router.decideOn` 不再 Parse；
+- `Engine.Entries()` 暴露编译后的条目，`GET /rules` 直接遍历，不再逐条重解析。
+
+`GET /rules` 实测（冒烟配置，GEOSITE 展开 96338 项）返回结构与语义不变。
+
+### 20.2 Hysteria2 / TUIC：QUIC 握手移出锁 + 单飞
+
+原来 `getSession` 是 `mu.Lock()` 里跑 `dialAndAuth`（DNS + QUIC 握手 + 认证，弱网 1–2s）。
+一个被阻断的节点会把所有指向它的连接堵在锁上，`ctx` 超时也退不出来。
+
+现在：锁内只做状态判断 → 锁外拨号 → 结果落地时再拿锁。并发调用共享同一次拨号
+（`pending` + `done` channel），等待方**可被自己的 ctx 取消**；`Close` 用 `epoch` 自增
+作废飞行中的拨号，避免"关掉之后又冒出一个会话"。
+
+### 20.3 健康检查：每组用自己的 url / timeout / interval
+
+以前是"所有自动组取第一个非默认 URL + 最小 timeout + 最小 interval"，等于配了也白配。
+现在按 `(url, timeout)` 归并成探测任务，每组按自己的 `interval` 到期；配了专用规格的组
+统计单独存（`Router.specStats`，键 `规格\x00节点`），不会把别的组的排序带歪。
+面板上的节点延迟仍然读全局那份，保持"最近一次探测"语义。
+
+### 20.4 fake-ip 满表不再整表清空
+
+`fakePool.Get` 到 16384 条时以前是 `make(map…)` 重建——正在用的映射跟着一起没，
+那些流下一个包就按 `198.18.x.x` 这个假地址去拨，等于全断。现在先扫过期，
+仍然满才淘汰到期最早的 1/8（16k 排序一次约 2ms，只在满表时发生）。
+
+另外 `fake-ip-range` 比 16384 小时（例如 /24），域名上限会跟地址空间对齐，
+不再必然走到"池满整表清空"那条分支。
+
+### 20.5 热重载复用 hy2 / tuic 出站
+
+只改规则、节点没变时，以前也会 `outbound.New` 重建全部出站——QUIC 会话白握手一次。
+现在按 `名字 + 序列化配置` 算指纹，指纹一致就**过户**（所有权转移）到新快照：
+
+- 只搬 `hysteria2` / `tuic`（重建最贵的那两个），无状态出站没必要；
+- 带 `dialer-proxy` 的不搬：那个出站里装着指向上一个快照的拨号闭包；
+- 新快照没能上膛（例如"全部节点构建失败"被拒）时 `discard()` 把所有权还回去，
+  否则上一代永远不关这些会话。
+
+单测覆盖：同配置重载 → 指针不变；改端口 → 必须重建；丢弃 → 过户标记撤销。
+
+### 20.6 TUN 收包缓冲池 + 回包暂存复用
+
+- 收包：设备缓冲是复用的而 netstack 会长期持有 payload，必须复制。复制缓冲走
+  `sync.Pool`，靠 gVisor 的 `PacketBufferOptions.OnRelease`（最后一个引用释放时回调）
+  把数组还回去，栈内多引用也不会提前归还。
+- 回包：`AsSlices()` 的拼接结果改成常驻暂存区，少了每包一次增长式 append 分配。
+- **没做批量写**：netstack 的 channel endpoint 只给了 `ReadContext`（一次一个包），
+  没有"把已就绪的包一起交出来"的接口，硬凑 batch 只能靠加延迟换吞吐，不值。
+
+### 20.7 geosite 编译后释放 + 后缀树紧凑化
+
+实测（`geosite.dat` 3.96MB / 1351 个分类，`cn + geolocation-!cn + ads` 展开 127,695 条域名）：
+
+| 指标 | 改前 | 改后 |
+|---|---|---|
+| geosite 索引 + 解码缓存（峰值） | 11.9 MB | 编译结束即释放，0 |
+| 编译后 engine 常驻 | 12.3 MB | 4.7 MB |
+| 一次编译耗时 | 33 ms | 68–74 ms（含重新读盘 8ms + 重建索引 8ms） |
+| 热重载全流程（这份冒烟配置） | 未单独测 | 66–68 ms（实测无感） |
+
+做法：
+
+- `GeoSite.Release()` 丢掉 `data` / `parts` / 解码缓存，保留 path；下次编译按需懒加载
+  （`ensureLocked`）。`CompileWithSources` 结尾自动调用，调用方无需关心。
+- 后缀树 `domTrie` 编译完 `freeze()`：每个节点的 map 换成按标签排序的切片 + 二分，
+  十万级域名下这部分从 7.4MB 降到 4.7MB。只读，匹配期不再分配。
+
+代价是单次编译多了约 40ms（重读 + 重建索引 + freeze），换来常驻少 7.6MB；重载是订阅级
+操作，几十毫秒无感，这个交换划算。
+
+### 20.8 验证
+
+- 18 个包 `go test` 全绿；新增 `rule/result_meta_test.go`、`router/health_spec_test.go`、
+  `router/reuse_test.go`、`tun/fakeip_evict_test.go`。
+- 实机冒烟：最小配置 + 真 `geosite.dat` 起内核 → `/rules` 元数据正确、`GEOSITE,cn` 命中后
+  直连 200、改配置热重载 66ms、重载后把 GEOSITE 指向死节点即 502（证明集合确实重新展开）。
+- 收尾：无残留进程、无 LISTEN、系统代理 `ProxyEnable=0`、直连 204。
