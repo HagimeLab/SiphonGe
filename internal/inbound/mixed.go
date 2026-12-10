@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/HagimeLab/SiphonGe/internal/netx"
 	"github.com/HagimeLab/SiphonGe/internal/outbound"
+	"github.com/HagimeLab/SiphonGe/internal/procinfo"
 	"github.com/HagimeLab/SiphonGe/internal/rule"
 	"github.com/HagimeLab/SiphonGe/internal/track"
 )
@@ -459,6 +461,13 @@ func (m *Mixed) fillSource(ctx *rule.Ctx, addr net.Addr) {
 			ctx.SrcIP = v4
 		} else {
 			ctx.SrcIP = ta.IP.To16()
+		}
+		// 补齐来源进程，让 PROCESS-NAME / PROCESS-PATH 在显式代理路径上也能用。
+		// 反查是整表匹配，procinfo 内部有 500ms 快照 + 100ms 重建限流。
+		if a, ok := netip.AddrFromSlice(ta.IP); ok {
+			if p, ok := procinfo.LookupTCP(netip.AddrPortFrom(a.Unmap(), uint16(ta.Port))); ok {
+				ctx.Process = p
+			}
 		}
 	}
 }

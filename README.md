@@ -2340,3 +2340,55 @@ DNS `1.1.1.1`、TUN 内 `cp.cloudflare.com` 204、关掉后 `/1` 路由 0 条、
 - 实机冒烟：最小配置 + 真 `geosite.dat` 起内核 → `/rules` 元数据正确、`GEOSITE,cn` 命中后
   直连 200、改配置热重载 66ms、重载后把 GEOSITE 指向死节点即 502（证明集合确实重新展开）。
 - 收尾：无残留进程、无 LISTEN、系统代理 `ProxyEnable=0`、直连 204。
+## 21. 按进程分流（PROCESS-NAME / PROCESS-PATH）
+
+规则语法早就支持了，缺的是"这条连接是哪个进程的"。Windows 没有 Linux 的
+`SO_PEERCRED`、也没有"单连接查 PID"的接口，只能把 iphlpapi 的整张表拉下来自己匹配：
+`GetExtendedTcpTable` / `GetExtendedUdpTable`（`*_OWNER_PID_ALL`）拿到本地端点 → OwningPid，
+再 `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `QueryFullProcessImageName` 换成 exe 路径。
+
+### 21.1 成本与缓存（`internal/procinfo`）
+
+| 项 | 值 |
+|---|---|
+| 整表拉取（本机 ~200 行 UDP + 上百行 TCP） | 1–2 ms |
+| 快照有效期 | 500 ms（命中是 map O(1)） |
+| 未命中时重建 | 允许立即重建，但 100 ms 内只做一次 |
+| pid → exe 路径 | 60 s 缓存，超过 2048 条整表丢弃 |
+
+新连接天然不在旧快照里，所以"未命中就重建"是必须的；限流是为了拦住连接风暴——
+宁可这一批连接拿不到进程名（退回按域名 / IP / 端口匹配），也不能让选路变慢。
+
+### 21.2 覆盖的路径
+
+- Mixed 入站的 SOCKS5、HTTP CONNECT、明文 HTTP（`fillSource` 一处补齐，三条路共用）；
+- SOCKS5 UDP ASSOCIATE：第一次收到包时确定客户端 UDP 端点，再补 `SRC-IP/PORT` 与进程；
+- TUN 的 TCP 与 UDP：用 app 真实源端点反查，所以"全局接管 + 按应用分流"也能用。
+
+顺带补上的：UDP 关联以前根本没有 `SrcIP/SrcPort`，`SRC-IP-CIDR` 在 UDP 上一直是空匹配。
+
+### 21.3 两个 Windows 特有的坑
+
+- **UDP 表里的本地地址是通配的**。没有显式 bind 的 UDP 套接字在表里记成 `0.0.0.0:port`
+  （IPv6 是 `[::]:port`），按 `127.0.0.1:port` 精确查不到。所以 UDP 反查要"精确 → 通配"
+  两级兜底。
+- **受保护进程查不到**。`PROCESS_QUERY_LIMITED_INFORMATION` 已经不需要管理员，但个别
+  系统/受保护进程仍会拒绝，此时返回"查不到"，规则自然落到后面的规则上。
+
+### 21.4 配置与实测
+
+```yaml
+rules:
+  - PROCESS-NAME,telegram.exe,PROXY
+  - PROCESS-NAME,curl.exe,DIRECT
+  - PROCESS-PATH,C:\Program Files\SomeApp\app.exe,DIRECT
+  - MATCH,PROXY
+```
+
+实机（本机真表）验证：
+
+- `curl.exe -x http://127.0.0.1:7894 https://www.baidu.com` → **200**（命中
+  `PROCESS-NAME,curl.exe,DIRECT`）；
+- PowerShell 的 `Invoke-WebRequest -Proxy` → 同一份配置里落到 `MATCH,dummy`（死节点），
+  隧道建立失败 —— 同一端口、同一目标、不同进程走了不同策略，说明匹配确实按来源进程生效；
+- 收尾：无残留进程，系统代理未改动，直连 204。

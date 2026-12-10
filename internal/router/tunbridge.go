@@ -11,6 +11,7 @@ import (
 
 	"github.com/HagimeLab/SiphonGe/internal/netx"
 	"github.com/HagimeLab/SiphonGe/internal/outbound"
+	"github.com/HagimeLab/SiphonGe/internal/procinfo"
 	"github.com/HagimeLab/SiphonGe/internal/rule"
 	"github.com/HagimeLab/SiphonGe/internal/track"
 	"github.com/HagimeLab/SiphonGe/internal/tun"
@@ -123,8 +124,27 @@ func fillDst(c *rule.Ctx, a netip.Addr) {
 //	        一次 DNS 都不用做（被墙域名的系统解析要 2 秒超时才失败，白等）。
 //	第二段：命中位置之前存在 GEOIP/IP-CIDR 这类规则，必须拿真 IP 才能判对，
 //	        解析一次（5 分钟缓存）后重新匹配。
-func (b *TUNBridge) route(dst netip.AddrPort, host, network string) (*outbound.Lease, *track.Decision) {
+func (b *TUNBridge) route(src, dst netip.AddrPort, host, network string) (*outbound.Lease, *track.Decision) {
 	c := &rule.Ctx{Network: network, DstPort: dst.Port(), Host: host}
+	if src.IsValid() {
+		// TUN 侧拿到的是 app 真实的源端点，正好能反查出是哪个进程发的包，
+		// 让 PROCESS-NAME / PROCESS-PATH 在全局接管路径上生效。
+		c.SrcPort = src.Port()
+		if src.Addr().Is4() {
+			a := src.Addr().As4()
+			c.SrcIP = a[:]
+		} else {
+			a := src.Addr().As16()
+			c.SrcIP = a[:]
+		}
+		if network == "udp" {
+			if p, ok := procinfo.LookupUDP(src); ok {
+				c.Process = p
+			}
+		} else if p, ok := procinfo.LookupTCP(src); ok {
+			c.Process = p
+		}
+	}
 	if host == "" {
 		fillDst(c, dst.Addr())
 		return b.R.Decide(c)
@@ -150,7 +170,7 @@ func addrString(a netip.Addr) string {
 }
 
 func (b *TUNBridge) DialTCP(ctx context.Context, src, dst netip.AddrPort, host string) (net.Conn, func(), error) {
-	ls, d := b.route(dst, host, "tcp")
+	ls, d := b.route(src, dst, host, "tcp")
 	if ls == nil {
 		return nil, nil, fmt.Errorf("没有可用出站")
 	}
@@ -179,7 +199,7 @@ func (b *TUNBridge) DialTCP(ctx context.Context, src, dst netip.AddrPort, host s
 }
 
 func (b *TUNBridge) OpenUDP(ctx context.Context, src, dst netip.AddrPort, host string) (tun.UDPSession, func(), error) {
-	ls, d := b.route(dst, host, "udp")
+	ls, d := b.route(src, dst, host, "udp")
 	if ls == nil {
 		return nil, nil, fmt.Errorf("没有可用出站")
 	}

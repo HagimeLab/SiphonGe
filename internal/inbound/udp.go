@@ -7,10 +7,12 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/netip"
 	"strconv"
 	"sync"
 
 	"github.com/HagimeLab/SiphonGe/internal/outbound"
+	"github.com/HagimeLab/SiphonGe/internal/procinfo"
 	"github.com/HagimeLab/SiphonGe/internal/rule"
 	"github.com/HagimeLab/SiphonGe/internal/track"
 )
@@ -85,12 +87,18 @@ func (m *Mixed) serveUDPAssociate(c net.Conn) (int64, int64, error) {
 			if err != nil {
 				return
 			}
+			fresh := false
 			clientMu.Lock()
 			if clientAddr == nil {
 				clientAddr = src
+				fresh = true
 			}
 			locked := clientAddr
 			clientMu.Unlock()
+			if fresh {
+				// 第一次收到包时才知道来源端口：用它补 SRC-IP/PORT 与 PROCESS-NAME
+				pool.setSrc(locked)
+			}
 			if !locked.IP.Equal(src.IP) {
 				continue // 防伪造：只认第一个发起方
 			}
@@ -133,6 +141,10 @@ type udpSessionPool struct {
 	m        *Mixed
 	onPacket func(addr string, payload []byte)
 
+	// src 是这条关联第一个包的真实来源（客户端 UDP 套接字），
+	// 用来补 SRC-IP/SRC-PORT 和 PROCESS-NAME。第一次收包时才确定。
+	src netip.AddrPort
+
 	mu       sync.Mutex
 	sessions map[string]*pooledUDP
 	nextID   uint64
@@ -143,6 +155,7 @@ type udpSessionPool struct {
 type pooledUDP struct {
 	key string
 	id  uint64
+	src netip.AddrPort // 这条会话所属关联的来源，用于 PROcess/SRC 匹配
 	s   outbound.UDPSession
 	ls  *outbound.Lease
 
@@ -163,7 +176,7 @@ func (ps *pooledUDP) trackDst(dst string, d *track.Decision) {
 	}
 	tc, ok := ps.conns[dst]
 	if !ok {
-		tc = track.Default().Add(metaFromCtx(udpRuleCtx(dst), "Socks5-UDP", d), nil)
+		tc = track.Default().Add(metaFromCtx(udpRuleCtx(dst, ps.src), "Socks5-UDP", d), nil)
 		ps.conns[dst] = tc
 	}
 	ps.mu.Unlock()
@@ -201,8 +214,29 @@ func newUDPSessionPool(m *Mixed, onPacket func(string, []byte)) *udpSessionPool 
 	}
 }
 
+// setSrc 记下关联的真实来源（第一次收包时调用）。
+func (p *udpSessionPool) setSrc(a *net.UDPAddr) {
+	if a == nil {
+		return
+	}
+	ip, ok := netip.AddrFromSlice(a.IP)
+	if !ok {
+		return
+	}
+	p.mu.Lock()
+	p.src = netip.AddrPortFrom(ip.Unmap(), uint16(a.Port))
+	p.mu.Unlock()
+}
+
+func (p *udpSessionPool) srcOf() netip.AddrPort {
+	p.mu.Lock()
+	s := p.src
+	p.mu.Unlock()
+	return s
+}
+
 func (p *udpSessionPool) get(dst string) (*pooledUDP, error) {
-	ls, d := p.m.route(udpRuleCtx(dst))
+	ls, d := p.m.route(udpRuleCtx(dst, p.srcOf()))
 	if ls == nil {
 		return nil, fmt.Errorf("没有可用出站")
 	}
@@ -237,7 +271,7 @@ func (p *udpSessionPool) get(dst string) (*pooledUDP, error) {
 		return ps, nil
 	}
 	p.nextID++
-	ps := &pooledUDP{key: key, id: p.nextID, s: s, ls: ls}
+	ps := &pooledUDP{key: key, id: p.nextID, s: s, ls: ls, src: p.src}
 	p.sessions[key] = ps
 	p.mu.Unlock()
 
@@ -371,7 +405,7 @@ func wrapSocks5UDP(addr string, payload []byte) []byte {
 }
 
 // udpRuleCtx 为 UDP 包构造匹配上下文。
-func udpRuleCtx(dst string) *rule.Ctx {
+func udpRuleCtx(dst string, src netip.AddrPort) *rule.Ctx {
 	host, portStr, err := net.SplitHostPort(dst)
 	port := 0
 	if err == nil {
@@ -380,6 +414,19 @@ func udpRuleCtx(dst string) *rule.Ctx {
 		host = dst
 	}
 	c := &rule.Ctx{Network: "udp", DstPort: uint16(port)}
+	if src.IsValid() {
+		// UDP 关联也有来源可用了：SRC-IP / SRC-PORT / PROCESS-NAME 都能匹配。
+		c.SrcPort = src.Port()
+		if v4 := src.Addr().As4(); src.Addr().Is4() {
+			c.SrcIP = v4[:]
+		} else {
+			v6 := src.Addr().As16()
+			c.SrcIP = v6[:]
+		}
+		if p, ok := procinfo.LookupUDP(src); ok {
+			c.Process = p
+		}
+	}
 	if ip := net.ParseIP(host); ip != nil {
 		if v4 := ip.To4(); v4 != nil {
 			c.DstIP = v4
