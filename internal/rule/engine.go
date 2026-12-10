@@ -128,7 +128,7 @@ func CompileWithSources(rules []string, geo *GeoIP, src Sources) *Engine {
 
 	// 集合类数据（geosite.dat 的索引与解码缓存）编译完就再也用不到了，
 	// 让数据源自己释放；下次编译它会按路径懒加载回来（实测 8–11ms）。
-	if r, ok := src.(interface{ Release() }); ok {
+	if r, ok := src.(Releaser); ok {
 		r.Release()
 	}
 

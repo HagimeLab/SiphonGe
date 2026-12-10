@@ -102,6 +102,9 @@ type tuicDial struct {
 	done chan struct{}
 	sess *tuicSession
 	err  error
+	// ctxErr 是 leader 拨号失败时它自己 ctx 的状态：非 nil 表示是第一个发起者
+	// 的超时/取消，等待方应自己接手重试，而不是跟着失败。
+	ctxErr error
 }
 
 type tuicSession struct {
@@ -281,6 +284,9 @@ func (t *TUIC) getSession(ctx context.Context) (*tuicSession, error) {
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
+				if p.ctxErr != nil {
+					continue // 别人的 ctx 到期，自己接手重拨
+				}
 				return nil, p.err
 			}
 			continue
@@ -306,6 +312,9 @@ func (t *TUIC) getSession(ctx context.Context) (*tuicSession, error) {
 			t.sess = s
 		}
 		p.sess, p.err = s, err
+		if err != nil {
+			p.ctxErr = ctx.Err()
+		}
 		t.mu.Unlock()
 		close(p.done)
 		if err != nil {

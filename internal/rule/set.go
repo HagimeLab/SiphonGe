@@ -54,6 +54,16 @@ type Sources interface {
 	RuleSet(tag string) *Set
 }
 
+// Releaser 是"编译完就能把原始数据扔掉"的数据源（geosite.dat 这种）。
+// CompileWithSources 收尾时会调用一次；实现方要保证之后仍能按需重建，
+// 否则第二次编译的 GEOSITE / RULE-SET 会静默失效。
+//
+// 注意：包装类（provider.Sources）必须转发到它包着的 GeoSite，
+// 否则规则层拿到的是包装类型，类型断言落空，数据照样常驻。
+type Releaser interface {
+	Release()
+}
+
 // setMatcher 是集合的预编译形态，只给 AND/OR/NOT 的子表达式用。
 //
 // 顶层规则把集合展开进索引（domainExact / suffix trie / radix trie），

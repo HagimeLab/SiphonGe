@@ -80,6 +80,9 @@ type hy2Dial struct {
 	done chan struct{}
 	sess *hy2Session
 	err  error
+	// ctxErr 是 leader 拨号失败时它自己 ctx 的状态。非 nil 说明这次失败其实是
+	// "第一个发起者的超时/取消"，不是节点不可用——等待方不该替它背这个错。
+	ctxErr error
 }
 
 type portRange struct{ lo, hi int }
@@ -215,6 +218,10 @@ func (h *Hysteria2) getSession(ctx context.Context) (*hy2Session, error) {
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
+				if p.ctxErr != nil {
+					// 是别人的 ctx 到期了，自己接手再拨一次（仍受本调用方 ctx 约束）。
+					continue
+				}
 				return nil, p.err
 			}
 			continue // 回到头部复用刚建好的会话；它若已失效就自己当 leader 重拨
@@ -240,6 +247,9 @@ func (h *Hysteria2) getSession(ctx context.Context) (*hy2Session, error) {
 			h.sess = s
 		}
 		p.sess, p.err = s, err
+		if err != nil {
+			p.ctxErr = ctx.Err()
+		}
 		h.mu.Unlock()
 		close(p.done)
 		if err != nil {

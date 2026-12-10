@@ -2295,29 +2295,45 @@ DNS `1.1.1.1`、TUN 内 `cp.cloudflare.com` 204、关掉后 `/1` 路由 0 条、
 
 ### 20.7 geosite 编译后释放 + 后缀树紧凑化
 
-实测（`geosite.dat` 3.96MB / 1351 个分类，`cn + geolocation-!cn + ads` 展开 127,695 条域名）：
+实测（`geosite.dat` 3.96MB / 1351 个分类；冒烟配置里 `GEOSITE,cn` 展开 96,338 条域名）：
 
 | 指标 | 改前 | 改后 |
 |---|---|---|
-| geosite 索引 + 解码缓存（峰值） | 11.9 MB | 编译结束即释放，0 |
-| 编译后 engine 常驻 | 12.3 MB | 4.7 MB |
-| 一次编译耗时 | 33 ms | 68–74 ms（含重新读盘 8ms + 重建索引 8ms） |
-| 热重载全流程（这份冒烟配置） | 未单独测 | 66–68 ms（实测无感） |
+| geosite 索引 + 解码缓存（全分类都解码时的单元测量峰值） | 11.9 MB | 编译结束即释放 |
+| 后缀树常驻（12.8 万节点） | 7.4 MB | 4.7 MB |
+| 真实二进制 · 进程私有内存（无 GEOSITE vs 有 GEOSITE，A/B） | —— | 51.4 MB → 74.2 MB（+23 MB 是展开后的 9.6 万条域名，必须常驻） |
+| 一次编译耗时 | 33 ms | 68–79 ms（含重新读盘 8ms + 重建索引 8ms + freeze） |
+| 热重载全流程（这份冒烟配置） | 未单独测 | 66–108 ms（实测无感） |
 
 做法：
 
 - `GeoSite.Release()` 丢掉 `data` / `parts` / 解码缓存，保留 path；下次编译按需懒加载
-  （`ensureLocked`）。`CompileWithSources` 结尾自动调用，调用方无需关心。
-- 后缀树 `domTrie` 编译完 `freeze()`：每个节点的 map 换成按标签排序的切片 + 二分，
-  十万级域名下这部分从 7.4MB 降到 4.7MB。只读，匹配期不再分配。
+  （`ensureLocked`）。`CompileWithSources` 结尾通过 `rule.Releaser` 自动调用。
+- **包装类必须转发**：生产路径传给引擎的是 `*provider.Sources` 而不是 `*rule.GeoSite`，
+  这里漏了转发就会出现"断言静默落空、几 MB 一直挂着"。现在 `Sources.Release()` 转发 +
+  编译期断言 `var _ rule.Releaser = (*Sources)(nil)` + `rule/release_test.go` 兜住。
+- 后缀树 `domTrie` 编译完 `freeze()`：每个节点的 map 换成按标签排序的切片 + 二分。
 
-代价是单次编译多了约 40ms（重读 + 重建索引 + freeze），换来常驻少 7.6MB；重载是订阅级
-操作，几十毫秒无感，这个交换划算。
+口径说明（别混淆两件事）：
+
+- 之前写的"engine 常驻 12.3 → 4.7 MB"是在单元测试里把所有 1351 个分类都解码后测的引擎结构。
+  真实二进制只展开规则里出现的那几个分类，且当时实机路径的 `Release` 断言落空，
+  所以那个降幅只在测试路径成立——这一点是 Gemini 复核时挑出来的真问题，本轮已修。
+- 修完后实机路径 `Release` 确认被调用（临时打点验证 `geo=true`），但它释放的只是
+  3.96MB 文件缓冲 + 分类 span 表，进程私有内存里量级 1–2MB，落在启动抖动范围内。
+  真正的内存大头是展开后的 9.6 万条域名（≈23MB），那部分必须常驻，能省的只有树结构本身
+  （freeze 那 2.7MB）。
+
+代价是单次编译多了约 40ms（重读 + 重建索引 + freeze）；重载是订阅级操作，几十毫秒无感。
 
 ### 20.8 验证
 
-- 18 个包 `go test` 全绿；新增 `rule/result_meta_test.go`、`router/health_spec_test.go`、
-  `router/reuse_test.go`、`tun/fakeip_evict_test.go`。
+- 18 个包 `go test` 全绿；新增 `rule/result_meta_test.go`、`rule/release_test.go`、
+  `provider/sources_release_test.go`、`router/health_spec_test.go`、`router/reuse_test.go`、
+  `tun/fakeip_evict_test.go`。
+- 复核补丁（Gemini 指出、本轮修复）：`Releaser` 接口 + `Sources.Release()` 转发（否则实机
+  路径释放落空）；QUIC 单飞的等待方不再继承 leader 的 ctx 超时（`ctxErr` 让等待方自己接手）；
+  TUN 的 TCP/UDP 名额改成在 forwarder 回调里、起协程之前占，超限直接回 RST。
 - 实机冒烟：最小配置 + 真 `geosite.dat` 起内核 → `/rules` 元数据正确、`GEOSITE,cn` 命中后
   直连 200、改配置热重载 66ms、重载后把 GEOSITE 指向死节点即 502（证明集合确实重新展开）。
 - 收尾：无残留进程、无 LISTEN、系统代理 `ProxyEnable=0`、直连 204。

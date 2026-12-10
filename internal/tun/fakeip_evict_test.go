@@ -18,6 +18,17 @@ func TestFakePoolEvictKeepsRecent(t *testing.T) {
 		d := fmt.Sprintf("d%d.example.com", i)
 		ipOf[d] = p.Get(d)
 	}
+	// 时间戳在同一时钟粒度里会撞成一样的值，排序就变成任意淘汰；
+	// 这里显式拉开到期时间，让"淘汰最早的 1/8"有确定结果。
+	base := time.Now().Add(time.Minute)
+	p.mu.Lock()
+	for i := 0; i < 64; i++ {
+		if e, ok := p.byDomain[fmt.Sprintf("d%d.example.com", i)]; ok {
+			e.exp = base.Add(time.Duration(i) * time.Millisecond)
+		}
+	}
+	p.mu.Unlock()
+
 	// 再塞一个：触发一次淘汰（扫过期清 0 条，按到期时间淘汰最早的 1/8）
 	p.Get("overflow.example.com")
 

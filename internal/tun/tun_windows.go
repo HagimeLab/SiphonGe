@@ -933,14 +933,25 @@ func (t *Tun) startStack() error {
 	}
 	st.SetRouteTable(routes)
 
-	// TCP：每个进来的 SYN 生成一个 ForwarderRequest，我们把它变成一个 net.Conn
+	// TCP：每个进来的 SYN 生成一个 ForwarderRequest，我们把它变成一个 net.Conn。
+	// 并发名额在起协程之前就判：连接风暴时没必要先造一批马上要被 RST 的协程。
 	tcpFwd := tcp.NewForwarder(st, 0, 1024, func(r *tcp.ForwarderRequest) {
+		if !t.acquireTCP() {
+			r.Complete(true)
+			return
+		}
 		go t.handleTCP(r)
 	})
 	st.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpFwd.HandlePacket)
 
-	// UDP：同样按五元组建端点，每个端点当一个"到某目标的私有 socket"
+	// UDP：同样按五元组建端点，每个端点当一个"到某目标的私有 socket"。
+	// DNS(53) 走自己的缓存/限流通道，不占 UDP 会话名额。
 	udpFwd := udp.NewForwarder(st, func(r *udp.ForwarderRequest) {
+		if dst := t.dstOf(r.ID()); dst.IsValid() && dst.Port() != 53 {
+			if !t.acquireUDP() {
+				return
+			}
+		}
 		go t.handleUDP(r)
 	})
 	st.SetTransportProtocolHandler(udp.ProtocolNumber, udpFwd.HandlePacket)
@@ -1170,19 +1181,34 @@ func (t *Tun) addrOf(dst netip.AddrPort, host string) string {
 	return dst.String()
 }
 
+// acquireTCP 在起协程之前占一个并发名额；超限直接返回 false（调用方回 RST）。
+func (t *Tun) acquireTCP() bool {
+	if n := atomic.AddInt64(&t.tcpLive, 1); n > int64(t.cfg.MaxTCP) {
+		atomic.AddInt64(&t.tcpLive, -1)
+		atomic.AddInt64(&t.tcpDrop, 1)
+		return false
+	}
+	return true
+}
+
+// acquireUDP 同上，作用于非 DNS 的 UDP 会话。
+func (t *Tun) acquireUDP() bool {
+	if n := atomic.AddInt64(&t.udpLive, 1); n > int64(t.cfg.MaxUDP) {
+		atomic.AddInt64(&t.udpLive, -1)
+		atomic.AddInt64(&t.udpDrop, 1)
+		return false
+	}
+	return true
+}
+
 func (t *Tun) handleTCP(r *tcp.ForwarderRequest) {
+	// 名额已由 forwarder 回调在起协程前占好，这里只负责归还。
+	defer atomic.AddInt64(&t.tcpLive, -1)
 	dst := t.dstOf(r.ID())
 	if !dst.IsValid() {
 		r.Complete(true)
 		return
 	}
-	if n := atomic.AddInt64(&t.tcpLive, 1); n > int64(t.cfg.MaxTCP) {
-		atomic.AddInt64(&t.tcpLive, -1)
-		atomic.AddInt64(&t.tcpDrop, 1)
-		r.Complete(true)
-		return
-	}
-	defer atomic.AddInt64(&t.tcpLive, -1)
 	t.noteDst(dst)
 	host := t.hostOf(dst)
 
@@ -1252,11 +1278,7 @@ func (t *Tun) handleUDP(r *udp.ForwarderRequest) {
 	}
 	// UDP 数量必须封顶：浏览器 QUIC + 系统 DNS 会在几秒内开出上万个 5 元组，
 	// 每个会话一套 gVisor 端点 + 两个 64KB 缓冲，不封顶就是 GB 级内存（实测 1.9GB）。
-	if n := atomic.AddInt64(&t.udpLive, 1); n > int64(t.cfg.MaxUDP) {
-		atomic.AddInt64(&t.udpLive, -1)
-		atomic.AddInt64(&t.udpDrop, 1)
-		return
-	}
+	// 名额由 forwarder 回调在起协程前占好（DNS 除外），这里只负责归还。
 	defer atomic.AddInt64(&t.udpLive, -1)
 	if !t.perDstAcquire(dst.Addr()) {
 		atomic.AddInt64(&t.udpDrop, 1)

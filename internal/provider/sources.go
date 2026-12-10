@@ -65,3 +65,23 @@ func (s *Sources) RuleSet(tag string) *rule.Set {
 func (s *Sources) Ready() bool {
 	return s != nil && (s.GeoPath != "" || s.Rules != nil)
 }
+
+// Release 把 geosite 的索引与解码缓存还给系统，保留 Sources.geo 指针，
+// 下次 GeoSite() 会按 GeoPath 懒加载回来。
+//
+// 这里必须实现（并转发）：rule.CompileWithSources 拿到的是 *Sources 这个包装类型，
+// 包装类不转发的话规则层的 Releaser 断言会落空，几 MB 数据一直挂着。
+func (s *Sources) Release() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	g := s.geo
+	s.mu.Unlock()
+	if g != nil {
+		g.Release()
+	}
+}
+
+// 编译期断言：包装类必须满足 rule.Releaser，否则编译结束不会释放 geosite。
+var _ rule.Releaser = (*Sources)(nil)
