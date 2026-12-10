@@ -934,25 +934,34 @@ func (t *Tun) startStack() error {
 	st.SetRouteTable(routes)
 
 	// TCP：每个进来的 SYN 生成一个 ForwarderRequest，我们把它变成一个 net.Conn。
-	// 并发名额在起协程之前就判：连接风暴时没必要先造一批马上要被 RST 的协程。
+	// 目的地址先解析一次（非法目标直接 RST，别占名额也别起协程），随请求带下去。
 	tcpFwd := tcp.NewForwarder(st, 0, 1024, func(r *tcp.ForwarderRequest) {
+		dst := t.dstOf(r.ID())
+		if !dst.IsValid() {
+			r.Complete(true)
+			return
+		}
 		if !t.acquireTCP() {
 			r.Complete(true)
 			return
 		}
-		go t.handleTCP(r)
+		go t.handleTCP(r, dst)
 	})
 	st.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpFwd.HandlePacket)
 
 	// UDP：同样按五元组建端点，每个端点当一个"到某目标的私有 socket"。
 	// DNS(53) 走自己的缓存/限流通道，不占 UDP 会话名额。
+	// 目的地址在这里只解析一次、随协程带下去：组播/广播（mDNS 5353、SSDP 1900、LLMNR 5355）
+	// 是持续背景流量，别为它们起空转协程，也别让 localDrop 被计两遍。
 	udpFwd := udp.NewForwarder(st, func(r *udp.ForwarderRequest) {
-		if dst := t.dstOf(r.ID()); dst.IsValid() && dst.Port() != 53 {
-			if !t.acquireUDP() {
-				return
-			}
+		dst := t.dstOf(r.ID())
+		if !dst.IsValid() {
+			return
 		}
-		go t.handleUDP(r)
+		if dst.Port() != 53 && !t.acquireUDP() {
+			return
+		}
+		go t.handleUDP(r, dst)
 	})
 	st.SetTransportProtocolHandler(udp.ProtocolNumber, udpFwd.HandlePacket)
 
@@ -1201,14 +1210,10 @@ func (t *Tun) acquireUDP() bool {
 	return true
 }
 
-func (t *Tun) handleTCP(r *tcp.ForwarderRequest) {
+// handleTCP 的 dst 由 forwarder 回调解析后带入（非法目标在回调里已经 RST 掉）。
+func (t *Tun) handleTCP(r *tcp.ForwarderRequest, dst netip.AddrPort) {
 	// 名额已由 forwarder 回调在起协程前占好，这里只负责归还。
 	defer atomic.AddInt64(&t.tcpLive, -1)
-	dst := t.dstOf(r.ID())
-	if !dst.IsValid() {
-		r.Complete(true)
-		return
-	}
 	t.noteDst(dst)
 	host := t.hostOf(dst)
 
@@ -1266,11 +1271,9 @@ func (t *Tun) Traffic() (up, down, active int64) {
 		atomic.LoadInt64(&t.tcpLive) + atomic.LoadInt64(&t.udpLive)
 }
 
-func (t *Tun) handleUDP(r *udp.ForwarderRequest) {
-	dst := t.dstOf(r.ID())
-	if !dst.IsValid() {
-		return
-	}
+// handleUDP 的 dst 由 forwarder 回调解析后带入（非法目标在回调里就被拦下，
+// 不会走到这里，也不再重复累加 localDrop）。
+func (t *Tun) handleUDP(r *udp.ForwarderRequest, dst netip.AddrPort) {
 	// DNS 单独走一条路：缓存 + single-flight + 直连兜底，绝不一问一会话
 	if dst.Port() == 53 {
 		t.handleDNS(r, dst)

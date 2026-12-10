@@ -2292,6 +2292,9 @@ DNS `1.1.1.1`、TUN 内 `cp.cloudflare.com` 204、关掉后 `/1` 路由 0 条、
 - 回包：`AsSlices()` 的拼接结果改成常驻暂存区，少了每包一次增长式 append 分配。
 - **没做批量写**：netstack 的 channel endpoint 只给了 `ReadContext`（一次一个包），
   没有"把已就绪的包一起交出来"的接口，硬凑 batch 只能靠加延迟换吞吐，不值。
+- 目的地址在 forwarder 回调里只解析一次、随请求带进协程（TCP 直接 RST、UDP 直接丢），
+  非法目标不再先起空转协程再判一遍——顺带修掉 multicast 包让 `localDrop` 计数翻倍的问题
+  （原来回调和协程各调一次 `dstOf`）。
 
 ### 20.7 geosite 编译后释放 + 后缀树紧凑化
 
