@@ -2772,21 +2772,35 @@ fake-ip 命中时 `hostOf` 已经反查出域名，不再嗅探（省一次 200m
 这条用例把 26.3 里"只能靠真机验证"的结论推翻了一半：数据面本身可验证，之前失败的是拼包手法。
 真正的不可验证部分只剩"Windows 上 WinTun 网卡这一层"（需要管理员 + 没有别的 TUN 在跑）。
 
-### 26.7 实机验证（2026-12-11）：进程级冒烟通过，TUN 被占
+### 26.7 实机验证（2026-12-11）：WinTun + 嗅探全通
 
-- **Mixed 入站进程级冒烟**（普通权限，不动系统代理）：`/version` 返回
-  `{"meta":true,"version":"v1.19.0-SiphonGe"}`；经代理 `https://www.baidu.com` 200/0.65s、
-  `https://example.com` 200/0.53s、`https://www.cloudflare.com` 200/3.02s、
-  `--socks5-hostname` 200/0.15s；退出后无残留进程。
-- **Windows TUN 实机验证做了两次都停在门口**：
-  1. 普通 shell 非管理员 → `-tun-check` 明确报"创建/删除虚拟网卡和路由都会失败"；
-  2. 提权到管理员后，TUN 主动拒绝启动：`已有其它 TUN 在接管全局流量（"Meta Tunnel"）`。
-     这台机器当前跑着 Clash Verge / mihomo 的 TUN，且是 fake-ip 模式（`www.baidu.com` 解析成
-     `198.18.0.4`），所以 `--resolve` 拿到的其实是假 IP，HTTPS/HTTP 200 是走了它的 TUN。
+**Mixed 入站进程级冒烟**（普通权限，不动系统代理）：`/version` 返回
+`{"meta":true,"version":"v1.19.0-SiphonGe"}`；经代理 `https://www.baidu.com` 200/0.65s、
+`https://example.com` 200/0.53s、`https://www.cloudflare.com` 200/3.02s、
+`--socks5-hostname` 200/0.15s；退出后无残留进程。
 
-结论：**WinTun 这一层要验证，必须先把 mihomo 的 TUN 关掉**（不能加 `-tun-steal` 硬抢——
-两个 TUN 同时改路由正是会整机断网的情况）。内核侧能验证的部分已经用对端栈覆盖，
-剩下一层等有测试窗口再补。
+**WinTun 实机**（管理员，mihomo TUN 关闭后）：`pv-tun` 起来并接管 `0.0.0.0/1`、`128.0.0.0/1`。
+
+| 场景 | 结果 | 说明 |
+| --- | --- | --- |
+| `--resolve www.baidu.com:443:157.148.69.186` | **200 / 0.248s** | 目的地是 IP，域名只能从 ClientHello 嗅出来 |
+| `--resolve www.baidu.com:80:157.148.69.186` | **200 / 0.123s** | 明文 HTTP，靠 `Host:` 头 |
+| 直接访问 `https://www.baidu.com` | **200 / 0.153s** | fake-ip + DNS 劫持路径 |
+| `https://example.com` | **200 / 3.22s** | 目标站本身慢，非链路问题 |
+
+一次运行的真实统计：**嗅探成功 112 次（TLS 105 + HTTP 7）**，覆盖
+`updates.cdn-apple.com`、`iosapps.itunes.apple.com`、`cdn-dynmedia-1.microsoft.com`、
+`msg-frontier.feishu.cn`、`connectivitycheck.platform.hicloud.com` 等真实域名；
+**读首包超时 0 次**；189 次"没读到首包"全部是 `EOF`（SYN 之后客户端立刻关掉）。
+EOF 集中在启动头 3 秒（35s 51 次、37s 118 次），是 TUN 刚接管时应用在做多 IP 竞速、
+赢的那条留下、其余立刻关闭，属于正常现象——也说明 200ms 的嗅探预算在真实流量里从没顶到。
+
+退出后核对：进程 0、`pv-tun` 适配器 0、`/1` 路由 0、直连 200，系统代理仍 `ProxyEnable=0`。
+
+踩过的一次坑记在这里：第一次提权跑时 mihomo 的 TUN 还开着，我们的 TUN 主动拒绝启动
+（`已有其它 TUN 在接管全局流量（"Meta Tunnel"）`），且 DNS 返回 `198.18.0.4` 这种 fake-ip，
+那时测出来的 200 其实是走了 mihomo。这个拒绝逻辑本身就是防"两个 TUN 抢路由导致整机断网"，
+`-tun-steal` 只在确认对方已经关掉时才该用。
 
 ### 26.8 复跑与产物
 
