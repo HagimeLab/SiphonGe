@@ -95,7 +95,7 @@ type Config struct {
 	// 默认开：应用硬编码 223.5.5.5 / 8.8.8.8 时也能拿到 fake-ip 与域名规则；
 	// 关掉后 :53 只当普通流量，fake-ip 路径随之失效，一般只在排障时关。
 	DNSHijackOff bool
-	Logf        func(format string, a ...any)
+	Logf         func(format string, a ...any)
 	// OnFatal 在"内核自己已经救不回来"的情况下被调用（目前是 TUN 网卡被系统删掉）。
 	// 上层据此退出进程并让守护进程（siphonge-svc）重建内核，而不是留一个假分流在跑。
 	OnFatal func(string)
@@ -147,6 +147,15 @@ type Tun struct {
 	h    Handler
 	done chan struct{}
 	once sync.Once
+
+	// devMu 保护 dev：Android 换网时 VpnService 会重新 establish() 拿到新 fd，
+	// 我们要在"不拆 netstack"的前提下换设备（在跑的长连接因此不会断）。
+	// 读循环按代启动（devGen），写循环活到 Close、每包现取当前设备。
+	devMu  sync.RWMutex
+	devGen atomic.Uint64
+	// readDone 是"当前这一代读循环"的退出信号；换设备时先等它退出再起新循环，
+	// 避免新旧两代同时往一个 channel.Endpoint 注入。
+	readDone chan struct{}
 
 	// 我们加过的路由，(prefix) 列表，清理时按这个删
 	routes []string

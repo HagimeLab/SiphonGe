@@ -11,9 +11,9 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
-	"strconv"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -202,14 +202,47 @@ func (t *Tun) startStack() error {
 	// 所以每个包必须复制一份。复制用的缓冲走 sync.Pool：gVisor 的
 	// PacketBufferOptions.OnRelease 在最后一个引用释放时回调，正好把数组还回去。
 	// 池容量按 MTU 固定，读缓冲区也是 MTU 大小，所以 sz 不会超。
-	// 收发包循环持有设备句柄的本地副本：Close() 会把 t.dev 置 nil，
-	// 循环里再读 t.dev 就是数据竞争 + 空指针（契约测试里复现过一次）。
-	dev := t.dev
+	//
+	// 读循环按"设备代"启动：Android 换网时换 fd 会关掉旧设备，旧循环拿到错误后
+	// 发现代已变就安静退出，不会被当成"设备坏了"。写循环只有一条，每包现取
+	// 当前设备——换 fd 瞬间的包写进新设备，不会扔进已关的旧 fd。
+	gen, dev := t.takeDev()
+	t.devMu.Lock()
+	t.readDone = t.startReadLoop(dev, gen)
+	t.devMu.Unlock()
+
+	go t.writeLoop()
+	return nil
+}
+
+// takeDev 取当前设备与代。
+func (t *Tun) takeDev() (uint64, device) {
+	t.devMu.RLock()
+	defer t.devMu.RUnlock()
+	return t.devGen.Load(), t.dev
+}
+
+// currentDev 取当前设备；关闭后为 nil。
+func (t *Tun) currentDev() device {
+	t.devMu.RLock()
+	d := t.dev
+	t.devMu.RUnlock()
+	return d
+}
+
+// startReadLoop 起一条读循环，返回它的退出信号。dev 为 nil（已关）时返回 nil。
+// 返回的 channel 在循环真正 return 后关闭：换设备要能等到它退出。
+func (t *Tun) startReadLoop(dev device, gen uint64) chan struct{} {
+	if dev == nil {
+		return nil
+	}
+	exited := make(chan struct{})
 	pktPool := sync.Pool{New: func() any {
 		b := make([]byte, t.cfg.MTU)
 		return &b
 	}}
 	go func() {
+		defer close(exited)
 		bufs := make([][]byte, 32)
 		sizes := make([]int, 32)
 		b := make([]byte, 32*t.cfg.MTU)
@@ -222,7 +255,10 @@ func (t *Tun) startStack() error {
 				select {
 				case <-t.done:
 				default:
-					t.logf("[TUN] 读设备失败，退出收包循环: %v", err)
+					// 代没变 = 真正的设备故障；代变了 = 我们自己关的旧设备，安静退出
+					if t.devGen.Load() == gen {
+						t.logf("[TUN] 读设备失败，退出收包循环: %v", err)
+					}
 				}
 				return
 			}
@@ -251,45 +287,46 @@ func (t *Tun) startStack() error {
 						pktPool.Put(bp)
 					},
 				})
-				ep.InjectInbound(proto, pkb)
+				t.ep.InjectInbound(proto, pkb)
 				pkb.DecRef()
 			}
 		}
 	}()
+	return exited
+}
 
-	// netstack 的回包写回设备。AsSlices 可能给出多段，拼进一块复用的暂存区
-	// （dev.Write 会拷进环形缓冲，只在这一轮有效，所以可以复用）。
-	go func() {
-		var scratch []byte
-		for {
-			pkt := ep.ReadContext(context.Background())
-			if pkt == nil {
+// writeLoop 把 netstack 的回包写回"当前"设备。AsSlices 可能给出多段，
+// 拼进一块复用的暂存区（dev.Write 会拷进环形缓冲，只在这一轮有效）。
+func (t *Tun) writeLoop() {
+	var scratch []byte
+	for {
+		pkt := t.ep.ReadContext(context.Background())
+		if pkt == nil {
+			select {
+			case <-t.done:
+				return
+			default:
+				continue
+			}
+		}
+		scratch = scratch[:0]
+		for _, s := range pkt.AsSlices() {
+			scratch = append(scratch, s...)
+		}
+		dev := t.currentDev()
+		if len(scratch) > 0 && dev != nil {
+			countPktFlags(t, scratch)
+			if _, err := dev.Write([][]byte{scratch}, 0); err != nil {
 				select {
 				case <-t.done:
+					pkt.DecRef()
 					return
 				default:
-					continue
 				}
 			}
-			scratch = scratch[:0]
-			for _, s := range pkt.AsSlices() {
-				scratch = append(scratch, s...)
-			}
-			if len(scratch) > 0 {
-				countPktFlags(t, scratch)
-				if _, err := dev.Write([][]byte{scratch}, 0); err != nil {
-					select {
-					case <-t.done:
-						pkt.DecRef()
-						return
-					default:
-					}
-				}
-			}
-			pkt.DecRef()
 		}
-	}()
-	return nil
+		pkt.DecRef()
+	}
 }
 
 // countPktFlags 统计发往应用的 TCP RST 数量。
@@ -635,7 +672,7 @@ func (t *Tun) handleUDP(r *udp.ForwarderRequest, dst netip.AddrPort) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
- 
+
 	// UDP 侧没有嗅探，host 只可能来自 fake-ip 反查 —— 那种域名必须按域名拨。
 	byHost := host != ""
 	sess, release, err := t.h.OpenUDP(ctx, t.srcOf(r.ID()), dst, host, byHost)

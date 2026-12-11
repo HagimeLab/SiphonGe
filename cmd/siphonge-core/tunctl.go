@@ -4,11 +4,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sync"
 
 	"github.com/HagimeLab/SiphonGe/internal/router"
+	"github.com/HagimeLab/SiphonGe/internal/track"
 	"github.com/HagimeLab/SiphonGe/internal/tun"
 )
 
@@ -67,6 +69,47 @@ func (c *tunCtl) TUNEnabled() bool {
 }
 
 func (c *tunCtl) TUNDevice() string { return c.cfg.Name }
+
+// ReplaceTunFD 把 TUN 设备换成新 fd（Android VpnService 换网后重新 establish）。
+//
+// 只换"包进出的口子"，栈、规则、fake-ip 表、并发计数全部保留，所以在跑的长连接
+// 不会因为换网被拆掉；但出站 socket（QUIC/H2 连接池、WireGuard bind）绑的是旧网络
+// 路径，换网后它们已经死了，留着只会让应用傻等超时，所以这里主动断一遍让上层重拨。
+// ReplaceTunFD 把 TUN 设备换成新 fd（Android VpnService 换网后重新 establish）。
+//
+// 只换"包进出的口子"，栈、规则、fake-ip 表、并发计数全部保留，所以在跑的长连接
+// 不会因为换网被拆掉。reset 为真时额外断开在途连接：出站 socket（QUIC/H2 连接池、
+// WireGuard bind）绑的是旧网络路径，换网后它们已经死了，留着只会让应用傻等超时。
+// 同网重建 fd（改 MTU / per-app 名单）传 false，连接可以无缝活过这次替换。
+func (c *tunCtl) ReplaceTunFD(fd int, reset bool) error {
+	if !tun.ExternalFD {
+		return errors.New("当前平台的 TUN 不是外部注入的 fd，无法热替换")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cur == nil {
+		return errors.New("TUN 未运行")
+	}
+	if err := c.cur.ReplaceFD(fd); err != nil {
+		return err
+	}
+	if reset {
+		if n := track.Default().CloseAll(); n > 0 {
+			log.Printf("[TUN] 换网：已断开 %d 条挂在旧网络上的连接，等待应用重拨", n)
+		}
+	}
+	return nil
+}
+
+// TunFDGen 返回当前设备代；TUN 未运行时为 0。
+func (c *tunCtl) TunFDGen() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cur == nil {
+		return 0
+	}
+	return c.cur.DeviceGen()
+}
 
 // FlushFakeIP 清空当前 TUN 的 fake-ip 映射。
 // TUN 没跑 / 没开 fake-ip 都返回错误：池跟 Tun 实例同生共死，重开就是新表，

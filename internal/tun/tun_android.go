@@ -83,9 +83,12 @@ func (t *Tun) Close() error {
 			t.st.Close()
 			t.st = nil
 		}
-		if t.dev != nil {
-			err = t.dev.Close()
-			t.dev = nil
+		t.devMu.Lock()
+		dev := t.dev
+		t.dev = nil
+		t.devMu.Unlock()
+		if dev != nil {
+			err = dev.Close()
 		}
 	})
 	return err

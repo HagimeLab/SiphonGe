@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -37,6 +38,20 @@ type TUNController interface {
 	SetTUNEnable(on bool) error
 	TUNEnabled() bool
 	TUNDevice() string
+}
+
+// TUNFDReplacer 由上层注入，承接 PUT /tun/fd：Android 换网时 VpnService 重新
+// establish() 拿到新 fd，壳把它塞进来做"不拆栈的热替换"（在跑的长连接不断）。
+//
+// 与 TUNController 分开：只有"设备是外部注入 fd"的形态（Android）才有意义，
+// 没注入时接口返回 501，而不是假装换了。
+type TUNFDReplacer interface {
+	// ReplaceTunFD 换成新 fd；新 fd 不可用时旧设备必须继续工作并返回错误。
+	// reset 为真时顺带断开全部在途连接：换网后旧路径上的出站 socket 已成死链，
+	// 留着只会让应用干等超时；同网重建 fd（改 MTU/黑白名单）时应传 false。
+	ReplaceTunFD(fd int, reset bool) error
+	// TunFDGen 返回当前设备代，壳据此判断重复上报。
+	TunFDGen() uint64
 }
 
 // InboundControl 由上层注入，承接 PATCH /configs 里的 mixed-port / allow-lan / bind-address。
@@ -88,6 +103,9 @@ type Server struct {
 
 	// tuns 非空时，PATCH /configs 里的 tun.enable 才可运行期起停 TUN。
 	tuns TUNController
+
+	// fdswap 非空时，PUT /tun/fd 才能热替换 TUN 设备（Android VpnService 换网）。
+	fdswap TUNFDReplacer
 
 	// fake 非空时，POST /cache/fakeip/flush 才能清 fake-ip 映射。
 	fake FakeIPFlusher
@@ -158,6 +176,7 @@ func New(addr, secret string, r *router.Router, cfg *config.Config, t Traffic) *
 	mux.HandleFunc("GET /providers/proxies/{name}/healthcheck", s.wrap(s.refreshProvider))
 	mux.HandleFunc("GET /providers/rules", s.wrap(s.getRuleProviders))
 	mux.HandleFunc("POST /cache/fakeip/flush", s.wrap(s.flushFakeIP))
+	mux.HandleFunc("PUT /tun/fd", s.wrap(s.putTunFD))
 	mux.HandleFunc("GET /dns/query", s.wrap(s.dnsQuery))
 	mux.HandleFunc("POST /cache/dns/flush", s.wrap(s.flushDNSCache))
 	mux.HandleFunc("PUT /providers/rules/{name}", s.wrap(s.refreshRuleProvider))
@@ -175,6 +194,9 @@ func (s *Server) SetOnReady(fn func(net.Addr)) { s.onReady = fn }
 
 // SetTUN 注入 TUN 运行期开关（不注入时 PATCH /configs 的 tun 返回 400）。
 func (s *Server) SetTUN(c TUNController) { s.tuns = c }
+
+// SetTUNFD 注入 TUN 设备热替换（不注入时 PUT /tun/fd 返回 501）。
+func (s *Server) SetTUNFD(c TUNFDReplacer) { s.fdswap = c }
 
 // SetFakeIP 注入 fake-ip 清理器（不注入时 POST /cache/fakeip/flush 返回 400）。
 func (s *Server) SetFakeIP(f FakeIPFlusher) { s.fake = f }
@@ -815,6 +837,40 @@ func (s *Server) flushFakeIP(w http.ResponseWriter, r *http.Request) error {
 	// 顺手记一条：清缓存是低频人工操作，留痕比多攒几行日志值钱。
 	log.Printf("[API] 已清空 fake-ip 映射：%d 条", n)
 	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+// putTunFD 是 Android 换网的热替换入口：VpnService 重新 establish() 后，
+// 壳把新 fd 塞进来，内核只换收发包的设备，不拆 netstack —— 在跑的连接不断。
+//
+// 请求体 {"fd": N, "reset": true|false}，reset 省略时按 true 处理：
+//   - 换网重连：旧网络上的出站 socket 已成死链，断开让应用立刻重拨（reset 默认）；
+//   - 同网重建 fd（改 MTU / per-app 名单后重新 establish）：底层没变，
+//     传 reset:false，正在看视频/下载的长连接可以无缝活过换 fd。
+//
+// 返回 {"gen": 新代号}。没注入实现（Windows 等）时明确拒绝，不假装成功：
+// Windows 的 TUN 是内核 WinTun 适配器，没有"外部 fd"这回事。
+func (s *Server) putTunFD(w http.ResponseWriter, r *http.Request) error {
+	if s.fdswap == nil {
+		return fmt.Errorf("当前实例不支持热替换 TUN fd（仅 Android 壳注入 fd 时可用）")
+	}
+	var body struct {
+		FD    int   `json:"fd"`
+		Reset *bool `json:"reset"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil {
+		return fmt.Errorf("请求体必须是 {\"fd\": N, \"reset\": bool}: %w", err)
+	}
+	if body.FD <= 0 {
+		return fmt.Errorf("fd 非法")
+	}
+	reset := body.Reset == nil || *body.Reset
+	if err := s.fdswap.ReplaceTunFD(body.FD, reset); err != nil {
+		return fmt.Errorf("热替换 TUN fd 失败，旧设备仍在工作: %w", err)
+	}
+	gen := s.fdswap.TunFDGen()
+	log.Printf("[API] TUN fd 已热替换（fd=%d reset=%v gen=%d）", body.FD, reset, gen)
+	writeJSON(w, http.StatusOK, map[string]any{"gen": gen, "reset": reset})
 	return nil
 }
 

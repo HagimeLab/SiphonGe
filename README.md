@@ -3541,3 +3541,34 @@ Gemini 给的顺序最后一项：`dns.listen` 涉及独立监听与热重载生
 | 30 并发 UDP 会话 × 3 包，连跑 5 轮（150 会话） | 全部正确、零串包；句柄稳定 307、线程 25，5 轮不增长 |
 
 体积：`bin\siphonge-core.exe` 18,177,536 → **18,175,488**。
+## 36. Android 内核侧：TUN fd 热替换 + 换网连接处置（2026-12-11）
+
+安卓壳还没开动，但"换网"这条链在 Go 侧可以独立做完并验证：VpnService 重新 `establish()` 拿到新 fd 后，内核只换收发包的设备，不重建 netstack —— 在跑的长连接因此不会因为 Wi-Fi ↔ 蜂窝切换而断。等壳起来，`ConnectivityManager.NetworkCallback.onAvailable` 里把新 fd 往 `PUT /tun/fd` 一塞就能跑。
+
+**实现**
+
+- `Tun` 新增 `devMu` + `devGen` + `readDone`：`dev` 从"启动时捕获的本地副本"变成"每包现取的当前设备"。
+- 读循环按代启动（`startReadLoop(dev, gen)` 返回退出信号）；写循环只有一条、活到 `Close`，每包现取当前设备写——换 fd 瞬间的包进新设备，不会扔进已关的旧 fd。
+- `swapDevice`：先构造新设备（失败则旧设备继续跑）→ 换指针 + 代 +1 → 关旧设备 → **等旧读循环真正退出**再起新循环（新旧两代不会同时往一个 `channel.Endpoint` 注入）。不死锁的依据：读循环只碰自己的局部 `dev` 和原子 `devGen`，从不拿 `devMu`；fd 已设非阻塞，`Close` 能立刻唤醒阻塞中的 `Read`。
+- `ReplaceFD(fd)`：`newFDDevice` + `swapDevice`；平台开关 `const ExternalFD`（Android 为 true）——Windows 上 `PUT /tun/fd` 明确拒绝，不把任意 fd 当网卡。
+- `PUT /tun/fd`，body `{"fd": N, "reset": true|false}`，`reset` 省略按 true：
+  - 换网重连：旧路径上的出站 socket（QUIC/H2 连接池、WireGuard bind）已成死链，`track.Default().CloseAll()` 断开让应用立刻重拨；
+  - 同网重建 fd（改 MTU / per-app 名单后重新 establish）：传 `reset:false`，正在看视频/下载的长连接无缝活过换 fd。
+- netstack 里已建立的 TUN 会话不另建表强拆：出站 `conn` 被 `CloseAll` 关掉后，转发协程读到 EOF 会顺手把 gonet 连接关掉并回 RST/FIN；剩下的半开会话本来就有短超时。
+
+**验证**
+
+| 项目 | 结果 |
+| --- | --- |
+| `TestSwapDeviceRewiresWithoutRebuildingStack` | 旧设备已关、`t.st` 指针不变、新设备喂包有回包、旧设备不再收到任何包 |
+| `TestSwapDeviceRepeatedNoLeak` | 连换 50 次，每次抽查收发正常；旧代设备全部关闭；协程数 `before+8` 内 |
+| `TestSwapDeviceGuards` / `TestReplaceFDInvalidKeepsDevice` | 空设备 / 已关闭 / 非法 fd 都报错，且不动当前设备、不推进代 |
+| Android 11 真机（arm64，非 root）`TestAndroidFDReplaceKeepsStack` | socketpair 冒充 VpnService fd：fd A 完成一次握手 → 换 fd B → 断言旧 fd 已关（对端写报错）、B 能收发、栈指针不变。PASS |
+| Android 真机整包 `tun` 测试 | PASS |
+| Windows 本机 TUN（pv-tun3，DNS 经 TUN 劫持 + hosts → 127.0.0.1 本地静态站） | `curl http://tuntest.example:18089/` ×3 全部拿到 `tun-refactor-ok`；`/connections` 17 条、上行 119KB / 下行 361KB；收尾进程 0 / 适配器 0 / `0.0.0.0/1` 路由 0 / 系统代理 0 |
+| Windows `PUT /tun/fd` | `{"message":"...当前平台的 TUN 不是外部注入的 fd，无法热替换"}`；`fd:0` 走参数校验拒绝 |
+| 19 包 `go test` | 全绿 |
+
+体积：core 18,175,488 → **18,183,680**；android-arm64 18,284,838 → **18,284,838**（未变）。
+
+**环境干扰项（非内核问题）**：本机残留的 `Mihomo`（Meta Tunnel）适配器仍带一条 metric 0 的默认路由（`if=89 → 198.18.0.2`），会让一部分出站直连走死链（第一次 TUN 冒烟里 curl 全是 000、`downloadTotal=0` 就是这个原因）。验证时改用"DNS 经 TUN + 目标落本机回环"的写法绕开外网；残留适配器是否禁用仍待用户决定。
