@@ -82,6 +82,12 @@ type Deps struct {
 	CountryPrefixes func(code string) []netip.Prefix
 	// GeoSiteMatch 匹配 geosite:xxx（复用 rule 包已加载的 geosite.dat）。
 	GeoSiteMatch func(site, domain string) bool
+	// RuleSetMatch 匹配 rule-set:tag（复用 rule-providers 的集合；集合会定时刷新，
+	// 实现方要按最新内容匹配，别把答案长期缓存住）。
+	RuleSetMatch func(tag, domain string) bool
+	// RuleSetKnown 判断 rule-set:tag 是否存在：写错 tag 必须告警，
+	// 否则用户会以为"策略生效了"，实际一直走默认上游。
+	RuleSetKnown func(tag string) bool
 	// Bootstrap 用纯 IP 的 default-nameserver 解析 DoH/DoT 主机名。
 	Bootstrap func(ctx context.Context, host string) ([]netip.Addr, error)
 	Logf      func(string, ...any)
@@ -107,13 +113,6 @@ type Engine struct {
 	warnOnce sync.Once
 
 	q, cacheHit, hostHits, upOK, fbUsed, fails int64
-}
-
-type policyRule struct {
-	pattern string
-	geoKind string
-	geoCode string
-	ups     []*upstream
 }
 
 // New 组装引擎。任何一条上游写法非法都不会让整份配置失败：
@@ -165,20 +164,91 @@ func (e *Engine) buildUps(list []string) []*upstream {
 	return out
 }
 
+// policyRule 是一条 nameserver-policy：任一 pattern 命中即用这组上游。
+//
+// 为什么要多 pattern：mihomo 允许一个键写多项（"geosite:private,apple"、
+// "rule-set:google,cloudflare"、"www.baidu.com,+.google.cn"），语义是"或"。
+// 取反项（"!geosite:cn"）命中表示"不属于该集合"，同样按或聚合。
+type policyRule struct {
+	pats []PolicyPattern
+	ups  []*upstream
+}
+
+// match 判断域名是否命中这条规则。
+func (r *policyRule) match(deps Deps, name string) bool {
+	for _, p := range r.pats {
+		var hit bool
+		switch p.Kind {
+		case "geosite":
+			hit = deps.GeoSiteMatch != nil && deps.GeoSiteMatch(p.Code, name)
+		case "rule-set":
+			hit = deps.RuleSetMatch != nil && deps.RuleSetMatch(p.Code, name)
+		case "geoip":
+			continue // 按域名分流时 geoip 无意义
+		default:
+			hit = MatchDomain(p.Raw, name)
+		}
+		if p.Negate {
+			hit = !hit
+		}
+		if hit {
+			return true
+		}
+	}
+	return false
+}
+
+// buildPolicy 把配置里的 nameserver-policy 编译成匹配规则。
+//
+// 一项都用不了（数据源缺失 / 写错 tag / 全是 geoip）时整条规则跳过并告警：
+// 留一条永远不命中的规则只会让 /configs 看起来"配了"，实际没生效。
 func (e *Engine) buildPolicy() {
 	for _, kv := range e.cfg.Policy {
-		pattern, _ := kv[0].(string)
+		key, _ := kv[0].(string)
 		list, _ := kv[1].([]string)
-		kind, code, isGeo := IsGeoPattern(pattern)
-		if isGeo && kind == "geosite" && e.deps.GeoSiteMatch == nil {
-			e.logf("[DNS] nameserver-policy %q 暂不支持（未加载 geosite 数据），已跳过", pattern)
+		if len(list) == 0 {
+			e.logf("[DNS] nameserver-policy %q 没有上游，已跳过", key)
+			continue
+		}
+		var pats []PolicyPattern
+		for _, one := range SplitPolicyKey(key) {
+			p := ParsePolicyPattern(one)
+			switch p.Kind {
+			case "":
+				continue
+			case "geosite":
+				if e.deps.GeoSiteMatch == nil {
+					e.logf("[DNS] nameserver-policy %q 跳过：未加载 geosite 数据", one)
+					continue
+				}
+			case "rule-set":
+				if p.Code == "" {
+					e.logf("[DNS] nameserver-policy %q 跳过：缺少 rule-set 名字", one)
+					continue
+				}
+				if e.deps.RuleSetMatch == nil {
+					e.logf("[DNS] nameserver-policy %q 跳过：没有可用的 rule-set 数据源", one)
+					continue
+				}
+				if e.deps.RuleSetKnown != nil && !e.deps.RuleSetKnown(p.Code) {
+					e.logf("[DNS] nameserver-policy %q 跳过：rule-set %q 不存在", one, p.Code)
+					continue
+				}
+			case "geoip":
+				e.logf("[DNS] nameserver-policy %q 跳过：按域名分流时 geoip 无意义", one)
+				continue
+			}
+			pats = append(pats, p)
+		}
+		if len(pats) == 0 {
+			e.logf("[DNS] nameserver-policy %q 没有任何可用项，已跳过", key)
 			continue
 		}
 		ups := e.buildUps(list)
 		if len(ups) == 0 {
 			continue
 		}
-		e.policy = append(e.policy, policyRule{pattern: pattern, geoKind: kind, geoCode: code, ups: ups})
+		e.policy = append(e.policy, policyRule{pats: pats, ups: ups})
 	}
 }
 
@@ -403,22 +473,12 @@ func (e *Engine) matchPolicy(q []byte) *policyRule {
 	if !ok {
 		return nil
 	}
+	// cfg.Policy 已按 pattern 长度排序，所以这里按序命中即为最具体的那条。
 	for i := range e.policy {
-		r := &e.policy[i]
-		if r.geoKind == "geosite" {
-			if e.deps.GeoSiteMatch != nil && e.deps.GeoSiteMatch(r.geoCode, qq.Name) {
-				return r
-			}
-			continue
-		}
-		if r.geoKind == "geoip" {
-			continue // 按域名分流时 geoip 无意义，跳过
-		}
-		if MatchDomain(r.pattern, qq.Name) {
-			return r
+		if e.policy[i].match(e.deps, qq.Name) {
+			return &e.policy[i]
 		}
 	}
-	// 非 geo 的兜底循环放在后面：保证长 pattern 优先（cfg.Policy 已按长度排序）
 	return nil
 }
 

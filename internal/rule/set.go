@@ -82,6 +82,36 @@ type setMatcher struct {
 	prefixes []netip.Prefix
 }
 
+// SetMatcher 是 Set 的预编译形态（正则已编译、域名已小写），可以长期持有，
+// 匹配期不再分配。**Set 换了一份就要重新 Compile**：rule-providers 定时刷新后
+// 会生成新的 Set，旧 matcher 不会跟着变。
+//
+// 只给"按域名查询"的场景用（nameserver-policy 的 rule-set:）：那里手上只有查询名，
+// 没有目标 IP，所以 IP 前缀部分被忽略。
+type SetMatcher struct {
+	m *setMatcher
+}
+
+// Compile 预编译集合。空集合返回 nil，调用方按"永不命中"处理。
+func (s *Set) Compile() *SetMatcher {
+	if s == nil {
+		return nil
+	}
+	m := newSetMatcher(s)
+	if m == nil {
+		return nil
+	}
+	return &SetMatcher{m: m}
+}
+
+// MatchDomain 判断域名是否命中集合（只比域名，忽略 IP 前缀）。
+func (m *SetMatcher) MatchDomain(domain string) bool {
+	if m == nil || m.m == nil {
+		return false
+	}
+	return m.m.match(&Ctx{Host: domain})
+}
+
 func newSetMatcher(s *Set) *setMatcher {
 	if s == nil || s.Len() == 0 {
 		return nil

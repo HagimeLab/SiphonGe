@@ -52,3 +52,53 @@ func IsGeoPattern(pattern string) (kind, code string, ok bool) {
 	}
 	return "", "", false
 }
+
+// PolicyPattern 是 nameserver-policy 的键里的一项（mihomo 支持一个键写多项，逗号分隔）。
+//
+//	example.com / +.example.com / *.example.com   域名模式
+//	geosite:cn                                    geosite 集合
+//	rule-set:cn_domain                            rule-providers 里的集合
+//	!<以上任意一种>                                取反（"不属于"）
+type PolicyPattern struct {
+	Raw    string // 去掉 "!" 后的原文，域名匹配直接用
+	Kind   string // domain / geosite / rule-set / geoip
+	Code   string // geosite / rule-set 的 tag
+	Negate bool
+}
+
+// SplitPolicyKey 按逗号拆开一个 policy 键（域名里不会出现逗号）。
+func SplitPolicyKey(key string) []string {
+	parts := strings.Split(key, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// ParsePolicyPattern 把一项解析成结构化模式。未知写法按域名处理（与旧行为一致）。
+func ParsePolicyPattern(raw string) PolicyPattern {
+	s := strings.TrimSpace(raw)
+	p := PolicyPattern{Raw: s, Kind: "domain", Code: s}
+	if strings.HasPrefix(s, "!") {
+		p.Negate = true
+		s = strings.TrimSpace(strings.TrimPrefix(s, "!"))
+		p.Raw, p.Code = s, s
+	}
+	if s == "" {
+		p.Kind = ""
+		return p
+	}
+	if kind, code, ok := IsGeoPattern(s); ok {
+		p.Kind, p.Code = kind, code
+		return p
+	}
+	if strings.HasPrefix(strings.ToLower(s), "rule-set:") {
+		p.Kind = "rule-set"
+		p.Code = strings.TrimSpace(s[len("rule-set:"):])
+		return p
+	}
+	return p
+}

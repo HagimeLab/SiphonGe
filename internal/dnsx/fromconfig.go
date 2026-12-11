@@ -50,16 +50,26 @@ func FromConfig(c config.DNSConfig, deps Deps) (Config, []string) {
 	}
 	cfg.FallbackFilter = ff
 
-	// nameserver-policy：map 在解析阶段已经丢了顺序，这里按 pattern 长度从长到短排，
+	// nameserver-policy：map 在解析阶段已经丢了顺序，这里按"最长那一项"的长度从长到短排，
 	// 保证更具体的规则先命中（"+.a.example.com" 先于 "+.example.com"），结果确定。
+	// 一个键可以写多项（逗号分隔），所以取最长项而不是整串长度。
 	if len(c.NameserverPolicy) > 0 {
 		keys := make([]string, 0, len(c.NameserverPolicy))
 		for k := range c.NameserverPolicy {
 			keys = append(keys, k)
 		}
+		weight := func(k string) int {
+			longest := 0
+			for _, one := range SplitPolicyKey(k) {
+				if len(one) > longest {
+					longest = len(one)
+				}
+			}
+			return longest
+		}
 		sort.Slice(keys, func(i, j int) bool {
-			if len(keys[i]) != len(keys[j]) {
-				return len(keys[i]) > len(keys[j])
+			if wi, wj := weight(keys[i]), weight(keys[j]); wi != wj {
+				return wi > wj
 			}
 			return keys[i] < keys[j]
 		})

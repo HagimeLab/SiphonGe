@@ -259,6 +259,11 @@ func main() {
 			dnsDeps.GeoSiteMatch = gs.Match
 			log.Printf("[DNS] nameserver-policy 的 geosite: 已接上 geosite.dat")
 		}
+		// nameserver-policy 里的 rule-set: 前缀：复用 rule-providers 的集合。
+		// 集合会定时刷新，MatchRuleSet 内部按 Set 指针失效预编译缓存，这里不做快照。
+		dnsDeps.RuleSetMatch = ps.MatchRuleSet
+		dnsDeps.RuleSetKnown = ps.HasRuleSet
+		log.Printf("[DNS] nameserver-policy 的 rule-set: 已接上 rule-providers")
 	}
 
 	// 外面套一层 dnsc.go 的 dnsReloader：`dns:` 段可以热重载，

@@ -3715,3 +3715,76 @@ ss 的 UDP 是裸数据报，套不了 TCP 跳板——但可以整包交给**�
 未做：relay 的 UDP 端到端穿透实测（本机没有可用的真实 trojan/vless 服务端），目前由"注入点唯一 + 最后跳判定"的结构约束 + 单测保证。
 
 体积：core 18,205,184 → **18,213,888**（+8.7 KB）；android-arm64 18,415,910（不变，UDP 改动只在已有代码路径内）。
+
+## 40. 补差距（三）：`nameserver-policy` 的 `rule-set:` 前缀、`!` 取反、一个键多项（2026-12-11）
+
+之前 `nameserver-policy` 只认域名模式和 `geosite:` 前缀：`rule-set:xxx` 会掉进关键字匹配（`rule-set:cn_domain` 被当成"包含这个子串的域名"，永不命中），`!` 没有任何语义，一个键写多项（mihomo 的 `'geosite:private,apple'`）也不支持。
+
+**键的解析**
+
+新增 `PolicyPattern` / `ParsePolicyPattern` / `SplitPolicyKey`：
+
+| 写法 | 语义 |
+| --- | --- |
+| `example.com` / `+.example.com` / `*.example.com` | 域名模式（行为不变） |
+| `geosite:cn` | geosite 集合 |
+| `rule-set:cn_domain` | rule-providers 里的集合 |
+| `!<以上任意> ` | 取反（"不属于"） |
+| `a,b,c`（逗号分隔） | 多项按**或**聚合 |
+
+排序也改了：`FromConfig` 原来按整串长度排，现在按"最长那一项"的长度排——`'+.a.example.com,+.b.com'` 才会排在同长度的单域名规则前面。
+
+**匹配**
+
+`policyRule` 从"一个 pattern + geoKind/geoCode"改成 `pats []PolicyPattern`，逐项求值，取反项命中表示"不满足"，任一项成立即用这条规则的上游。`geoip:` 在按域名分流的场景下无意义，继续跳过（现在会留一条日志说明原因）。
+
+**构建期的严格性**（这是本轮的重点）
+
+一条 policy 的某些项用不了时，只丢那几项；一项都不剩就整条跳过，并且每条都有明确日志：
+
+| 情况 | 日志 |
+| --- | --- |
+| 没加载 geosite.dat | `跳过：未加载 geosite 数据` |
+| 没有 rule-set 数据源 | `跳过：没有可用的 rule-set 数据源` |
+| `rule-set:` 后面没名字 | `跳过：缺少 rule-set 名字` |
+| tag 写错（rule-set 不存在） | `跳过：rule-set %q 不存在` |
+| 只有 `geoip:` | `跳过：按域名分流时 geoip 无意义` |
+| 全被跳过 | `没有任何可用项，已跳过` |
+
+`rule-set:tag` 写错必须报出来——留一条永远不命中的规则会让用户以为"策略生效了"，实际一直走默认上游。
+
+**rule-set 的域名匹配**
+
+`rule.Set` 新增 `Compile() *SetMatcher` 与 `SetMatcher.MatchDomain(domain)`：预编译（正则编译、域名小写）一次，匹配期不分配。为什么不缓存整个 `Set`：rule-providers 每 1 分钟 ticker 刷新会换一份新 `Set`。
+
+`provider.Sources` 新增 `MatchRuleSet(tag, domain)` 与 `HasRuleSet(tag)`：前者用 `(tag → Set 指针)` 做预编译缓存，指针一变就重建——既不在热路径重复编译，也不会用到过期集合。
+
+**验证**
+
+单测：
+
+| 项目 | 结果 |
+| --- | --- |
+| `TestSplitPolicyKey` | 逗号拆分、去空项、空白清理 |
+| `TestParsePolicyPattern` | 9 种写法（含 `!`、空项、多余空格）字段全对 |
+| `TestRuleSetPolicy`（5 个子用例） | rule-set 命中走 policy 上游、取反反向、多项或、tag 写错整条跳过且不进 `e.policy`、无数据源跳过 |
+| `TestMatchRuleSetAndRefresh`（provider） | 后缀命中、无关域名不命中、不存在返回 false；**换成新 Set 后旧内容立刻不命中** |
+| `TestGeoSitePolicy` / `TestNameserverPolicy` | 原有 geosite / 域名行为不变 |
+
+Windows 实机（两个假 DNS 上游：默认 `1.1.1.1`、policy `2.2.2.2`；rule-provider 用 `behavior: classical` 的 `DOMAIN-SUFFIX,qq.com` + `DOMAIN,baidu.com`）：
+
+| 配置 | 查询 | 结果 |
+| --- | --- | --- |
+| `'rule-set:cn_domain'` | `www.qq.com` | 2.2.2.2（policy） |
+| 同上 | `baidu.com` | 2.2.2.2（policy） |
+| 同上 | `www.example.org` | 1.1.1.1（默认） |
+| `'!rule-set:cn_domain'` | `www.qq.com` | 1.1.1.1（默认） |
+| 同上 | `www.example.org` | 2.2.2.2（policy） |
+| `'rule-set:typo'` | 任意 | 启动日志 `rule-set "typo" 不存在` + `没有任何可用项，已跳过` |
+| 把 `example.org` 加进 `rules/cn.yaml`，等 1 分钟 ticker | `www.example.org` | 1.1.1.1 → **2.2.2.2**，不重启内核 |
+
+最后一条是这轮最想确认的：policy 引用的是"按 tag 查当前集合"，provider 定时刷新后立刻生效，不需要重载配置。
+
+顺带发现（未改）：`PUT /providers/rules/{name}` 刷新成功后会尝试重载整份配置，测试配置里没有节点时被"新配置不含任何节点，拒绝替换"挡下（400）——行为本身是既有保护，但这条接口"刷新成功 / 重载失败"的混合结果值得后续拆开。
+
+体积：core 18,213,888 → **18,225,664**（+11.8 KB）；android-arm64 18,415,910（重建后逐字节同尺寸）。
