@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/HagimeLab/SiphonGe/internal/config"
+	"github.com/HagimeLab/SiphonGe/internal/dnsx"
 	"github.com/HagimeLab/SiphonGe/internal/outbound"
 	"github.com/HagimeLab/SiphonGe/internal/provider"
 	"github.com/HagimeLab/SiphonGe/internal/router"
@@ -55,6 +56,16 @@ type FakeIPFlusher interface {
 	FlushFakeIP() (int, error)
 }
 
+// DNSQuerier 由上层注入，承接 GET /dns/query 与 POST /cache/dns/flush。
+//
+// 用接口而不是直接依赖 dnsx.Engine：API 包只需要"能查一条、能清缓存"，
+// 单测里给个假实现就能覆盖四种响应形态，不必起真上游。
+type DNSQuerier interface {
+	Query(ctx context.Context, name string, qtype uint16) ([]dnsx.Answer, int, error)
+	FlushCache() int
+	CacheLen() int
+}
+
 type Server struct {
 	r       *router.Router
 	cfg     *config.Config
@@ -80,6 +91,9 @@ type Server struct {
 
 	// fake 非空时，POST /cache/fakeip/flush 才能清 fake-ip 映射。
 	fake FakeIPFlusher
+
+	// dns 非空时，GET /dns/query 与 POST /cache/dns/flush 可用。
+	dns DNSQuerier
 
 	// inc 非空时，PATCH /configs 里的 mixed-port / allow-lan / bind-address 才可热改监听器。
 	inc InboundControl
@@ -144,6 +158,8 @@ func New(addr, secret string, r *router.Router, cfg *config.Config, t Traffic) *
 	mux.HandleFunc("GET /providers/proxies/{name}/healthcheck", s.wrap(s.refreshProvider))
 	mux.HandleFunc("GET /providers/rules", s.wrap(s.getRuleProviders))
 	mux.HandleFunc("POST /cache/fakeip/flush", s.wrap(s.flushFakeIP))
+	mux.HandleFunc("GET /dns/query", s.wrap(s.dnsQuery))
+	mux.HandleFunc("POST /cache/dns/flush", s.wrap(s.flushDNSCache))
 	mux.HandleFunc("PUT /providers/rules/{name}", s.wrap(s.refreshRuleProvider))
 
 	s.srv = &http.Server{Addr: normalizeAddr(addr), Handler: cors(mux), ReadHeaderTimeout: 10 * time.Second}
@@ -162,6 +178,9 @@ func (s *Server) SetTUN(c TUNController) { s.tuns = c }
 
 // SetFakeIP 注入 fake-ip 清理器（不注入时 POST /cache/fakeip/flush 返回 400）。
 func (s *Server) SetFakeIP(f FakeIPFlusher) { s.fake = f }
+
+// SetDNS 注入 DNS 解析引擎（不注入时 /dns/query 返回 400）。
+func (s *Server) SetDNS(d DNSQuerier) { s.dns = d }
 
 // SetInbound 注入入站监听器控制（不注入时改端口返回 400）。
 //
@@ -797,6 +816,77 @@ func (s *Server) flushFakeIP(w http.ResponseWriter, r *http.Request) error {
 	log.Printf("[API] 已清空 fake-ip 映射：%d 条", n)
 	w.WriteHeader(http.StatusNoContent)
 	return nil
+}
+
+// dnsQuery 是 mihomo 的 GET /dns/query?name=&type=，面板用它做"解析测试"。
+//
+// 返回结构对齐 mihomo：{Status, Question[], Answer[]}，Answer.data 用字符串
+// （A/AAAA 给 IP，CNAME 给域名）。Status 是 DNS RCODE，0 表示成功。
+func (s *Server) dnsQuery(w http.ResponseWriter, r *http.Request) error {
+	if s.dns == nil {
+		return fmt.Errorf("当前没有可用的 DNS 引擎")
+	}
+	name := strings.TrimSpace(r.URL.Query().Get("name"))
+	if name == "" {
+		return fmt.Errorf("缺少 name 参数")
+	}
+	qtype, ok := qtypeByName(r.URL.Query().Get("type"))
+	if !ok {
+		return fmt.Errorf("不支持的 type（可用 A / AAAA / CNAME）")
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	defer cancel()
+	ans, status, err := s.dns.Query(ctx, name, qtype)
+	if err != nil {
+		return fmt.Errorf("%s 解析失败: %v", name, err)
+	}
+	out := map[string]any{
+		"Status": status,
+		"Question": []map[string]any{
+			{"name": name, "type": qtype},
+		},
+		"Answer": []map[string]any{},
+	}
+	list := make([]map[string]any, 0, len(ans))
+	for _, a := range ans {
+		data := a.CNAME
+		if a.IP.IsValid() {
+			data = a.IP.String()
+		}
+		if data == "" {
+			continue
+		}
+		list = append(list, map[string]any{
+			"name": a.Name, "type": a.Type, "TTL": a.TTL, "data": data,
+		})
+	}
+	out["Answer"] = list
+	return json.NewEncoder(w).Encode(out)
+}
+
+// flushDNSCache 对应 mihomo 的 POST /cache/dns/flush。
+func (s *Server) flushDNSCache(w http.ResponseWriter, r *http.Request) error {
+	if s.dns == nil {
+		return fmt.Errorf("当前没有可用的 DNS 引擎")
+	}
+	n := s.dns.FlushCache()
+	log.Printf("[API] 已清空 DNS 缓存：%d 条", n)
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+// qtypeByName 把面板传的类型名转成数字。只支持常用的三种：
+// 面板的解析测试会传 A/AAAA/CNAME，传别的类型没有展示意义。
+func qtypeByName(s string) (uint16, bool) {
+	switch strings.ToUpper(strings.TrimSpace(s)) {
+	case "", "A":
+		return dnsx.TypeA, true
+	case "AAAA":
+		return dnsx.TypeAAAA, true
+	case "CNAME":
+		return dnsx.TypeCNAME, true
+	}
+	return 0, false
 }
 
 func (s *Server) getRuleProviders(w http.ResponseWriter, r *http.Request) error {

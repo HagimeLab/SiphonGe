@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"strconv"
 	"os"
 	"sort"
 	"strings"
@@ -430,7 +431,7 @@ func (t *Tun) perDstRelease(ip netip.Addr) {
 // addrOf 生成给下游用的目标地址：有域名就用域名，否则用 IP:端口。
 func (t *Tun) addrOf(dst netip.AddrPort, host string) string {
 	if host != "" {
-		return net.JoinHostPort(host, uitoa(int(dst.Port())))
+		return net.JoinHostPort(host, strconv.Itoa(int(dst.Port())))
 	}
 	return dst.String()
 }

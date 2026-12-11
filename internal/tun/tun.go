@@ -20,6 +20,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/HagimeLab/SiphonGe/internal/dnsx"
+
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
@@ -68,6 +70,12 @@ type Config struct {
 	DNSBypass   bool          // 把系统自带 DNS 摘出 TUN（默认开）
 	FakeIP      bool          // 域名 → 假 IP，让域名规则在 TUN 路径上生效
 	FakeIPRange string        // 假 IP 网段，默认 198.19.0.0/16（必须避开 TUN 自己的网段）
+	// FakeIPFilter 是用户配置的 fake-ip-filter（+ 后缀 / 通配），命中的域名不做假 IP。
+	// 内置的本地域名、连通性检查域名、内核自己的域名不受它影响，永远绕过。
+	FakeIPFilter []string
+	// Engine 是 DNS 解析引擎（dnsx）。非 nil 时 :53 的真实解析走它；
+	// nil 时退回"隧道 + 直连兜底"之外什么都不做——只剩 fake-ip 与 SERVFAIL。
+	Engine *dnsx.Engine
 	Steal       bool          // 已有其它 TUN 在接管时仍然强制接管（默认拒绝，防止整机断网）
 	Sniff       bool          // 从首包嗅探 TLS SNI / HTTP Host，让域名规则在 IP 直连场景也生效
 	// DNSHijackOff 关掉 :53 劫持（UDP 与 TCP 都关）。
@@ -147,13 +155,10 @@ type Tun struct {
 	bypass    []string
 	bypassSet map[string]bool
 
-	// DNS：缓存 + single-flight + 直连兜底
-	dns           *dnsCache
-	dnsOnce       sync.Once
-	dnsHit        int64
-	dnsProxyOK    int64
-	dnsDirectHit  int64
-	dnsDirectFail int64
+	// DNS 统计（缓存/single-flight/解析本身都在 dnsx.Engine 里）
+	dnsHit       int64
+	dnsProxyOK   int64
+	dnsDirectHit int64
 
 	// fake-ip：域名 ↔ 假地址的池子，nil 表示没开
 	fake    *fakePool

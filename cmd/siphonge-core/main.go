@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	_ "net/http/pprof"
 	"os"
 	"os/signal"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/HagimeLab/SiphonGe/internal/api"
 	"github.com/HagimeLab/SiphonGe/internal/config"
+	"github.com/HagimeLab/SiphonGe/internal/dnsx"
 	"github.com/HagimeLab/SiphonGe/internal/inbound"
 	"github.com/HagimeLab/SiphonGe/internal/logbuf"
 	"github.com/HagimeLab/SiphonGe/internal/outbound"
@@ -156,7 +158,18 @@ func main() {
 	}
 
 	engine := rule.CompileWithSources(cfg.Rules, geo, src)
-	compileMS := time.Since(t1).Milliseconds()
+	compileMS := time.Since(t1).Milliseconds()	// fallback-filter.geoip 要判断"答案 IP 是不是 CN"。这里只把需要的那一国前缀取出来
+	// （CN 约一万条，约 0.5MB），随后 geoip.dat 的 14MB 原文照旧释放——
+	// 让 dnsx 自己再加载一份 MMDB 会白白多占十几 MB，违背这个项目的内存定位。
+	var geoCN []netip.Prefix
+	if cfg.DNSOpts.Enabled() && cfg.DNSOpts.FallbackFilter.GeoIP && geo != nil {
+		code := cfg.DNSOpts.FallbackFilter.GeoIPCode
+		if code == "" {
+			code = "CN"
+		}
+		geoCN = geo.Prefixes(code)
+		log.Printf("[DNS] fallback-filter.geoip：已取 %s 的 %d 条 CIDR（geoip.dat 随即释放）", code, len(geoCN))
+	}
 	geo = nil // 原始数据只在编译期用，之后交给 GC
 	runtime.GC()
 
@@ -200,7 +213,42 @@ func main() {
 
 	probeTSV = *tsv
 
+	// DNS 引擎：没配 dns: 时走 legacy（隧道问应用原本的 DNS + 直连兜底），配了就走配置上游。
+	// fake-ip 池仍留在 tun（反查在 handleTCP 热路径、flush API 也在那），这里只做真实解析。
+	dnsBridge := &router.TUNBridge{R: r}
+	dnsDeps := dnsx.Deps{
+		Tunnel: func(ctx context.Context, dst netip.AddrPort) (dnsx.Session, func(), error) {
+			s, rel, err := dnsBridge.OpenUDP(ctx, netip.AddrPort{}, dst, "")
+			if err != nil {
+				return nil, nil, err
+			}
+			return s, rel, nil
+		},
+		Logf: log.Printf,
+	}
+	if len(geoCN) > 0 {
+		prefixes := geoCN
+		dnsDeps.CountryPrefixes = func(code string) []netip.Prefix {
+			if strings.EqualFold(code, "CN") {
+				return prefixes
+			}
+			return nil
+		}
+	}
+	var dnsEngine *dnsx.Engine
+	if cfg.DNSOpts.Enabled() {
+		dc, warns := dnsx.FromConfig(cfg.DNSOpts, dnsDeps)
+		cfg.Stats.Warnings = append(cfg.Stats.Warnings, warns...)
+		dnsEngine = dnsx.New(dc, dnsDeps)
+		log.Printf("[DNS] 已启用 dns: 段（nameserver %d / fallback %d / policy %d / hosts %d）",
+			len(cfg.DNSOpts.Nameserver), len(cfg.DNSOpts.Fallback), len(cfg.DNSOpts.NameserverPolicy), len(cfg.DNSOpts.Hosts))
+	} else {
+		dnsEngine = dnsx.New(dnsx.Config{Nameservers: []string{"tunnel://"}, DirectFallback: true}, dnsDeps)
+		log.Printf("[DNS] 未配置 dns: 段，使用内置路径（隧道 → 直连兜底）")
+	}
+
 	tunCfg := tun.Config{
+		Engine: dnsEngine, FakeIPFilter: cfg.DNSOpts.FakeIPFilter,
 		Name: *tunName, MTU: *tunMTU, Addr: *tunAddr, DNS: *tunDNS,
 		IPv6: *tunV6, Timeout: 5 * time.Minute, Verbose: *tunVerbose,
 		MaxUDP: *tunMaxUDP, MaxUDPPer: *tunMaxUDPPer, MaxTCP: *tunMaxTCP, DNSBypass: *tunDNSBypass, FakeIP: *tunFakeIP, FakeIPRange: *tunFakeRange, Steal: *tunSteal, Sniff: *tunSniff, DNSHijackOff: !*tunDNSHijack,
@@ -352,6 +400,7 @@ func main() {
 	// 运行期由 tunCtl 管：-tun 决定启动时是否直接接管，PATCH /configs 可以随时起停。
 	tc := &tunCtl{cfg: tunCfg, r: r, tm: tm, statePath: *tunState}
 	as.SetTUN(tc)
+	as.SetDNS(dnsEngine)
 	as.SetFakeIP(tc)
 	defer tc.Close()
 	if *tunOn {

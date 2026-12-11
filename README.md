@@ -2957,3 +2957,119 @@ go test -count=1 -timeout 150s ./internal/api ./internal/tun ./internal/rule ./i
 
 20 包全绿。产物：core 17,419,264 / android-arm64 17,629,478（本轮重建）/ svc 7,660,544 /
 xraycfg 3,383,296。
+## 29. 完整 `dns:` 引擎（2026-12-11）：新包 `internal/dnsx` 接管 TUN 侧真实解析
+
+第 27 节之前，TUN 的 DNS 只有"假 IP + TCP :53 劫持 + 一个 60 秒的小缓存"，
+`dns:` 段一律被无视：DoH/DoT 不生效、`fallback` 不生效、`nameserver-policy` 不生效。
+本节把 mihomo 的 dns 语义按真实代码量补上，新包 `internal/dnsx`（8 个文件）承接全部解析逻辑，
+`internal/tun/dns.go` 瘦身成"入站处理 + fake-ip + 调引擎"。
+
+### 29.1 支持面
+
+`dns:` 段（`internal/config/dns.go`，写了该段就默认接管，显式 `enable: false` 才关）：
+
+| 字段 | 说明 |
+| --- | --- |
+| `nameserver` / `fallback` | 上游列表，单值或列表都收。`udp://`(默认) `tcp://` `tls://` `https://` + 自研 `tunnel://` |
+| `default-nameserver` | 纯 IP 上游，只用来 bootstrap DoH/DoT 的主机名；缺省时按需内置 `223.5.5.5 / 119.29.29.29` 并告警 |
+| `fallback-filter` | `domain`（命中即判污染）、`ipcidr`（答案落网段即判污染）、`geoip` + `geoip-code`（默认 CN） |
+| `nameserver-policy` | 域名 → 指定上游；按 pattern 长度降序，具体规则先命中（map 无序，这里补顺序） |
+| `hosts` | 静态映射，**优先级高于缓存与 fake-ip** |
+| `enhanced-mode` | `fake-ip`（默认）/ `redir-host`；写错降级为 fake-ip 并告警 |
+| `fake-ip-range` / `fake-ip-filter` | 下发给 TUN 的假 IP 池参数与绕开名单 |
+| `cache-max` | 缓存条数上限，缺省 4096，满表先清过期再淘汰最早 1/8 |
+
+传输层的三条硬约束（DoH/DoT 在 TUN 下最容易自环的地方）：
+
+1. **所有 socket 走 `netx.Dialer` / `netx.ListenUDP`**（物理网卡绑定 / Android `protect(fd)`）。
+2. **DoH/DoT 的主机名只用纯 IP 的 `default-nameserver` bootstrap**，并 `netx.NoteSelfHost`
+   登记为"内核自己的域名"，fake-ip 永远绕开它。
+3. **DoT 不做单连接多路复用**（并发读写会串包），改成 4 条空闲连接的"借还"池；
+   DoH 的 `http.Transport` 固定 `IdleConnTimeout = 55s`、单查询 3s 超时、`ForceAttemptHTTP2`。
+
+`tunnel://` 是自研协议：复用当前代理节点直问 `:53`。存在意义是国内环境直连海外 DoH
+常常握手就超时，而节点是通的。裸 `tunnel://` 沿用查询原本的目的地址；`tunnel://1.1.1.1:53`
+必须写 IP——写域名会引出"解析要解析"的递归，直接拒绝。
+
+缓存与合并：`CacheKey`（域名+类型+类别）→ single-flight → 入表。TTL 取应答里最小的 TTL、
+上限 2 分钟；RCODE≠0 用负缓存 10 秒。`/dns/query` 与真实解析共用同一条 `Resolve` 路径。
+
+### 29.2 单测把五个真 bug 抓了出来
+
+这一节的代码是"先写实现、再补测试"，补测试的过程里翻出五个会直接影响线上的错：
+
+| 现象 | 根因 | 修法 |
+| --- | --- | --- |
+| `Answers()` 直接 panic：`index out of range [3] with length 2` | TTL 取了 `resp[next+4:next+6]`（2 字节喂 `Uint32`） | 改成 `next+4:next+8` |
+| 8 个并发查询 7 个 SERVFAIL | single-flight 用 `ch <- resp` 广播：一个 channel 只有一个值，N 个等待者只有 1 个拿得到，其余读到 close 后的 nil | 改成 close 广播 + 唤醒后回表取结果；leader 失败时等待者接棒重跑 |
+| `MatchDomain(".example.com", "x.example.com")` = false | `+.` / `.` / `*.` 三种前缀统一按 `p[2:]` 截，`.` 前缀少截一位 | 分开处理，`.` 用 `p[1:]` |
+| DoT 上游永远握手失败：`tls: either ServerName or InsecureSkipVerify must be specified` | IP 字面量主机名被"清空 ServerName"，而 Go 直接拒绝空 ServerName | `ServerName` 始终填主机（IP 也填），由 crypto/tls 按 IP SAN 校验 |
+| `tunnel://` 上游 100% 降级成直连兜底 | `ready()` 对没有主机名的 tunnel 也走 bootstrap，解析空串失败 | tunnel 分支提前返回：裸 `tunnel://` 直接 ready |
+| `/dns/query` 查 `hosts` 里的域名回 NXDOMAIN | `hosts` 只在 TUN 入站查，`Query → Resolve` 没查 | `hosts` 提到 `Resolve` 最前面（先于缓存与 fake-ip），来源记为 `hosts` |
+
+补的用例：`message_test.go`（question 解析 / ID 改写 / 压缩指针 / 族不匹配 / SERVFAIL）、
+`pattern_test.go`、`engine_test.go`（缓存、TTL 过期、负缓存、policy、hosts、ipcidr/geoip/domain
+三种污染、tunnel、故障转移、全挂、geosite 注入前后、`Query` 面板接口）、
+`transport_test.go`（假 udp/tcp 上游、自签 DoT、`httptest` DoH、DoT 连接池复用 1 条连接、
+`ParseSpec`、预算）、`fromconfig_test.go`（policy 排序 / 非法 ipcidr 丢弃 / bootstrap 兜底与告警）、
+`internal/config/dns_test.go`、`internal/api/dns_test.go`（200 / 400×3 / 204）。
+
+### 29.3 实机验证（Windows，mihomo 已关）
+
+阶段一：**不带 TUN**，只配一条 `https://doh.pub/dns-query` + `default-nameserver: 223.5.5.5`，
+走 `GET /dns/query`：
+
+| 场景 | 结果 |
+| --- | --- |
+| `www.example.com A` | `172.66.147.243 / 104.20.23.154`，TTL 300（真走 DoH + bootstrap 成功） |
+| `github.com A` | `20.6.7.17` |
+| `hosts: router.lan` | `192.168.1.1`，Status 0 |
+| `name=a..b` | **400** |
+| `POST /cache/dns/flush` | **204**，清完再查重新走上游 |
+
+阶段二：**WinTun**（`dnsx-tun`，`-tun-dns 1.1.1.1`），配置叠加 `nameserver-policy`、
+`fallback: tls://dns.alidns.com`、`fallback-filter.domain: +.github.com`、`hosts`：
+
+| 场景 | 结果 |
+| --- | --- |
+| `nslookup www.example.com 1.1.1.1`（UDP :53 劫持） | `198.19.0.x` 假 IP（fake-ip 生效） |
+| `nslookup -vc www.example.com 1.1.1.1`（TCP :53 劫持） | 同上，同一套应答路径 |
+| `nslookup router.lan 1.1.1.1` | `192.168.1.1`（hosts 压过 fake-ip） |
+| `www.baidu.com`（policy 命中 `udp://223.5.5.5`） | 假 IP，策略生效 |
+| `curl https://www.example.com` / `github.com` | **200 / 200**（1.3s、1.6s），数据面未被 DNS 改动影响 |
+| `GET /dns/query`（TUN 运行中） | `www.cloudflare.com → 104.16.124.96 / 104.16.123.96` |
+| `POST /cache/dns/flush` | **204** |
+| 收尾 | 进程 0、适配器 0、`0.0.0.0/1` 路由 0、系统代理 `ProxyEnable=0` 未动、直连 200 |
+
+单测里另外单独验证了 `fallback` 的实际生效：`fallback-filter.domain` / `ipcidr` / `geoip`
+三种污染判定都断言"最终答案来自 fallback 上游且来源记为 `fallback`"；DoT 连 `dns.alidns.com`
+的独立验证（不带 fallback，`nameserver: tls://dns.alidns.com`）也拿到真实答案。
+污染命中、fallback 不可用、上游全挂、解析彻底失败四种情况各打一行 `[DNS]` 日志——
+`fallback` 到底有没有干活，只能靠这几行日志证明。
+
+### 29.4 已知限制（写清楚，别让面板骗人）
+
+- **拨号阶段的解析仍走系统解析器**：fake-ip 模式下 TUN 拿假 IP 反查出域名后，
+  是"按域名拨号"（出站自己解析），`dnsx` 只负责入站 :53 / TCP :53 / `/dns/query`。
+  也就是说 `DoH` + `fallback-filter` 目前决定的是"应用查到的答案"，还没有接管
+  "出站连到哪个 IP"。要彻底对齐 mihomo，需要把 `TUNBridge` 的拨号目标改成
+  "引擎解析出的真实 IP + 保留 host 供规则/SNI 使用"，这是一次独立改动，留到下一步。
+- `geosite:` 形式的 `nameserver-policy` 需要外部 geosite 匹配器（`Deps.GeoSiteMatch`），
+  当前 `rule.Engine` 没暴露，写了会打日志跳过；`geoip` 污染判定需要 `geoip.dat`，
+  没加载时启动即告警（本机仓库内没有该文件，实测走的是 domain/ipcidr 两条）。
+- `dns:` 段不支持热重载：引擎在主程序启动时一次性构建，改 `dns:` 需要重启内核。
+- 未做：DoQ、DoH server 端、ECS、`dns.listen` 的独立 UDP/TCP 服务（留 v1.1）。
+
+### 29.5 复跑与产物
+
+```powershell
+$env:GOSUMDB='off'; $env:GOTOOLCHAIN='local'; $env:GOFLAGS='-mod=mod'; $env:GOPROXY='off'; $env:CGO_ENABLED='0'
+go test -count=1 -timeout 180s ./internal/dnsx ./internal/config ./internal/api ./internal/tun
+go test -count=1 -timeout 180s ./cmd/... ./internal/api ./internal/config ./internal/congestion `
+  ./internal/congestionv2 ./internal/dnsx ./internal/inbound ./internal/logbuf ./internal/netx `
+  ./internal/outbound ./internal/procinfo ./internal/provider ./internal/router ./internal/rule `
+  ./internal/sniff ./internal/sub ./internal/sysproxy ./internal/track ./internal/tun
+```
+
+19 包全绿（`go vet ./internal/tun` 仍会卡死，不要跑）。产物：core 17,513,472 /
+android-arm64 17,629,478 / svc 7,660,544 / xraycfg 3,383,296。

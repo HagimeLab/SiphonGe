@@ -220,6 +220,8 @@ type Config struct {
 	ProxyProviders map[string]ProxyProvider `yaml:"proxy-providers"`
 
 	DNS map[string]any `yaml:"dns"`
+	// DNSOpts 是 DNS 段的强类型视图（原始 DNS 保留给 /configs 原样回显）。
+	DNSOpts DNSConfig `yaml:"-"`
 
 	// 解析统计，用于诊断
 	Stats ParseStats `yaml:"-"`

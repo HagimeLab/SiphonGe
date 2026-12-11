@@ -61,6 +61,7 @@ func Parse(b []byte) (*Config, error) {
 		IPv6:               raw.IPv6,
 		DNS:                raw.DNS,
 	}
+	c.DNSOpts = parseDNSConfig(c.DNS, &c.Stats)
 	if c.Mode == "" {
 		c.Mode = "rule"
 	}

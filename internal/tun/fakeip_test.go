@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"net/netip"
 	"testing"
+
+	"github.com/HagimeLab/SiphonGe/internal/dnsx"
 )
 
 func TestFakePoolStable(t *testing.T) {
@@ -46,12 +48,13 @@ func TestFakePoolNoOverlapWithTun(t *testing.T) {
 
 func TestFakeDNSAnswer(t *testing.T) {
 	q := buildQuery("www.example.com", 1) // A
-	name, qtype, _, qend, ok := dnsQuestion(q)
-	if !ok || name != "www.example.com" || qtype != 1 {
-		t.Fatalf("解析 question 失败: %q %d %v", name, qtype, ok)
+	qq, ok := dnsx.ParseQuestion(q)
+	if !ok || qq.Name != "www.example.com" || qq.QType != 1 {
+		t.Fatalf("解析 question 失败: %q %d %v", qq.Name, qq.QType, ok)
 	}
+	qend := qq.End
 	ip := netip.MustParseAddr("198.19.0.7")
-	resp := fakeAAnswer(q, qend, ip)
+	resp := dnsx.FakeAAnswer(q, qend, ip, 60)
 	if resp == nil {
 		t.Fatal("应答为空")
 	}
@@ -65,7 +68,7 @@ func TestFakeDNSAnswer(t *testing.T) {
 		t.Fatalf("QDCOUNT 应为 1，得到 %d", got)
 	}
 	// 先确认 question 没被写坏
-	if n2, _, _, qend2, ok2 := dnsQuestion(resp); !ok2 || n2 != "www.example.com" || qend2 != qend {
+	if q2, ok2 := dnsx.ParseQuestion(resp); !ok2 || q2.Name != "www.example.com" || q2.End != qend {
 		t.Fatalf("应答里的 question 被写坏")
 	}
 	rdlen := binary.BigEndian.Uint16(resp[qend+10 : qend+12])
@@ -79,8 +82,8 @@ func TestFakeDNSAnswer(t *testing.T) {
 
 	// AAAA 应该回空应答
 	q6 := buildQuery("www.example.com", 28)
-	_, _, _, qend6, _ := dnsQuestion(q6)
-	r6 := emptyAnswer(q6, qend6)
+	q6q, _ := dnsx.ParseQuestion(q6)
+	r6 := dnsx.EmptyAnswer(q6, q6q.End)
 	if r6 == nil || binary.BigEndian.Uint16(r6[6:8]) != 0 {
 		t.Fatal("AAAA 应回 ANCOUNT=0")
 	}
@@ -88,12 +91,12 @@ func TestFakeDNSAnswer(t *testing.T) {
 
 func TestFakeFiltered(t *testing.T) {
 	for _, d := range []string{"localhost", "printer.local", "router.lan", "x.home.arpa", "www.msftconnecttest.com"} {
-		if !fakeFiltered(d) {
+		if !fakeBuiltinFiltered(d) {
 			t.Fatalf("%s 应被过滤", d)
 		}
 	}
 	for _, d := range []string{"www.example.com", "github.com", "localization.com"} {
-		if fakeFiltered(d) {
+		if fakeBuiltinFiltered(d) {
 			t.Fatalf("%s 不该被过滤", d)
 		}
 	}
