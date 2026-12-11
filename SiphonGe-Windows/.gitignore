@@ -1,0 +1,15 @@
+# 依赖与产物
+.pylibs/
+dist/
+build/work/
+build/*.spec
+__pycache__/
+*.pyc
+
+# 运行时二进制（由 kernel 构建产出，不入库）
+bin/*.exe
+bin/*.dll
+bin/*.pdb
+
+# 日志
+*.log

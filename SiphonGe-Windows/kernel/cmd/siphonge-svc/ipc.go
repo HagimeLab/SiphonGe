@@ -1,0 +1,234 @@
+//go:build windows
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// IPC 是 GUI ↔ 服务 的本地通道：Windows AF_UNIX 套接字文件 + 极简 JSON 接口。
+//
+// 为什么不用 TCP：本地回环端口对同一台机器上的任何进程都可见，还得额外做鉴权；
+// 套接字文件靠 NTFS ACL 就能把访问面限制住，也不占端口。
+// Go 在 Windows 上原生支持 AF_UNIX（本机 go1.27 实测可用），不需要 go-winio。
+//
+// 暴露的能力刻意收得很窄——只做"GUI 自己做不到、或者不该让 GUI 拿管理员权限去做"的事：
+//
+//	GET  /status             服务/内核/系统代理的整体状态（含内核**真实**端口）
+//	POST /sysproxy/enable    把系统代理指向内核当前端口
+//	POST /sysproxy/disable   还原到服务启动前的系统代理
+//	POST /core/restart       重启内核子进程（崩溃自愈之外的手动干预）
+//	POST /core/tun           转发给内核，起停 TUN
+//	POST /service/stop       让服务自己退出（SCM 模式下走 Stop 控制码）
+//	GET  /configs            内核 /configs 原样透传
+type ipcServer struct {
+	h   *handler
+	ln  net.Listener
+	srv *http.Server
+}
+
+func newIPCServer(h *handler, sockPath string) (*ipcServer, error) {
+	dir := filepath.Dir(sockPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, fmt.Errorf("建 IPC 目录失败: %w", err)
+	}
+	grantUsersAccess(dir)
+	_ = os.Remove(sockPath) // 上次异常退出留下的套接字文件
+
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		return nil, fmt.Errorf("监听 IPC 套接字失败: %w", err)
+	}
+
+	s := &ipcServer{h: h, ln: ln}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /status", s.status)
+	mux.HandleFunc("POST /sysproxy/enable", s.proxyEnable)
+	mux.HandleFunc("POST /sysproxy/disable", s.proxyDisable)
+	mux.HandleFunc("POST /core/restart", s.coreRestart)
+	mux.HandleFunc("POST /core/tun", s.coreTUN)
+	mux.HandleFunc("POST /service/stop", s.serviceStop)
+	mux.HandleFunc("GET /configs", s.configs)
+	s.srv = &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	return s, nil
+}
+
+func (s *ipcServer) Run() {
+	if err := s.srv.Serve(s.ln); err != nil && err != http.ErrServerClosed {
+		log.Printf("IPC 服务停止: %v", err)
+	}
+}
+
+func (s *ipcServer) Close() {
+	_ = s.srv.Close()
+	_ = os.Remove(s.ln.Addr().String())
+}
+
+// grantUsersAccess 让普通用户（GUI 的权限）也能连这个套接字。
+//
+// 用 SID 而不是组名：中文/英文系统上组名不一样，SID 恒定。
+// 代价是同一台机器上的其它用户也能控制 SiphonGe——桌面单用户场景下可接受，
+// 需要更严的隔离时把这条换成"只授权当前登录用户 SID"。
+func grantUsersAccess(dir string) {
+	_ = exec.Command("icacls", dir, "/grant", "*S-1-5-32-545:(OI)(CI)M").Run()
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, code int, err error) {
+	writeJSON(w, code, map[string]string{"message": err.Error()})
+}
+
+// ---- handlers ----
+
+func (s *ipcServer) status(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.h.status())
+}
+
+func (s *ipcServer) proxyEnable(w http.ResponseWriter, r *http.Request) {
+	if err := s.h.applyProxy(); err != nil {
+		writeErr(w, http.StatusBadGateway, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *ipcServer) proxyDisable(w http.ResponseWriter, r *http.Request) {
+	if err := s.h.restoreProxyErr(); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *ipcServer) coreRestart(w http.ResponseWriter, r *http.Request) {
+	if err := s.h.restartCore(); err != nil {
+		writeErr(w, http.StatusBadGateway, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *ipcServer) coreTUN(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Enable *bool `json:"enable"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Enable == nil {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf(`请求体应为 {"enable":true|false}`))
+		return
+	}
+	if err := s.h.core().setTUN(*body.Enable); err != nil {
+		writeErr(w, http.StatusBadGateway, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// serviceStop 让服务自己停下来（GUI 的"退出"按钮）。
+//
+// 先回 202 再动手：如果在响应写出之前就 shutdown，GUI 拿到的是"连接被重置"而不是"好的，正在退出"。
+// 延迟 200ms 是给响应留出落地时间；真正的收尾（还原代理、杀内核、被 SCM 接走）都在退出的那条路上。
+func (s *ipcServer) serviceStop(w http.ResponseWriter, r *http.Request) {
+	s.h.mu.Lock()
+	stop, mode := s.h.stopSelf, s.h.mode
+	s.h.mu.Unlock()
+	if stop == nil {
+		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("当前环境不支持自停（未注入 stopSelf）"))
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]string{"message": "stopping", "mode": mode})
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		stop()
+	}()
+}
+
+func (s *ipcServer) configs(w http.ResponseWriter, r *http.Request) {
+	code, data, err := s.h.core().raw("/configs")
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_, _ = w.Write(data)
+}
+
+// ---- 客户端（-ctl）----
+
+// ctlCommand 供命令行/GUI 联调用：siphonge-svc -ctl status。
+func ctlCommand(cmd, sockPath string) error {
+	cli := &http.Client{
+		Timeout: 15 * time.Second,
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "unix", sockPath)
+			},
+		},
+	}
+	method, path, body := http.MethodGet, "/status", ""
+	switch strings.ToLower(cmd) {
+	case "status":
+	case "proxy-on":
+		method, path = http.MethodPost, "/sysproxy/enable"
+	case "proxy-off":
+		method, path = http.MethodPost, "/sysproxy/disable"
+	case "restart":
+		method, path = http.MethodPost, "/core/restart"
+	case "tun-on":
+		method, path, body = http.MethodPost, "/core/tun", `{"enable":true}`
+	case "tun-off":
+		method, path, body = http.MethodPost, "/core/tun", `{"enable":false}`
+	case "stop":
+		method, path = http.MethodPost, "/service/stop"
+	case "configs":
+		path = "/configs"
+	default:
+		return fmt.Errorf("unknown command %q (want: status|proxy-on|proxy-off|restart|tun-on|tun-off|stop|configs)", cmd)
+	}
+
+	req, err := http.NewRequest(method, "http://pv"+path, bytes.NewReader([]byte(body)))
+	if err != nil {
+		return err
+	}
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := cli.Do(req)
+	if err != nil {
+		return fmt.Errorf("cannot reach service at %s: %w", sockPath, err)
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if resp.StatusCode >= 300 {
+		return fmt.Errorf("%s", bytes.TrimSpace(data))
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		fmt.Println("ok")
+		return nil
+	}
+	var pretty bytes.Buffer
+	if err := json.Indent(&pretty, data, "", "  "); err == nil {
+		fmt.Println(pretty.String())
+	} else {
+		fmt.Println(string(data))
+	}
+	return nil
+}

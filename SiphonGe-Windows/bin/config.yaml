@@ -1,0 +1,47 @@
+mode: rule
+log-level: info
+mixed-port: 17890
+socks-port: 17891
+allow-lan: false
+external-controller: 127.0.0.1:19190
+secret: siphon
+
+dns:
+  enable: true
+  listen: 0.0.0.0:1053
+  enhanced-mode: redir-host
+  nameserver:
+    - udp://223.5.5.5
+    - udp://119.29.29.29
+
+tun:
+  enable: false
+  stack: gvisor
+  device: siphonmi
+  mtu: 1500
+  auto-route: true
+  dns-hijack:
+    - any:53
+
+sniffer:
+  enable: true
+  override-destination: true
+  sniff:
+    TLS:
+      ports: [443]
+    QUIC:
+      ports: [443]
+
+proxies:
+  - name: dummy
+    type: socks5
+    server: 127.0.0.1
+    port: 1
+
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies: [dummy]
+
+rules:
+  - MATCH,DIRECT

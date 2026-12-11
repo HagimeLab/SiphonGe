@@ -1,0 +1,26 @@
+# 各平台的构建产物与依赖，一律不入库
+
+# Windows 桌面端
+SiphonGe-Windows/.pylibs/
+SiphonGe-Windows/dist/
+SiphonGe-Windows/build/work/
+SiphonGe-Windows/build/*.spec
+SiphonGe-Windows/bin/*.exe
+SiphonGe-Windows/bin/*.dll
+
+# Android
+SiphonGe-Android/.gradle/
+SiphonGe-Android/build/
+SiphonGe-Android/app/build/
+SiphonGe-Android/app/libs/*.aar
+SiphonGe-Android/local.properties
+
+# 通用
+*.exe
+*.dll
+*.pyc
+__pycache__/
+*.log
+.idea/
+.vscode/
+.vs/
