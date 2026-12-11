@@ -21,6 +21,8 @@ func FromConfig(c config.DNSConfig, deps Deps) (Config, []string) {
 		Nameservers:        c.Nameserver,
 		Fallback:           c.Fallback,
 		DefaultNameservers: c.DefaultNameserver,
+		ProxyNameservers:   c.ProxyServerNameserver,
+		RespectRules:       c.RespectRules,
 		Hosts:              c.Hosts,
 		CacheMax:           c.CacheMax,
 		TTLMax:             2 * time.Minute,
@@ -75,6 +77,21 @@ func FromConfig(c config.DNSConfig, deps Deps) (Config, []string) {
 		})
 		for _, k := range keys {
 			cfg.Policy = append(cfg.Policy, [2]any{k, c.NameserverPolicy[k]})
+		}
+	}
+
+	// respect-rules：到 DNS 服务器的连接按 rules 拨。三个前置条件缺一个都会让功能
+	// "看着开了实际没生效"，所以逐条告警（不拒绝启动：DNS 是可选链路）：
+	//   1. 没注入 RuleDial（路由还没建好 / 没接）；
+	//   2. 没配 proxy-server-nameserver —— 解析代理服务器域名会绕回自己的 DNS 成环；
+	//   3. nameserver 里只有裸 udp 上游 —— 我们的 UDP 上游不经过 rules（与 mihomo 一致，
+	//      它也只对 stream 类上游走 proxy adapter）。
+	if cfg.RespectRules {
+		if deps.RuleDial == nil {
+			warns = append(warns, "dns.respect-rules 已开启但未接上路由，DNS 上游仍将直连")
+		}
+		if len(cfg.ProxyNameservers) == 0 {
+			warns = append(warns, "dns.respect-rules 已开启但没配 proxy-server-nameserver，代理服务器域名解析可能绕回本机 DNS（建议配一组纯 IP 上游）")
 		}
 	}
 

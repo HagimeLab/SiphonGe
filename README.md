@@ -3853,3 +3853,208 @@ Windows 实机（两个假 HTTP 代理分别回 `via-18081` / `via-18082`，`MAT
 **差异说明**：mihomo 的 `sticky-sessions` 用源 IP/端口 + 目标 IP/端口做 key 并保持一段 TTL；本项目按目标 host 落环，没有独立 TTL（环本身就是持久的）。对"同一站点的会话别乱跳"这个实际目的等价，但不是逐字节兼容。
 
 体积：core 18,225,664 → **18231296**；android-arm64 18,415,910 → **18415910**。
+## 42. `dns.respect-rules`：DNS 上游连接也走 rules（2026-12-11）
+
+以前解析器拨 DNS 服务器（UDP / TCP / DoH）一律直连。国内 DNS 被墙、或者只有走代理才拿得到正确结果时，这条路径就是个黑洞。现在按 mihomo 的 `respect-rules` 语义补上。
+
+**配置**
+
+```yaml
+dns:
+  respect-rules: true
+  proxy-server-nameserver:
+    - https://doh.example.net/dns-query
+  nameserver:
+    - https://1.1.1.1/dns-query
+```
+
+语义（照 mihomo 官方注释实现，含它的使用前提）：
+
+| 项 | 行为 |
+| --- | --- |
+| `respect-rules: true` | nameserver / fallback / nameserver-policy 到上游的连接交给 `rules` 决定去向 |
+| `respect-rules: false`（默认） | 一律直连 |
+| 前提 | 必须配 `proxy-server-nameserver`，否则规则的落地机自己也要解析域名，会绕回解析器成环 |
+| `nameserver` 里写域名 | 先用 `default-nameserver` 解析成 IP 再连（`respect-rules` 关时才需要这一步） |
+| 与 `prefer-h3` 同用 | 上游注释明确不建议，会多一轮 QUIC 握手失败回退 |
+
+**实现**
+
+- `internal/router/dialrule.go`：`(*Router).DialByRules(ctx, network, addr)`——`net.SplitHostPort` 后填 `rule.Ctx{Network, Host, DstPort, Inbound:"DNS"}`（IP 字面量时填 `DstIP` 并清空 `Host`），走 `r.Decide` 拿租约再 `ls.OB.Dial`；包一层 `leaseConn`，保证租约活到连接关闭、且只释放一次。
+- `internal/dnsx/upstream.go`：新增 `dialUpstream`——`Deps.RuleDial != nil` 就走规则，否则原来的 `netx.Dialer(upstreamTimeout)` 直连。`respect-rules` 开且上游有域名时，`dialStream` / `newHTTPClient` 的目标改用 `Host:port`（把域名交给规则匹配和落地机解析），而不是 bootstrap 出来的 IP。
+- `internal/dnsx/proxyresolve.go`：`(*Engine).ProxyResolverDial` 实现 `net.Resolver.Dial` 的形态——`Write` 收一条 DNS 报文直接走上游竞速，`Read` 吐应答；上游优先 `proxy-server-nameserver`，退回 `nameserver`，**排除 `tunnel://`**（那是给本机代理隧道用的，不能再套一层）。TCP 重试路径明确报"不支持"，让 `net` 自己换下一个服务器。
+- `internal/netx/proxyresolve.go`：进程级钩子 `SetResolverDial`，Windows / Android / 其它平台的 `Dialer` 在 `net.Resolver.Dial` 首行先看这个钩子。
+- `cmd/siphonge-core/main.go`：`dnsDeps.RuleDial = r.DialByRules`；配了 `proxy-server-nameserver` 时把 `netx.SetResolverDial` 指向 `dnsEng.ProxyResolverDial`。
+- `cmd/siphonge-core/dnsc.go`：`Rebuild` 在 `cur.Swap` 之后按新配置重挂或摘掉钩子——热重载改 `respect-rules` 立刻生效，不留半开状态（配置写 `false`、路由却还注入着回调）。
+- `internal/dnsx/fromconfig.go`：开 `respect-rules` 但缺前置条件时逐条告警（未注入回调 / 未配 `proxy-server-nameserver` / 上游全是裸 udp）。
+
+**单测**（`internal/dnsx/respectrules_test.go`，6 个）
+
+| 用例 | 断言 |
+| --- | --- |
+| `TestRespectRulesUsesRuleDial` | TCP 上游经 RuleDial 拨号，且拨号地址与上游一致 |
+| `TestRespectRulesOffIgnoresRuleDial` | 关着时回调一次不被调用 |
+| `TestRespectRulesDoHTargetsHostname` | DoH 拨号目标是 `doh.example.net:443`，不是 bootstrap IP |
+| `TestFromConfigRespectRulesWarnings` | 三种缺失前提各出告警 |
+| `TestProxyUpsSkipsTunnel` | 上游列表里的 `tunnel://` 被排除 |
+| `TestProxyResolverConnRoundTrip` | `resolverConn` 写一条查询能读回应答 |
+
+`internal/router/dialrule_test.go` 的 `TestDialByRulesMatchesAndDial`：`DOMAIN,localhost,REJECT` / `IP-CIDR,127.0.0.0/8,REJECT` / `MATCH,DIRECT` 三档，`DIRECT` 真拨本地 listener 读到 "ok"，二次 `Close` 不 panic。
+
+**差异说明**：mihomo 的 `respect-rules` 会把 DNS 连接完整过一遍规则（含策略组、`dialer-proxy` 链）。这里同样走 `Decide` + 租约 + 出站拨号，组与 `dialer-proxy` 都生效；唯一差别是 DNS 连接在 `rule.Ctx.Inbound` 里标成 `DNS`，写 `IN-TYPE,HTTP` 这类规则时不会误命中。
+
+## 43. `fallback-filter.geoip` 热更（2026-12-11）
+
+上一版把 `geo.CN` 的前缀表在启动时快照进闭包，而且闭包只认 `CN` 这一个国家码。结果是：热重载改 `geoip-code` 不生效、换 `geoip.dat` 不生效、写 `geoip-code: US` 也依然按 CN 判。属于真 bug，不是缺功能。
+
+**实现**
+
+- `internal/rule/engine.go`：`(*Engine).CountryPrefixes(code string) []netip.Prefix`——交给 geo 库按国家码取，未加载 geo 时返回 nil。
+- `internal/router/router.go`：`Router` 加 `geoGen atomic.Uint64`，`Reload` 换完快照后自增；新增 `CountryPrefixes(code)`（经 `acquire()` 取当前快照、`defer Release()`）与 `GeoGen()`。
+- `internal/dnsx/engine.go`：`Deps` 加 `CountryPrefixesGen`；`geoSet` 从 `map[string]*prefixSet` 改成 `map[string]geoCache{gen, set}`，`inCountry` 每次都拿当前 `gen` 比对，代次变了就重建。
+- `cmd/siphonge-core/main.go`：删掉启动期的 `geoCN` 快照与那次注入，换成一条启动日志（"XX 有 N 条 CIDR（按需取值，热重载后自动跟随新数据）"）；`dnsDeps` 里挂 `r.CountryPrefixes` 与 `r.GeoGen`。
+
+**单测**（`internal/dnsx/geoip_gen_test.go`，2 个）
+
+| 用例 | 断言 |
+| --- | --- |
+| `TestFallbackGeoIPFollowsGeneration` | 同代次只取一次；换数据 + 代次 +1 后旧前缀失效、新前缀生效、重新取一次 |
+| `TestFallbackGeoIPTakesRequestedCode` | `geoip-code: US` 时确实按 US 取，不再硬编码 CN |
+
+## 44. sniffer 剩余字段 + `sniff.QUIC`（2026-12-11）
+
+上一轮只做了 `enable` / `override-destination` / `sniff.TLS|HTTP` 的 `ports` 与 `skip-domain` / `force-domain`。mihomo 的其余字段这次补齐，QUIC 从"只认端口"变成"能嗅到 SNI"。
+
+**新字段**
+
+```yaml
+sniffer:
+  enable: true
+  force-dns-mapping: true
+  parse-pure-ip: true
+  skip-src-address: [192.168.0.0/16]
+  skip-dst-address: [10.0.0.0/8]
+  sniff:
+    TLS:  { ports: [443, 8443], override-destination: true }
+    HTTP: { ports: [80, 8080], override-destination: false }
+    QUIC: { ports: [443] }
+```
+
+| 字段 | 作用 |
+| --- | --- |
+| `force-dns-mapping` | 已有 DNS 映射域名（fake-ip 反查出来的）也强制读首包并用嗅探结果覆盖 |
+| `parse-pure-ip` | 没有任何域名上下文的纯 IP 也嗅探（本项目默认开） |
+| `skip-src-address` / `skip-dst-address` | 源 / 目的命中即完全不嗅；编译成 `netip.Prefix` 列表，跑在每条连接的首包路径上 |
+| `sniff.<PROTO>.override-destination` | 协议级覆盖全局值，`nil` = 沿用全局 |
+
+**判定顺序**（`SniffConfig.wantSniff`，对齐 mihomo）
+
+1. `enable` 关 → 不嗅；
+2. 源 / 目的命中 skip 前缀 → 不嗅；
+3. 已有域名且没开 `force-dns-mapping` → 不嗅（省一次 200ms 等待）；
+4. 纯 IP 且 `parse-pure-ip` 关 → 不嗅；
+5. 端口不在对应列表 → 不嗅（TCP 看 TLS+HTTP，UDP 看 QUIC；等一个服务端先说话的协议只会白等到超时）。
+
+`Override(proto, host)` 先看协议级指针再回落全局，并保留 skip/force 名单的优先级：`skip-domain` 优先于 `force-dns-mapping`，`force-domain` 优先于 `override-destination: false`。
+
+**`sniff.QUIC`：解密 Initial 取 SNI**
+
+`internal/sniff/quic.go`（新，约 300 行）：
+
+- `parseQUICInitial`——长头 + 固定位校验，v1（type=0）/ v2（type=1），DCID 8–20 字节，SCID，token 长度 varint，length varint，`length < 20` 或越界直接拒；
+- `decrypt`——HKDF-Extract（salt 由版本决定，v2 是另一套常量）→ `"client in"` → key/iv/hp；AES-ECB 去头部保护（sample 取 `pnOffset+4`），AES-GCM Open（AAD = 去保护后的头部）；
+- `cryptoTLSHandshake`——遍历帧，`CRYPTO(0x06)` 按 offset 收集排序拼接，`PADDING` / `PING` 跳过，其它帧停；校验 handshake type 是 ClientHello 后取 body；
+- HKDF 自己实现（HMAC-SHA256，`"tls13 "+label`，空 context），不引第三方包——CGO 关闭、依赖表不变；
+- `sniff.go` 里把 ClientHello 本体解析从 `tlsServerName` 抽成 `clientHelloServerName`，QUIC 的 CRYPTO 里没有 TLS record 层，直接复用这一段。
+
+**单测**
+
+`internal/sniff/quic_test.go`（3 个）：
+
+| 用例 | 断言 |
+| --- | --- |
+| `TestQUICKeyDerivation` | RFC 9001 A.1 向量：DCID `8394c8f03e515708` → client_initial_secret / key / iv / hp 四个 hex 全部对上 |
+| `TestQUICInitialSNI` | 自造 Initial（自写加密器）+ 多帧 CRYPTO 拼接，解出 SNI |
+| `TestQUICRejectsNonInitial` | 非 Initial（handshake / 0-RTT）不做解密，直接放弃 |
+
+`internal/tun/sniff_test.go` 扩到覆盖 `force-dns-mapping` / `parse-pure-ip` / skip-src / skip-dst / QUIC 端口 / 自定义端口 / 协议级 override，并新增"skip 优先于 force"的用例；`internal/config/sniffer_test.go` 追加 `TestParseSnifferExtraFields`（十个新字段一次解析到位）。
+
+**差异说明**：mihomo 明确不支持 QUIC 段的 `override-destination`，这里一致——QUIC 段只取 `ports`，解析到 `override-destination` 也不生效（UDP 路径按 `wantSniff` 决定要不要按域名拨，不读这个开关）。QUIC 嗅探只处理 **Initial**；1-RTT 之后域名已确定，没有再看包的意义。
+
+## 45. TUN 真 Full-Cone UDP（包级 NAT，2026-12-11）
+
+原来 TUN 的 UDP 全走 gVisor 的 `udp.NewForwarder`：每个 `(源, 目的)` 组合建一个 `gonet.UDPConn`，端点建出来就绑死了五元组。远端换个端口回包（全锥 NAT 的常态、STUN / WebRTC / 联机游戏的打洞必需），netstack 交不回来，客户端收不到。这条路径是**对称 NAT** 语义。
+
+改法：绕开 forwarder，在 `readLoop` 里 `InjectInbound` 之前就把 IP + UDP 头解出来自己做 NAT。
+
+**分流**
+
+`internal/tun/tun_stack.go` 的 `startReadLoop` 在算完 `proto` 后加一句 `if t.fastUDP(bufs[i][:sz]) { continue }`。`fastUDP` 的判定：
+
+| 条件 | 去向 |
+| --- | --- |
+| `nat == nil`（`-tun-udp-netstack`）或非 UDP、或分片（含 MF 与 offset） | 交 netstack |
+| 目的端口 53 且 DNS 劫持开着 | 交 netstack（fake-ip、缓存、hosts、`:53` 的 TCP 回退都在那条路上） |
+| 组播 / 链路本地 / TUN 自身网段 | `localDrop++` 后丢（mDNS / SSDP 不进表） |
+| 其余 | 进包级 NAT |
+
+**NAT 表**
+
+`internal/tun/udp_nat.go`（新，约 500 行）：
+
+- 键是 `(srcIP, srcPort)`——这是"全锥"的定义：同一源端口对任意目标只用同一个映射，远端从任何地址回包都认。
+- 一条 `natSess` 里挂 `targets map[netip.AddrPort]*natTarget`，每个 target 记 `{fake, host, byHost}`：`fake` 是当初下发给应用的假 IP（有的话），`host` 是嗅探 / fake-ip 反查得到的域名，`byHost` 决定拨号时用域名还是 IP。
+- 首包到达时才 `OpenUDP`（不在建会话时拨号），拨号成功起 `readLoop`；`WriteTo` 每包按各自 target 重新决定目标地址，所以同一会话里"域名目标 + IP 目标"可以混着发。
+- 限额：`acquireUDP()` 走全局 `tun-max-udp`，`perDstAcquire()` 走 `tun-max-udp-per`（按目的 IP 计，防单个 App 的 QUIC 重试吃满全表）；先拿额度再入表，并发重复建会话时退回额度并复用旧值。
+- 空闲超时取 `Config.Timeout`（默认 5 分钟），`Close()` 也走同一条收尾路径；退出时摘表、归还额度、把上下行字节数累加进 `/traffic`。
+
+**回包**
+
+`readLoop` 拿到的来源地址先 `parseUDPSource`；解析失败退化到 `lastDst`（部分出站的 UDP 会话不回源地址）。源 IP 若是真实地址，`fakeFor(ip, port)` 先按 `(ip,port)` 再按 `ip` 兜底查假 IP——全锥下远端换端口回包是常态，所以兜底必须有。然后 `buildUDPReply` 组包：
+
+- IPv4：20 字节头（TTL 64）+ UDP，IP 头校验和自算，UDP 校验和置 0（IPv4 允许）；
+- IPv6：40 字节头 + UDP，伪头部校验和必须算（IPv6 的 UDP 校验和是强制的）；
+- 地址族不一致返回 nil（不可能发出去）。
+
+**QUIC 嗅探接入**
+
+`targetOf` 在建 target 时若首包且 `wantSniff(fakeHost, src, dst, false)` 为真，用 `sniff.HostQUIC(payload)` 试解 SNI；命中且不在 `skip-domain` 里就把 target 标成 `byHost`，之后按域名拨（QUIC 的 SNI 也能吃 `DOMAIN-SUFFIX` 规则了）。
+
+**开关**
+
+```powershell
+# 默认就是真 Full-Cone；这一项只为排障留后路
+.\siphonge-core.exe -f cfg.yaml -tun -tun-udp-netstack
+```
+
+`Config.UDPNetstack` 为真时不建 NAT，UDP 回到 netstack 的对称语义。
+
+**单测**（`internal/tun/udp_nat_test.go`，7 个）
+
+| 用例 | 断言 |
+| --- | --- |
+| `TestParseUDPFrame` | v4 正常解析；TCP 包、分片（MF 置位）、截断包一律拒 |
+| `TestBuildUDPReply` | v4 头校验和自校验归零；v6 的 UDP 伪头部校验和正确；v4→v6 混搭返回 nil |
+| `TestUDPNatFullCone` | 同源端口先打 A，远端从 `9.9.9.9:443`（**另一个地址**）回包仍送到应用；再打 B 复用同一会话、`OpenUDP` 只调 1 次、NAT 表只有 1 条；B 的回包也送达 |
+| `TestUDPNatLeavesDNS` | `:53` 不进 NAT 表、不触发 `OpenUDP` |
+| `TestUDPNatDropsBadDest` | 224.0.0.251 / 239.255.255.250 / 169.254.x 全部丢弃并计入 `localDrop` |
+| `TestUDPNatFakeIPRewrite` | 远端真实地址（含换端口）回包时源 IP 还原成假 IP；无关地址不还原 |
+| `TestParseUDPSource` | `1.2.3.4:53`、`[2001:db8::1]:5` 正常；空串 / 无端口 / 只有方括号全部拒绝 |
+
+顺手修了 `tun_stack_test.go` 里 `buildIPv4UDP` 的旧 bug：UDP `Length` 字段原来是 `len(ip.Payload()) + len(payload)`（把整段剩余缓冲算进去了，虚高 8 字节），改成 `UDP头 + payload`。这个 helper 之前只被 QUIC 嗅探与 `:53` 分流两个用例用来喂包，gVisor 不校验所以一直没暴露。
+
+**Windows 实机（管理员 + `-tun-steal`，`MATCH,DIRECT`）**
+
+| 项 | 结果 |
+| --- | --- |
+| STUN 到 `74.125.250.129:19302`（走 TUN） | 上行 40B / 下行 32B，rtt 202ms，`XOR-MAPPED-ADDRESS` = `112.5.42.243:19539` |
+| 对照：同脚本不走 TUN | 映射 `112.5.42.243:14480`（不同映射端口 = 确实换了出口路径） |
+| 真实 P2P UDP（系统里的随机高端口流量） | `/connections` 里 50 条 `TUN-UDP`，目标含 `67.159.48.147` / `152.69.220.212` / `142.202.241.x` 等，上下行都有字节累积，`丢弃 udp=0` |
+
+**未做 / 已知边界**
+
+- 回包超过 MTU 直接丢并计 `udpTooBig`，不做 IP 分片（分片回包对 P2P 没意义，且要维护分片缓存）。
+- IPv6 带扩展头的 UDP 交回 netstack（要遍历扩展头，罕见路径不值得放进快路径）。
+- `-tun-udp-netstack` 只有命令行开关，没有 YAML 配置项（排障用，不适合进配置）。
+
+体积：core 18,231,296 → **18300416**；android-arm64 18,415,910 → **18415910**（同一份代码，链接后字节数恰好未变）。

@@ -2,6 +2,7 @@ package dnsx
 
 import (
 	"context"
+	"net"
 	"net/netip"
 	"sync"
 	"sync/atomic"
@@ -55,6 +56,13 @@ type Config struct {
 	Nameservers        []string
 	Fallback           []string
 	DefaultNameservers []string
+	// ProxyNameservers 对应 proxy-server-nameserver：只用于解析"代理服务器自己的域名"，
+	// 绝不能让这类解析再走代理（那就是自环）。空时 respect-rules 下退回 Nameservers。
+	ProxyNameservers []string
+	// RespectRules 为真时，到 nameserver / fallback / policy 上游的连接按 rules 拨
+	// （Deps.RuleDial），而不是一律直连。default-nameserver 永远直连：它是 bootstrap，
+	// 走规则会成环。
+	RespectRules bool
 	// Policy 保序：FromConfig 会按 pattern 长度从长到短排好，
 	// 这样 "+.a.example.com" 一定先于 "+.example.com" 命中。
 	Policy [][2]any // [pattern string, []string upstreams]
@@ -80,6 +88,9 @@ type Deps struct {
 	Tunnel func(ctx context.Context, dst netip.AddrPort) (Session, func(), error)
 	// CountryPrefixes 返回某个国家的 CIDR 列表（复用已加载的 geoip.dat，不再读 MMDB）。
 	CountryPrefixes func(code string) []netip.Prefix
+	// CountryPrefixesGen 返回 geoip 数据的代次：热重载换了 geoip.dat 之后 +1，
+	// 用来让前缀表缓存失效。不注入时按"永不变"处理（缓存一次到底）。
+	CountryPrefixesGen func() uint64
 	// GeoSiteMatch 匹配 geosite:xxx（复用 rule 包已加载的 geosite.dat）。
 	GeoSiteMatch func(site, domain string) bool
 	// RuleSetMatch 匹配 rule-set:tag（复用 rule-providers 的集合；集合会定时刷新，
@@ -90,7 +101,10 @@ type Deps struct {
 	RuleSetKnown func(tag string) bool
 	// Bootstrap 用纯 IP 的 default-nameserver 解析 DoH/DoT 主机名。
 	Bootstrap func(ctx context.Context, host string) ([]netip.Addr, error)
-	Logf      func(string, ...any)
+	// RuleDial 按 rules 把一条到 DNS 服务器的连接拨出去（respect-rules: true 时使用）。
+	// 未注入（nil）时即使 RespectRules 开了也只能直连，启动期会告警。
+	RuleDial func(ctx context.Context, network, addr string) (net.Conn, error)
+	Logf     func(string, ...any)
 }
 
 // Engine 是 DNS 解析引擎。零值不可用，必须 New。
@@ -101,6 +115,9 @@ type Engine struct {
 	prim []*upstream
 	fb   []*upstream
 	boot []*upstream // default-nameserver，只用于 bootstrap
+	// proxyPrim 是 proxy-server-nameserver：只用来解析代理服务器域名。
+	// 和 prim 完全隔离——把节点域名交给"走代理的 DNS"解析就是自环。
+	proxyPrim []*upstream
 
 	policy []policyRule
 	hosts  map[string][]netip.Addr
@@ -108,7 +125,7 @@ type Engine struct {
 	cache *dnsCache
 
 	geoMu  sync.Mutex
-	geoSet map[string]*prefixSet
+	geoSet map[string]geoCache
 
 	warnOnce sync.Once
 
@@ -133,10 +150,16 @@ func New(cfg Config, deps Deps) *Engine {
 	if cfg.DirectTimeout <= 0 {
 		cfg.DirectTimeout = 2 * time.Second
 	}
-	e := &Engine{cfg: cfg, deps: deps, cache: newCache(cfg.CacheMax), geoSet: make(map[string]*prefixSet)}
+	// respect-rules 关掉时把钩子摘掉：upstream 只按 RuleDial 是否为 nil 决定走不走规则，
+	// 免得"配置写 false、路由却注入了"这种半开状态。
+	if !cfg.RespectRules {
+		deps.RuleDial = nil
+	}
+	e := &Engine{cfg: cfg, deps: deps, cache: newCache(cfg.CacheMax), geoSet: make(map[string]geoCache)}
 	e.prim = e.buildUps(cfg.Nameservers)
 	e.fb = e.buildUps(cfg.Fallback)
 	e.boot = e.buildUps(cfg.DefaultNameservers)
+	e.proxyPrim = e.buildUps(cfg.ProxyNameservers)
 	// bootstrap 必须由引擎自己实现：它要用 boot 这组纯 IP 上游，
 	// 而外部注入的 Bootstrap 只在该字段为空时才作为替代（测试里会注入假实现）。
 	if e.deps.Bootstrap == nil {
@@ -588,21 +611,34 @@ func (e *Engine) polluted(q []byte, resp []byte) bool {
 	return false
 }
 
+// geoCache 是按国家缓存的前缀表，带数据代次：geoip.dat 热重载后 gen 变化即重建。
+type geoCache struct {
+	gen uint64
+	set *prefixSet
+}
+
 // inCountry 用上层注入的 CIDR 列表做判断：第一次查某国时建成按首字节分桶的前缀表，
 // 之后每条 IP 只扫一个桶（CN 约一万条前缀，分桶后单桶几十条），不重复解码 geoip.dat。
+//
+// gen 由 Deps.CountryPrefixesGen 提供：热重载换了 geoip.dat 之后旧前缀表直接作废，
+// 否则用户会看到"改了 geoip-code / 换了数据文件，污染判定还是老结果"。
 func (e *Engine) inCountry(code string, ip netip.Addr) bool {
 	if e.deps.CountryPrefixes == nil {
 		return false
 	}
 	ip = ip.Unmap()
+	var gen uint64
+	if e.deps.CountryPrefixesGen != nil {
+		gen = e.deps.CountryPrefixesGen()
+	}
 	e.geoMu.Lock()
-	set := e.geoSet[code]
-	if set == nil {
-		set = newPrefixSet(e.deps.CountryPrefixes(code))
-		e.geoSet[code] = set
+	ent, ok := e.geoSet[code]
+	if !ok || ent.gen != gen || ent.set == nil {
+		ent = geoCache{gen: gen, set: newPrefixSet(e.deps.CountryPrefixes(code))}
+		e.geoSet[code] = ent
 	}
 	e.geoMu.Unlock()
-	return set.Contains(ip)
+	return ent.set.Contains(ip)
 }
 
 // direct 用物理链路直连问原始目的地址（legacy 兜底）。

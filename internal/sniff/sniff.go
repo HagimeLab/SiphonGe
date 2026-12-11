@@ -80,7 +80,14 @@ func tlsServerName(b []byte) (string, bool) {
 		hsLen = len(hs)
 	}
 	hs = hs[:hsLen]
+	return clientHelloServerName(hs)
+}
 
+// clientHelloServerName 从 ClientHello 的消息体（version 起到 extensions 末）里取 SNI。
+//
+// 单独抽出来是因为 QUIC 的 CRYPTO 帧里是裸 TLS handshake 消息（没有 TLS record 层），
+// 走不到上面的 record 解析，但 ClientHello 本体完全一样。
+func clientHelloServerName(hs []byte) (string, bool) {
 	// version(2) + random(32)
 	if len(hs) < 34 || binary.BigEndian.Uint16(hs[0:2]) < minClientHelloVersion {
 		return "", false

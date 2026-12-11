@@ -64,6 +64,17 @@ func CompileWithGeo(rules []string, geo *GeoIP) *Engine {
 	return CompileWithSources(rules, geo, nil)
 }
 
+// CountryPrefixes 返回某个国家的全部 CIDR（给 dns fallback-filter.geoip 用）。
+//
+// 直接读当前引擎持有的 geoip.dat 索引，不做启动期快照：热重载换了新的 geoip.dat
+// 之后这里自然就是最新数据，也不会把整份 14MB 原文再拷一份给 DNS 引擎。
+func (e *Engine) CountryPrefixes(code string) []netip.Prefix {
+	if e == nil || e.geo == nil {
+		return nil
+	}
+	return e.geo.Prefixes(code)
+}
+
 // CompileWithSources 是完整版本：GEOIP 靠 geoip.dat，GEOSITE 靠 geosite.dat，
 // RULE-SET 靠 rule-providers，三者都通过 Sources 注入。
 //

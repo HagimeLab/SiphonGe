@@ -189,13 +189,15 @@ func buildIPv4UDP(src, dst netip.AddrPort, payload []byte) []byte {
 	ip.SetChecksum(^ip.CalculateChecksum())
 
 	u := header.UDP(ip.Payload())
+	// 注意：ip.Payload() 返回整段剩余缓冲，不能拿它的长度算 UDP Length
+	ulen := header.UDPMinimumSize + len(payload)
 	u.Encode(&header.UDPFields{
 		SrcPort: src.Port(),
 		DstPort: dst.Port(),
-		Length:  uint16(len(u) + len(payload)),
+		Length:  uint16(ulen),
 	})
 	copy(u.Payload(), payload)
-	xsum := header.PseudoHeaderChecksum(header.UDPProtocolNumber, ip.SourceAddress(), ip.DestinationAddress(), uint16(len(u)+len(payload)))
+	xsum := header.PseudoHeaderChecksum(header.UDPProtocolNumber, ip.SourceAddress(), ip.DestinationAddress(), uint16(ulen))
 	u.SetChecksum(^u.CalculateChecksum(xsum))
 	return b
 }
@@ -421,7 +423,7 @@ func TestSniffHostReadsSNIAndKeepsBytes(t *testing.T) {
 		server.Close()
 	}()
 
-	host, prefix := tn.sniffHost(client)
+	host, prefix, _ := tn.sniffHost(client)
 	if host != "sniff.example.com" {
 		t.Fatalf("嗅探出的域名 = %q，想要 sniff.example.com", host)
 	}
@@ -446,7 +448,7 @@ func TestSniffHostTimesOutQuietly(t *testing.T) {
 	tn := &Tun{cfg: Config{Sniffer: DefaultSniffConfig(), Logf: t.Logf}}
 
 	start := time.Now()
-	host, prefix := tn.sniffHost(client)
+	host, prefix, _ := tn.sniffHost(client)
 	if host != "" || prefix != nil {
 		t.Fatalf("没数据时不该有结果：host=%q prefix=%d", host, len(prefix))
 	}

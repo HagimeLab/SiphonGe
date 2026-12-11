@@ -95,7 +95,11 @@ type Config struct {
 	// 默认开：应用硬编码 223.5.5.5 / 8.8.8.8 时也能拿到 fake-ip 与域名规则；
 	// 关掉后 :53 只当普通流量，fake-ip 路径随之失效，一般只在排障时关。
 	DNSHijackOff bool
-	Logf         func(format string, a ...any)
+	// UDPNetstack 让 UDP 回退到 netstack 的 udp.Forwarder（默认 false = 真 Full-Cone）。
+	// netstack 那条路是"每个五元组一个已连接端点"的对称语义，P2P / WebRTC 打洞这类
+	// 场景收不到非对称回包，只作为排障开关保留（对应配置 tun.udp-full-cone: false）。
+	UDPNetstack bool
+	Logf        func(format string, a ...any)
 	// OnFatal 在"内核自己已经救不回来"的情况下被调用（目前是 TUN 网卡被系统删掉）。
 	// 上层据此退出进程并让守护进程（siphonge-svc）重建内核，而不是留一个假分流在跑。
 	OnFatal func(string)
@@ -195,12 +199,16 @@ type Tun struct {
 	udpDrop   int64
 	tcpDrop   int64
 	localDrop int64
-	dstMu     sync.Mutex
-	dstCount  map[string]int64
-	rstOut    int64 // 发往应用的 TCP RST 包数（诊断用）
-	perMu     sync.Mutex
-	perDst    map[string]int // 每个目的 IP 当前的 UDP 会话数（防单个 App 的 QUIC 重试吃满全表）
-	bufPool   sync.Pool
+	// udpTooBig：回包超过 MTU 被丢的次数（真 Full-Cone 路径自己组包，ip 分片不做）
+	udpTooBig int64
+	// nat 是真 Full-Cone 的 NAT 表（nil = 关闭，UDP 走 netstack 的 udp.Forwarder）
+	nat      *udpNat
+	dstMu    sync.Mutex
+	dstCount map[string]int64
+	rstOut   int64 // 发往应用的 TCP RST 包数（诊断用）
+	perMu    sync.Mutex
+	perDst   map[string]int // 每个目的 IP 当前的 UDP 会话数（防单个 App 的 QUIC 重试吃满全表）
+	bufPool  sync.Pool
 
 	// 累计上下行字节数（API /traffic 与运行态日志用）。
 	// 早先 TUN 侧把 Bidirectional 的两个返回值都丢了，/traffic 的 down 恒为 0。

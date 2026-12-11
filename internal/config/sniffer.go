@@ -17,14 +17,31 @@ type SnifferConfig struct {
 	// true（默认）= mihomo 默认行为；false = 域名只用于规则分流，拨号仍按原 dst IP。
 	OverrideDestination bool
 
-	// 只在对应的协议端口上嗅探。默认 TLS 443/8443、HTTP 80/8080。
+	// ForceDNSMapping：对已经有 DNS 映射域名的连接（fake-ip 反查 / redir-host）也强制嗅探，
+	// 并用嗅探结果覆盖映射域名。mihomo 同名开关，默认 false。
+	ForceDNSMapping bool
+	// ParsePureIP：对没有任何域名上下文的纯 IP 流量也嗅探。
+	// 本实现默认 true（历史行为就是"纯 IP 就嗅探"），显式写 false 才关。
+	ParsePureIP bool
+
+	// 只在对应的协议端口上嗅探。默认 TLS 443/8443、HTTP 80/8080、QUIC 443。
 	TLSPorts  []int
 	HTTPPorts []int
+	QUICPorts []int
+
+	// 协议级 override-destination：nil 表示沿用全局值（mihomo 的 sniff.<PROTO>.override-destination）。
+	TLSOverride  *bool
+	HTTPOverride *bool
+	QUICOverride *bool
 
 	// SkipDomain：命中就不嗅探（例如本就按 IP 分流的服务）。
 	// ForceDomain：命中就强制嗅探，忽略端口判断。
 	SkipDomain  []string
 	ForceDomain []string
+
+	// 来源 / 目标地址命中这些 CIDR 就跳过嗅探（mihomo 的 skip-src-address / skip-dst-address）。
+	SkipSrcAddress []string
+	SkipDstAddress []string
 }
 
 // Enabled 表示要不要在 TUN 侧做首包嗅探。
@@ -35,8 +52,10 @@ func defaultSniffer() SnifferConfig {
 	return SnifferConfig{
 		Enable:              true,
 		OverrideDestination: true,
+		ParsePureIP:         true,
 		TLSPorts:            []int{443, 8443},
 		HTTPPorts:           []int{80, 8080},
+		QUICPorts:           []int{443},
 	}
 }
 
@@ -52,16 +71,36 @@ func parseSniffer(raw map[string]any, st *ParseStats) SnifferConfig {
 	if v, ok := raw["override-destination"]; ok && v != nil {
 		s.OverrideDestination = boolean(raw, "override-destination")
 	}
+	if v, ok := raw["force-dns-mapping"]; ok && v != nil {
+		s.ForceDNSMapping = boolean(raw, "force-dns-mapping")
+	}
+	if v, ok := raw["parse-pure-ip"]; ok && v != nil {
+		s.ParsePureIP = boolean(raw, "parse-pure-ip")
+	}
 	s.SkipDomain = strList(raw["skip-domain"])
 	s.ForceDomain = strList(raw["force-domain"])
+	s.SkipSrcAddress = strList(raw["skip-src-address"])
+	s.SkipDstAddress = strList(raw["skip-dst-address"])
 
-	// sniff.TLS.ports / sniff.HTTP.ports：键名大小写在不同配置里不一致（TLS / tls）。
+	// sniff.TLS / HTTP / QUIC 三段：键名大小写在不同配置里不一致（TLS / tls）。
 	if sub, ok := raw["sniff"].(map[string]any); ok {
 		for k, v := range sub {
 			proto := strings.ToUpper(k)
 			m, ok := v.(map[string]any)
 			if !ok {
 				continue
+			}
+			// 协议级 override-destination：显式写了才覆盖全局。
+			if ov, has := m["override-destination"]; has && ov != nil {
+				b := boolean(m, "override-destination")
+				switch proto {
+				case "TLS":
+					s.TLSOverride = &b
+				case "HTTP":
+					s.HTTPOverride = &b
+				case "QUIC":
+					s.QUICOverride = &b
+				}
 			}
 			pv, has := m["ports"]
 			if !has {
@@ -79,9 +118,10 @@ func parseSniffer(raw map[string]any, st *ParseStats) SnifferConfig {
 				s.TLSPorts = ports
 			case "HTTP":
 				s.HTTPPorts = ports
+			case "QUIC":
+				s.QUICPorts = ports
 			default:
-				// QUIC 等其它协议在本内核里不做嗅探（UDP 侧靠 fake-ip 拿域名），
-				// 但配置里出现不能算错，静默收下。
+				// 其它协议（如 SSH 之类）本内核不做嗅探，配置里出现不算错，静默收下。
 			}
 		}
 	}

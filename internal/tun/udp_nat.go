@@ -1,0 +1,593 @@
+// 真 Full-Cone UDP：绕开 gVisor 的 udp.Forwarder，自己做包级 NAT。
+//
+// 为什么不能靠 netstack：udp.Forwarder 每次收到新五元组就 CreateEndpoint，建出的
+// gonet.UDPConn 是与 (src, dst) 绑死的已连接端点。远端从别的地址回包（P2P / WebRTC
+// STUN 打洞 / 某些游戏的会话迁移）时，netstack 找不到端点直接丢弃——这就是
+// "对称型 NAT"的行为，也是这类应用在 TUN 模式下不好使的根因。
+//
+// 这里的做法与 mihomo 的 NAT 模式一致：以"应用侧源端口 (srcIP, srcPort)"为键建一张
+// NAT 表，一条会话持有一条多目标 UDP 通道（outbound.UDPSession 本来就按包携带目标）。
+// 会话建立后，任何远端地址发回来的包都会按源端口交回应用——这就是全锥语义。
+//
+// 包路径：
+//
+//	设备 → parseUDPFrame → natSess.WriteTo(出站) → ReadFrom → buildUDPReply → 设备
+//
+// :53 仍然交给 netstack（TCP/UDP 劫持、fake-ip、缓存、single-flight 都在那条路上），
+// 只有非 DNS 的 UDP 走这里。
+package tun
+
+import (
+	"context"
+	"encoding/binary"
+	"net"
+	"net/netip"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/HagimeLab/SiphonGe/internal/sniff"
+)
+
+// ---------- 报文解析 / 构造（纯函数，便于单测） ----------
+
+// udpFrame 是一个从 TUN 读出的 UDP 报文。
+type udpFrame struct {
+	src     netip.AddrPort
+	dst     netip.AddrPort
+	payload []byte
+	v6      bool
+}
+
+const (
+	protoUDP = 17
+	// udpNatQueue 是单会话上行队列长度：QUIC 突发（握手 + 重传）几十个包，
+	// 队列太短会在拨号还没完成时丢包，太长则单个卡住的会话吃掉内存。
+	udpNatQueue = 64
+)
+
+// parseUDPFrame 解 IPv4/IPv6 的 UDP 报文。
+//
+// 分片包一律返回 false：重组要额外一张表与超时，而且 TUN 里 UDP 分片几乎只出现在
+// 极端 MTU 场景；交回 netstack（它能重组）比在这里半吊子实现更安全。
+func parseUDPFrame(b []byte) (udpFrame, bool) {
+	if len(b) < 28 {
+		return udpFrame{}, false
+	}
+	switch b[0] >> 4 {
+	case 4:
+		ihl := int(b[0]&0x0f) * 4
+		if ihl < 20 || len(b) < ihl+8 {
+			return udpFrame{}, false
+		}
+		if b[9] != protoUDP {
+			return udpFrame{}, false
+		}
+		frag := binary.BigEndian.Uint16(b[6:8])
+		if frag&0x3fff != 0 {
+			return udpFrame{}, false // MF 或 offset≠0：不接分片
+		}
+		ul := int(binary.BigEndian.Uint16(b[ihl+4 : ihl+6]))
+		if ul < 8 || ihl+ul > len(b) {
+			return udpFrame{}, false
+		}
+		src := netip.AddrFrom4([4]byte(b[12:16]))
+		dst := netip.AddrFrom4([4]byte(b[16:20]))
+		return udpFrame{
+			src:     netip.AddrPortFrom(src, binary.BigEndian.Uint16(b[ihl:ihl+2])),
+			dst:     netip.AddrPortFrom(dst, binary.BigEndian.Uint16(b[ihl+2:ihl+4])),
+			payload: b[ihl+8 : ihl+ul],
+		}, true
+
+	case 6:
+		// 只认"紧接 IPv6 基本头"的 UDP；带扩展头的交回 netstack。
+		if len(b) < 48 || b[6] != protoUDP {
+			return udpFrame{}, false
+		}
+		ul := int(binary.BigEndian.Uint16(b[44:46]))
+		if ul < 8 || 40+ul > len(b) {
+			return udpFrame{}, false
+		}
+		src, ok1 := netip.AddrFromSlice(b[8:24])
+		dst, ok2 := netip.AddrFromSlice(b[24:40])
+		if !ok1 || !ok2 {
+			return udpFrame{}, false
+		}
+		return udpFrame{
+			src:     netip.AddrPortFrom(src.Unmap(), binary.BigEndian.Uint16(b[40:42])),
+			dst:     netip.AddrPortFrom(dst.Unmap(), binary.BigEndian.Uint16(b[42:44])),
+			payload: b[48 : 40+ul],
+			v6:      true,
+		}, true
+	}
+	return udpFrame{}, false
+}
+
+// buildUDPReply 按"源 = 真实对端、目的 = 应用侧源地址"造一个回包。
+// 两者地址族不一致（远端 v4、应用 v6）时返回 nil——这种组合只能丢。
+func buildUDPReply(srcIP, dstIP netip.Addr, sport, dport uint16, payload []byte) []byte {
+	ul := 8 + len(payload)
+	if ul > 0xffff {
+		return nil
+	}
+	srcIP = srcIP.Unmap()
+	dstIP = dstIP.Unmap()
+	if srcIP.Is4() && dstIP.Is4() {
+		pkt := make([]byte, 20+ul)
+		pkt[0] = 0x45
+		binary.BigEndian.PutUint16(pkt[2:4], uint16(len(pkt)))
+		pkt[8] = 64 // TTL
+		pkt[9] = protoUDP
+		s4, d4 := srcIP.As4(), dstIP.As4()
+		copy(pkt[12:16], s4[:])
+		copy(pkt[16:20], d4[:])
+		binary.BigEndian.PutUint16(pkt[10:12], ipChecksum(pkt[:20]))
+		binary.BigEndian.PutUint16(pkt[20:22], sport)
+		binary.BigEndian.PutUint16(pkt[22:24], dport)
+		binary.BigEndian.PutUint16(pkt[24:26], uint16(ul))
+		copy(pkt[28:], payload)
+		// IPv4 的 UDP 校验和置 0 是合法的（表示不校验），省掉一次全包求和。
+		return pkt
+	}
+	if srcIP.Is6() && dstIP.Is6() {
+		pkt := make([]byte, 40+ul)
+		pkt[0] = 0x60
+		binary.BigEndian.PutUint16(pkt[4:6], uint16(ul))
+		pkt[6] = protoUDP
+		pkt[7] = 64 // hop limit
+		s16, d16 := srcIP.As16(), dstIP.As16()
+		copy(pkt[8:24], s16[:])
+		copy(pkt[24:40], d16[:])
+		binary.BigEndian.PutUint16(pkt[40:42], sport)
+		binary.BigEndian.PutUint16(pkt[42:44], dport)
+		binary.BigEndian.PutUint16(pkt[44:46], uint16(ul))
+		copy(pkt[48:], payload)
+		// IPv6 必须带校验和：伪头部 = src(16) + dst(16) + len(4) + 0(3) + next(1)
+		var ph [40]byte
+		copy(ph[0:16], s16[:])
+		copy(ph[16:32], d16[:])
+		binary.BigEndian.PutUint32(ph[32:36], uint32(ul))
+		ph[39] = protoUDP
+		sum := onesSum(ph[:], pkt[40:])
+		cs := ^sum
+		if cs == 0 {
+			cs = 0xffff
+		}
+		binary.BigEndian.PutUint16(pkt[46:48], cs)
+		return pkt
+	}
+	return nil
+}
+
+func ipChecksum(b []byte) uint16 { return ^onesSum(b) }
+
+// onesSum 是 RFC 1071 的反码和。
+func onesSum(parts ...[]byte) uint16 {
+	var sum uint32
+	for _, b := range parts {
+		n := len(b)
+		i := 0
+		for ; i+1 < n; i += 2 {
+			sum += uint32(b[i])<<8 | uint32(b[i+1])
+		}
+		if i < n {
+			sum += uint32(b[i]) << 8
+		}
+	}
+	for sum>>16 != 0 {
+		sum = (sum & 0xffff) + (sum >> 16)
+	}
+	return uint16(sum)
+}
+
+// ---------- NAT 表 ----------
+
+// natTarget 记录一个目标地址的"路由形态"：
+//   - fake：目标其实是 fake-ip 时，回包源地址要改回这个假 IP，应用才认；
+//   - host/byHost：拨号时用域名还是 IP（与 TCP 侧的 overlay 语义一致）。
+type natTarget struct {
+	fake   netip.Addr
+	host   string
+	byHost bool
+}
+
+type natItem struct {
+	dst     netip.AddrPort
+	payload []byte
+}
+
+type udpNat struct {
+	t  *Tun
+	mu sync.Mutex
+	m  map[netip.AddrPort]*natSess
+	n  atomic.Int64 // 当前会话数（便于统计/测试）
+}
+
+func newUDPNat(t *Tun) *udpNat {
+	return &udpNat{t: t, m: make(map[netip.AddrPort]*natSess, 256)}
+}
+
+// send 在读循环里被调用：找到（或建好）源端口对应的会话，把包塞进它的上行队列。
+// 必须非阻塞——这里卡住就是整个 TUN 收包卡住。
+func (n *udpNat) send(src, dst netip.AddrPort, payload []byte, v6 bool) {
+	n.mu.Lock()
+	s := n.m[src]
+	if s == nil {
+		if !n.t.acquireUDP() {
+			n.mu.Unlock()
+			return
+		}
+		s = &natSess{
+			n:       n,
+			src:     src,
+			v6:      v6,
+			ch:      make(chan natItem, udpNatQueue),
+			done:    make(chan struct{}),
+			targets: make(map[netip.AddrPort]*natTarget, 4),
+		}
+		s.last.Store(time.Now().UnixNano())
+		n.m[src] = s
+		n.n.Add(1)
+		n.mu.Unlock()
+		go s.run()
+	} else {
+		n.mu.Unlock()
+	}
+
+	// payload 指向读循环的复用缓冲，必须拷一份再入队。
+	p := append([]byte(nil), payload...)
+	select {
+	case s.ch <- natItem{dst: dst, payload: p}:
+	default:
+		atomic.AddInt64(&n.t.udpDrop, 1)
+	}
+}
+
+func (n *udpNat) remove(src netip.AddrPort, s *natSess) {
+	n.mu.Lock()
+	if n.m[src] == s {
+		delete(n.m, src)
+		n.n.Add(-1)
+	}
+	n.mu.Unlock()
+}
+
+// close 关闭全部会话（TUN 关闭时调用）。
+func (n *udpNat) close() {
+	n.mu.Lock()
+	list := make([]*natSess, 0, len(n.m))
+	for _, s := range n.m {
+		list = append(list, s)
+	}
+	n.mu.Unlock()
+	for _, s := range list {
+		s.stop()
+	}
+}
+
+// getAll 给测试与统计用。
+func (n *udpNat) getAll() map[netip.AddrPort]*natSess {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	out := make(map[netip.AddrPort]*natSess, len(n.m))
+	for k, v := range n.m {
+		out[k] = v
+	}
+	return out
+}
+
+// ---------- 会话 ----------
+
+type natSess struct {
+	n    *udpNat
+	src  netip.AddrPort
+	v6   bool
+	ch   chan natItem
+	done chan struct{}
+
+	stopOnce sync.Once
+	last     atomic.Int64
+
+	mu      sync.Mutex
+	targets map[netip.AddrPort]*natTarget
+	lastDst netip.AddrPort
+}
+
+func (s *natSess) stop() {
+	s.stopOnce.Do(func() { close(s.done) })
+}
+
+func (s *natSess) alive() bool {
+	select {
+	case <-s.done:
+		return false
+	default:
+		return true
+	}
+}
+
+// targetOf 取（必要时创建）某个目标的形态。
+//
+// 只有第一个目标能做 QUIC 嗅探：NAT 会话按源端口合并，后续目标没有"首包"的机会，
+// 它们的域名只能来自 fake-ip 反查（和 TCP 侧 hostOf 的语义一致）。
+func (s *natSess) targetOf(dst netip.AddrPort, first bool, payload []byte) *natTarget {
+	s.mu.Lock()
+	if t, ok := s.targets[dst]; ok {
+		s.mu.Unlock()
+		return t
+	}
+	s.mu.Unlock()
+
+	t := s.n.t
+	nt := &natTarget{}
+	// fake-ip 反查：这是最可靠的域名来源。
+	if h := t.hostOf(dst); h != "" {
+		nt.fake = dst.Addr()
+		nt.host = h
+		nt.byHost = true // 假 IP 拨不出去，必须按域名
+	}
+
+	fakeHost := nt.host
+	fromFake := fakeHost != ""
+	sn := t.sniffer()
+	if sn.wantSniff(fakeHost, s.src, dst, false) {
+		if r, ok := sniff.HostQUIC(payload); ok {
+			switch {
+			case sn.Skipped(r.Host):
+			case r.Host != "":
+				nt.host = r.Host
+				nt.byHost = fromFake || sn.Override("quic", r.Host)
+				if t.cfg.Verbose {
+					t.logf("[TUN] udp 嗅探 quic → %s", r.Host)
+				}
+			}
+		}
+	}
+
+	// 先占目标维度额度再入表：额度失败就不建目标，下次再来还会重新判。
+	if !t.perDstAcquire(dst.Addr()) {
+		atomic.AddInt64(&t.udpDrop, 1)
+		return nil
+	}
+
+	s.mu.Lock()
+	if old, ok := s.targets[dst]; ok { // 并发建了同一个目标，后者让位并退回额度
+		s.mu.Unlock()
+		t.perDstRelease(dst.Addr())
+		return old
+	}
+	s.targets[dst] = nt
+	s.mu.Unlock()
+	return nt
+}
+
+func (s *natSess) run() {
+	t := s.n.t
+	atomic.AddInt64(&t.udpLive, 1)
+	defer func() {
+		s.n.remove(s.src, s)
+		atomic.AddInt64(&t.udpLive, -1)
+		// 归还目标维度额度
+		s.mu.Lock()
+		addrs := make([]netip.Addr, 0, len(s.targets))
+		for dst := range s.targets {
+			addrs = append(addrs, dst.Addr())
+		}
+		s.mu.Unlock()
+		for _, a := range addrs {
+			t.perDstRelease(a)
+		}
+	}()
+
+	// 等第一个包：可能是排队进来的，也可能是空闲超时（会话空转）。
+	idle := t.cfg.Timeout
+	if idle <= 0 {
+		idle = 5 * time.Minute
+	}
+	var first natItem
+	select {
+	case first = <-s.ch:
+	case <-time.After(idle):
+		return
+	case <-s.done:
+		return
+	}
+
+	nt := s.targetOf(first.dst, true, first.payload)
+	if nt == nil {
+		return
+	}
+	s.mu.Lock()
+	s.lastDst = first.dst
+	s.mu.Unlock()
+
+	addr := t.targetOf(first.dst, nt.host, nt.byHost)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	sess, release, err := t.h.OpenUDP(ctx, s.src, first.dst, nt.host, nt.byHost)
+	if err != nil {
+		t.logf("[TUN] udp %s 打开失败: %v", addr, err)
+		return
+	}
+	defer release()
+	defer sess.Close()
+
+	var up, down int64
+	go s.readLoop(sess, &down)
+
+	// 第一次发送在队列里已经拿到，先补上（省一次等待）
+	if err := sess.WriteTo(first.payload, addr); err != nil {
+		return
+	}
+	up += int64(len(first.payload))
+
+	timer := time.NewTimer(idle)
+	defer timer.Stop()
+	for {
+		select {
+		case <-s.done:
+			atomic.AddInt64(&t.up, up)
+			atomic.AddInt64(&t.down, down)
+			return
+		case <-timer.C:
+			atomic.AddInt64(&t.up, up)
+			atomic.AddInt64(&t.down, down)
+			return
+		case it := <-s.ch:
+			s.mu.Lock()
+			s.lastDst = it.dst
+			s.mu.Unlock()
+			tt := s.targetOf(it.dst, false, it.payload)
+			if tt == nil {
+				continue
+			}
+			a := t.targetOf(it.dst, tt.host, tt.byHost)
+			if err := sess.WriteTo(it.payload, a); err != nil {
+				atomic.AddInt64(&t.up, up)
+				atomic.AddInt64(&t.down, down)
+				return
+			}
+			up += int64(len(it.payload))
+			s.last.Store(time.Now().UnixNano())
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(idle)
+		}
+	}
+}
+
+// readLoop 把远端回来的包写成 IP 报文塞回设备。
+//
+// 这里不做"五元组匹配"：只要这条会话还活着，任何远端发来的包都交给应用——
+// 这就是全锥 NAT。回包源地址若是 fake-ip 映射过的真实地址，改写回假 IP。
+func (s *natSess) readLoop(sess UDPSession, down *int64) {
+	t := s.n.t
+	buf := t.getBuf()
+	defer t.putBuf(buf)
+
+	idle := t.cfg.Timeout
+	if idle <= 0 {
+		idle = 5 * time.Minute
+	}
+	// 读超时比空闲超时略短：先让读循环发现"没人用了"，由它关门。
+	readIdle := idle/2 + time.Second
+
+	for {
+		_ = sess.SetReadDeadline(time.Now().Add(readIdle))
+		n, from, err := sess.ReadFrom(buf)
+		if err != nil {
+			// 超时：直接结束整条会话（单 goroutine 持有出口，避免两条路互相等）
+			if s.alive() {
+				s.stop()
+			}
+			return
+		}
+		if n <= 0 {
+			continue
+		}
+		srcIP, sport, ok := parseUDPSource(from)
+		if !ok {
+			// 出站没告诉我们来源：回给最近一次发送的目标（退化但可用）
+			s.mu.Lock()
+			srcIP, sport = s.lastDst.Addr(), s.lastDst.Port()
+			s.mu.Unlock()
+			if !srcIP.IsValid() {
+				continue
+			}
+		}
+		if !s.src.Addr().IsValid() {
+			continue
+		}
+		out := srcIP
+		if fake := s.fakeFor(srcIP, sport); fake.IsValid() {
+			out = fake
+		}
+		pkt := buildUDPReply(out, s.src.Addr(), sport, s.src.Port(), buf[:n])
+		if pkt == nil {
+			continue
+		}
+		if len(pkt) > t.cfg.MTU {
+			atomic.AddInt64(&t.udpTooBig, 1)
+			continue
+		}
+		dev := t.currentDev()
+		if dev == nil {
+			return
+		}
+		if _, werr := dev.Write([][]byte{pkt}, 0); werr != nil {
+			if !s.alive() {
+				return
+			}
+		}
+		*down += int64(n)
+		s.last.Store(time.Now().UnixNano())
+	}
+}
+
+// fakeFor 找这个真实地址对应的 fake-ip。
+func (s *natSess) fakeFor(ip netip.Addr, port uint16) netip.Addr {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if t, ok := s.targets[netip.AddrPortFrom(ip, port)]; ok && t.fake.IsValid() {
+		return t.fake
+	}
+	// 端口对不上（远端从别的端口回包）时按 IP 找——全锥语义下这是常态。
+	for dst, t := range s.targets {
+		if dst.Addr() == ip && t.fake.IsValid() {
+			return t.fake
+		}
+	}
+	return netip.Addr{}
+}
+
+// fastUDP 在读循环里分流一个包：返回 true 表示已处理（转走或按策略丢弃），
+// false 表示交回 netstack（非 UDP / 分片 / DNS 劫持 / NAT 关闭）。
+func (t *Tun) fastUDP(b []byte) bool {
+	n := t.nat
+	if n == nil {
+		return false
+	}
+	f, ok := parseUDPFrame(b)
+	if !ok {
+		return false
+	}
+	// :53 必须留给 netstack：DNS 劫持、fake-ip 合成、缓存、single-flight 都在那条路上。
+	if t.dnsHijacked(f.dst) {
+		return false
+	}
+	if badDest(f.dst.Addr()) || t.inSubnet(f.dst.Addr()) {
+		atomic.AddInt64(&t.localDrop, 1)
+		return true
+	}
+	n.send(f.src, f.dst, f.payload, f.v6)
+	return true
+}
+
+// parseUDPSource 解出站给的来源地址："1.2.3.4:53" 或 "[::1]:53"。
+func parseUDPSource(s string) (netip.Addr, uint16, bool) {
+	if s == "" {
+		return netip.Addr{}, 0, false
+	}
+	if ap, err := netip.ParseAddrPort(s); err == nil {
+		return ap.Addr().Unmap(), ap.Port(), true
+	}
+	host, portStr, err := net.SplitHostPort(s)
+	if err != nil {
+		return netip.Addr{}, 0, false
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return netip.Addr{}, 0, false
+	}
+	p, err := strconv.Atoi(portStr)
+	if err != nil || p < 0 || p > 65535 {
+		return netip.Addr{}, 0, false
+	}
+	return ip.Unmap(), uint16(p), true
+}

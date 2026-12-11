@@ -95,3 +95,47 @@ rules:
 		t.Fatalf("TLS 端口不对: %v", c.Sniffer.TLSPorts)
 	}
 }
+
+// mihomo 的几个补充字段：parse-pure-ip / force-dns-mapping / skip-src(dst)-address /
+// sniff.QUIC.ports / 协议级 override-destination。
+func TestParseSnifferExtraFields(t *testing.T) {
+	st := ParseStats{}
+	s := parseSniffer(map[string]any{
+		"force-dns-mapping": true,
+		"parse-pure-ip":     false,
+		"skip-src-address":  []any{"192.168.0.0/16", "10.0.0.0/8"},
+		"skip-dst-address":  "127.0.0.0/8",
+		"sniff": map[string]any{
+			"TLS":  map[string]any{"ports": []any{443}, "override-destination": false},
+			"HTTP": map[string]any{"override-destination": true},
+			"QUIC": map[string]any{"ports": []any{443, 8443}},
+		},
+	}, &st)
+
+	if !s.ForceDNSMapping {
+		t.Fatal("force-dns-mapping 应为 true")
+	}
+	if s.ParsePureIP {
+		t.Fatal("parse-pure-ip: false 应生效")
+	}
+	if len(s.SkipSrcAddress) != 2 || len(s.SkipDstAddress) != 1 {
+		t.Fatalf("skip 地址列表不对: src=%v dst=%v", s.SkipSrcAddress, s.SkipDstAddress)
+	}
+	if !reflect.DeepEqual(s.QUICPorts, []int{443, 8443}) {
+		t.Fatalf("QUIC 端口不对: %v", s.QUICPorts)
+	}
+	if s.TLSOverride == nil || *s.TLSOverride {
+		t.Fatalf("sniff.TLS.override-destination 应为 false，实际 %v", s.TLSOverride)
+	}
+	if s.HTTPOverride == nil || !*s.HTTPOverride {
+		t.Fatalf("sniff.HTTP.override-destination 应为 true，实际 %v", s.HTTPOverride)
+	}
+	if s.QUICOverride != nil {
+		t.Fatal("没写 QUIC.override-destination 时应为 nil（沿用全局）")
+	}
+	// 默认值：parse-pure-ip 开、QUIC 默认 443
+	d := parseSniffer(map[string]any{}, &st)
+	if !d.ParsePureIP || !reflect.DeepEqual(d.QUICPorts, []int{443}) {
+		t.Fatalf("默认值不对: parsePureIP=%v quic=%v", d.ParsePureIP, d.QUICPorts)
+	}
+}

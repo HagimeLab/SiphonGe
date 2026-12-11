@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"log"
+	"net"
 	"net/netip"
 	"strings"
 	"sync"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/HagimeLab/SiphonGe/internal/config"
 	"github.com/HagimeLab/SiphonGe/internal/dnsx"
+	"github.com/HagimeLab/SiphonGe/internal/netx"
 	"github.com/HagimeLab/SiphonGe/internal/tun"
 )
 
@@ -63,6 +65,13 @@ func (h *dnsReloader) Rebuild(c *config.Config) {
 	old := h.cur.Swap(e)
 	f := append([]string(nil), filter...)
 	h.filter.Store(&f)
+	// proxy-server-nameserver 变化也要跟着切：配了就用新引擎解析代理服务器域名，
+	// 取消配置就退回各平台默认（系统 DNS / SetDNSServer）。
+	if len(c.DNSOpts.ProxyServerNameserver) > 0 {
+		netx.SetResolverDial(h.ProxyResolverDial)
+	} else {
+		netx.SetResolverDial(nil)
+	}
 	for _, w := range warns {
 		log.Printf("[DNS 热重载] 告警: %s", w)
 	}
@@ -105,6 +114,16 @@ func (h *dnsReloader) Resolve(ctx context.Context, q []byte, dst netip.AddrPort)
 		return nil, dnsx.SourceFail
 	}
 	return e.Resolve(ctx, q, dst)
+}
+
+// ProxyResolverDial 给 netx.SetResolverDial 用：解析代理服务器域名（proxy-server-nameserver）。
+// 每次现取当前引擎：热重载改了 proxy-server-nameserver 立刻生效。
+func (h *dnsReloader) ProxyResolverDial(ctx context.Context, network, address string) (net.Conn, error) {
+	e := h.cur.Load()
+	if e == nil {
+		return nil, errNoDNS
+	}
+	return e.ProxyResolverDial(ctx, network, address)
 }
 
 // Query / FlushCache / CacheLen 满足 api.DNSQuerier。
@@ -197,14 +216,36 @@ func (d *dnsListen) Close() {
 func sniffCfgFrom(c *config.Config, fallbackOn bool) tun.SniffConfig {
 	if c != nil && c.HasSniffer {
 		s := c.Sniffer
-		return tun.SniffConfig{
+		out := tun.SniffConfig{
 			Enable:              s.Enable,
 			OverrideDestination: s.OverrideDestination,
+			ForceDNSMapping:     s.ForceDNSMapping,
+			ParsePureIP:         s.ParsePureIP,
 			TLSPorts:            s.TLSPorts,
 			HTTPPorts:           s.HTTPPorts,
+			QUICPorts:           s.QUICPorts,
+			TLSOverride:         s.TLSOverride,
+			HTTPOverride:        s.HTTPOverride,
+			QUICOverride:        s.QUICOverride,
 			SkipDomain:          s.SkipDomain,
 			ForceDomain:         s.ForceDomain,
 		}
+		// CIDR 在这里编译一次：这段在每条连接的首包路径上跑，不能每次现解析字符串。
+		for _, item := range s.SkipSrcAddress {
+			if p, err := netip.ParsePrefix(strings.TrimSpace(item)); err == nil {
+				out.SkipSrcPrefixes = append(out.SkipSrcPrefixes, p)
+			} else {
+				log.Printf("[sniffer] skip-src-address 里的 %q 不是 CIDR，已忽略", item)
+			}
+		}
+		for _, item := range s.SkipDstAddress {
+			if p, err := netip.ParsePrefix(strings.TrimSpace(item)); err == nil {
+				out.SkipDstPrefixes = append(out.SkipDstPrefixes, p)
+			} else {
+				log.Printf("[sniffer] skip-dst-address 里的 %q 不是 CIDR，已忽略", item)
+			}
+		}
+		return out
 	}
 	d := tun.DefaultSniffConfig()
 	d.Enable = fallbackOn

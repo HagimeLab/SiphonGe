@@ -65,6 +65,10 @@ func newTun(cfg Config, h Handler, dev device) *Tun {
 		t.fake = newFakePool(pfx)
 		cfg.Logf("[TUN] fake-ip 已启用：%s（域名规则在 TUN 路径上生效）", pfx)
 	}
+	// 真 Full-Cone：非 DNS 的 UDP 走包级 NAT（见 udp_nat.go）。
+	if !cfg.UDPNetstack {
+		t.nat = newUDPNat(t)
+	}
 	return t
 }
 
@@ -275,6 +279,13 @@ func (t *Tun) startReadLoop(dev device, gen uint64) chan struct{} {
 					proto = header.IPv6ProtocolNumber
 				default:
 					continue
+				}
+				// 非 DNS 的 UDP 走包级 NAT（真 Full-Cone）：不经过 netstack 的五元组端点，
+				// 这样远端从任意地址回包都能交回应用。:53 仍交给 netstack（劫持/缓存/fake-ip）。
+				if proto == header.IPv4ProtocolNumber || proto == header.IPv6ProtocolNumber {
+					if t.fastUDP(bufs[i][:sz]) {
+						continue
+					}
 				}
 				bp := pktPool.Get().(*[]byte)
 				data := (*bp)[:sz]
@@ -539,21 +550,28 @@ func (t *Tun) handleTCP(r *tcp.ForwarderRequest, dst netip.AddrPort) {
 	local := gonet.NewTCPConn(&wq, ep)
 	_ = local.SetDeadline(time.Time{})
 
-	// 嗅探：只有"没有域名上下文"才值得读首包。
-	// 走 fake-ip 时 hostOf 已经反查出了域名，再读一遍纯属浪费 200ms。
+	// 嗅探：mihomo 的四个开关都在 SniffConfig.wantSniff 里判——
+	// 端口 / skip-src-address / skip-dst-address / force-dns-mapping / parse-pure-ip。
 	// fromFake 的域名必须按域名拨（dst 是合成地址，拨不出去）；
 	// 只有嗅探出来的域名才受 override-destination / force-domain / skip-domain 支配。
 	var prefix []byte
 	sn := t.sniffer()
 	fromFake := host != ""
-	if sn.wantSniff(host, dst.Port()) {
-		host, prefix = t.sniffHost(local)
-		// skip-domain：读都读了，但域名不参与选路与拨号（这类服务通常靠 IP 更准）
-		if sn.Skipped(host) {
-			host = ""
+	proto := ""
+	if sn.wantSniff(host, src, dst, true) {
+		var sniffed string
+		sniffed, prefix, proto = t.sniffHost(local)
+		switch {
+		case sniffed == "":
+			// 没认出来：保留 fake-ip 反查到的域名（如果有）
+		case sn.Skipped(sniffed):
+			// skip-domain：读都读了，但域名不参与选路与拨号（这类服务通常靠 IP 更准）。
+			// fake-ip 场景不能把 host 清掉——那个"IP"拨不出去。
+		default:
+			host = sniffed
 		}
 	}
-	byHost := host != "" && (fromFake || sn.Override(host))
+	byHost := host != "" && (fromFake || sn.Override(proto, host))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
@@ -582,9 +600,9 @@ func (t *Tun) handleTCP(r *tcp.ForwarderRequest, dst netip.AddrPort) {
 	atomic.AddInt64(&t.down, down)
 }
 
-// sniffHost 从客户端首包里嗅探域名，返回（域名, 已读字节）。
-// 认不出来时域名留空、字节照样返回，由调用方原样回放。
-func (t *Tun) sniffHost(c net.Conn) (string, []byte) {
+// sniffHost 从客户端首包里嗅探域名，返回（域名, 已读字节, 协议）。
+// 认不出来时域名与协议留空、字节照样返回，由调用方原样回放。
+func (t *Tun) sniffHost(c net.Conn) (string, []byte, string) {
 	buf := sniffBufPool.Get().(*[]byte)
 	defer sniffBufPool.Put(buf)
 
@@ -595,17 +613,17 @@ func (t *Tun) sniffHost(c net.Conn) (string, []byte) {
 		if t.cfg.Verbose {
 			t.logf("[TUN] 嗅探没读到首包: n=%d err=%v", n, err)
 		}
-		return "", nil
+		return "", nil, ""
 	}
 	prefix := append([]byte(nil), (*buf)[:n]...)
 	res, ok := sniff.Host(prefix)
 	if !ok {
-		return "", prefix
+		return "", prefix, ""
 	}
 	if t.cfg.Verbose {
 		t.logf("[TUN] 嗅探 %s → %s", res.Proto, res.Host)
 	}
-	return res.Host, prefix
+	return res.Host, prefix, res.Proto
 }
 
 // prefixConn 让"已经被嗅探读掉的首包"先于后续字节被读到。

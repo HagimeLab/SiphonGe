@@ -79,6 +79,10 @@ func (t *Tun) Close() error {
 	t.once.Do(func() {
 		t.closing.Store(true)
 		close(t.done)
+		// NAT 会话先关：读循环还在往设备写包，fd 关掉之后再写会打一堆错误。
+		if t.nat != nil {
+			t.nat.close()
+		}
 		if t.st != nil {
 			t.st.Close()
 			t.st = nil

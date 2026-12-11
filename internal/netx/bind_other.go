@@ -16,7 +16,21 @@ func BindToInterface(int) {}
 
 func BoundInterface() int { return 0 }
 
-func Dialer(timeout time.Duration) net.Dialer { return net.Dialer{Timeout: timeout} }
+func Dialer(timeout time.Duration) net.Dialer {
+	return net.Dialer{
+		Timeout: timeout,
+		Resolver: &net.Resolver{
+			PreferGo: true,
+			Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+				if f := resolverDial(); f != nil {
+					return f(ctx, network, address)
+				}
+				d := net.Dialer{Timeout: 5 * time.Second}
+				return d.DialContext(ctx, network, address)
+			},
+		},
+	}
+}
 
 func ListenUDP() (*net.UDPConn, error) {
 	return net.ListenUDP("udp", nil)

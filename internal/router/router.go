@@ -14,6 +14,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"runtime"
 	"strings"
 	"sync"
@@ -347,6 +348,10 @@ type Router struct {
 	reloadMu sync.Mutex // 串行化重载，避免两份新配置互相覆盖
 
 	geoPath string // geoip.dat 路径；热重载时按需重新解析，不在内存里常驻 14MB 原始数据
+	// geoGen 是 geoip 数据代次：每次热重载重新读 geoip.dat 就 +1。
+	// dnsx 的 fallback-filter.geoip 按 code 缓存前缀表，靠它判断"要不要重建"，
+	// 否则换了 geoip.dat 之后污染判定会一直用旧数据。
+	geoGen atomic.Uint64
 
 	// prov 负责把 proxy-providers 拉到的节点注入每份新配置。
 	// 用接口而不是直接依赖 provider 包，避免 router ↔ provider 的循环。
@@ -830,9 +835,30 @@ func (r *Router) Reload(c *config.Config, eng *rule.Engine, force bool) error {
 	if old != nil {
 		old.retire() // 旧循环随之退出
 	}
+	// 新快照带着新编译的 geoip 索引：代次 +1，让 dnsx 按国家缓存的前缀表失效重建。
+	r.geoGen.Add(1)
 	r.startHealth(ns)
 	return nil
 }
+
+// CountryPrefixes 从当前快照的规则引擎取某国 CIDR（dns fallback-filter.geoip 用）。
+//
+// 不做启动期快照的意义：热重载换了 geoip.dat 之后，这里跟着新引擎走；
+// 也支持任意国家代码（启动快照那版只认 CN，换 geoip-code 会静默失效）。
+func (r *Router) CountryPrefixes(code string) []netip.Prefix {
+	s := r.acquire()
+	if s == nil {
+		return nil
+	}
+	defer s.Release()
+	if s.engine == nil {
+		return nil
+	}
+	return s.engine.CountryPrefixes(code)
+}
+
+// GeoGen 返回 geoip 数据代次（每次热重载 +1）。
+func (r *Router) GeoGen() uint64 { return r.geoGen.Load() }
 
 // SetGeoPath 记录 geoip.dat 路径（可为空）。热重载时按需重解析，避免常驻 14MB 原始字节。
 func (r *Router) SetGeoPath(p string) { r.geoPath = p }

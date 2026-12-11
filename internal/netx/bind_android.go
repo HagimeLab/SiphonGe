@@ -86,6 +86,9 @@ func Dialer(timeout time.Duration) net.Dialer {
 		Resolver: &net.Resolver{
 			PreferGo: true,
 			Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				if f := resolverDial(); f != nil {
+					return f(ctx, network, "")
+				}
 				dnsMu.RLock()
 				srv := dnsSrv
 				dnsMu.RUnlock()

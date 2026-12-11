@@ -57,6 +57,7 @@ func main() {
 	tunFakeRange := flag.String("tun-fakeip-range", "198.19.0.0/16", "fake-ip 网段（不能与 -tun-ip 重叠）")
 	tunSniff := flag.Bool("tun-sniff", true, "从首包嗅探 TLS SNI / HTTP Host（IP 直连时也能命中域名规则）")
 	tunDNSHijack := flag.Bool("tun-dns-hijack", true, "劫持 :53（UDP 与 TCP），让 fake-ip 与域名规则覆盖硬编码 DNS 的应用")
+	tunUDPNetstack := flag.Bool("tun-udp-netstack", false, "UDP 回退到 netstack 的对称语义（默认走真 Full-Cone 包级 NAT，P2P/WebRTC 打洞需要它）")
 	mixedPort := flag.Int("mixed", 0, "覆盖混合入站端口")
 	apiAddr := flag.String("api", "", "覆盖 external-controller 监听地址")
 	secret := flag.String("secret", "", "覆盖 API secret")
@@ -163,14 +164,16 @@ func main() {
 	compileMS := time.Since(t1).Milliseconds() // fallback-filter.geoip 要判断"答案 IP 是不是 CN"。这里只把需要的那一国前缀取出来
 	// （CN 约一万条，约 0.5MB），随后 geoip.dat 的 14MB 原文照旧释放——
 	// 让 dnsx 自己再加载一份 MMDB 会白白多占十几 MB，违背这个项目的内存定位。
-	var geoCN []netip.Prefix
+	// fallback-filter.geoip 需要判断"答案 IP 是不是 CN"。这里只打一行启动日志说明规模，
+	// 真正的 CIDR 由 dnsx 在第一次判定时按国家代码从当前规则引擎现取——
+	// 不做启动快照：换了 geoip.dat / 改了 geoip-code 之后热重载就能生效，
+	// 也支持 CN 以外的国家代码（快照那版只认 CN，换 code 会静默失效）。
 	if cfg.DNSOpts.Enabled() && cfg.DNSOpts.FallbackFilter.GeoIP && geo != nil {
 		code := cfg.DNSOpts.FallbackFilter.GeoIPCode
 		if code == "" {
 			code = "CN"
 		}
-		geoCN = geo.Prefixes(code)
-		log.Printf("[DNS] fallback-filter.geoip：已取 %s 的 %d 条 CIDR（geoip.dat 随即释放）", code, len(geoCN))
+		log.Printf("[DNS] fallback-filter.geoip：%s 有 %d 条 CIDR（按需取值，热重载后自动跟随新数据）", code, len(geo.Prefixes(code)))
 	}
 	geo = nil // 原始数据只在编译期用，之后交给 GC
 	runtime.GC()
@@ -241,17 +244,15 @@ func main() {
 			}
 			return s, rel, nil
 		},
-		Logf: log.Printf,
+		// respect-rules：到 DNS 服务器的连接按 rules 拨（可能走代理），
+		// 未开启时引擎会把这个钩子摘掉，行为与历史一致（绑物理网卡直连）。
+		RuleDial: r.DialByRules,
+		Logf:     log.Printf,
 	}
-	if len(geoCN) > 0 {
-		prefixes := geoCN
-		dnsDeps.CountryPrefixes = func(code string) []netip.Prefix {
-			if strings.EqualFold(code, "CN") {
-				return prefixes
-			}
-			return nil
-		}
-	}
+	// fallback-filter.geoip 的国家前缀从当前规则引擎现取：任意 code、热重载自动跟新。
+	// geoip.dat 没加载时 CountryPrefixes 返回 nil，fromconfig 已经就此告警过一次。
+	dnsDeps.CountryPrefixes = r.CountryPrefixes
+	dnsDeps.CountryPrefixesGen = r.GeoGen
 	// nameserver-policy 里的 geosite: 前缀：复用已加载的 geosite.dat，不另读一份。
 	// 没有 geosite.dat 时不注入，引擎会把这类 policy 当"跳过"处理并打日志。
 	if ps, ok := src.(*provider.Sources); ok {
@@ -285,6 +286,15 @@ func main() {
 	// 代理出站仍然传 host:port 给落地机解析（见 netx.Lookup 的注释）。
 	netx.SetLookup(dnsEng.LookupIP)
 
+	// proxy-server-nameserver：解析代理服务器自身域名（trojan/ss 的 server:）的专用上游。
+	// 配了就接管 net.Dialer 的解析连接——否则 respect-rules 一开，
+	// "解析节点域名 → 走代理 → 代理要先连节点"就是死循环。
+	if len(cfg.DNSOpts.ProxyServerNameserver) > 0 {
+		netx.SetResolverDial(dnsEng.ProxyResolverDial)
+		log.Printf("[DNS] proxy-server-nameserver 已接管代理服务器域名解析（%d 个上游）",
+			len(cfg.DNSOpts.ProxyServerNameserver))
+	}
+
 	// dns.listen：独立 UDP/TCP DNS 服务（mihomo 的 dns.listen）。
 	// 没配就不起——TUN 内联 :53 与 /dns/query 已经够用。
 	dnsLn := &dnsListen{}
@@ -295,7 +305,7 @@ func main() {
 		Engine: dnsEng, FakeIPFilter: cfg.DNSOpts.FakeIPFilter, FakeIPFilterFn: dnsEng.FakeIPFilter,
 		Name: *tunName, MTU: *tunMTU, Addr: *tunAddr, DNS: *tunDNS,
 		IPv6: *tunV6, Timeout: 5 * time.Minute, Verbose: *tunVerbose,
-		MaxUDP: *tunMaxUDP, MaxUDPPer: *tunMaxUDPPer, MaxTCP: *tunMaxTCP, DNSBypass: *tunDNSBypass, FakeIP: *tunFakeIP, FakeIPRange: *tunFakeRange, Steal: *tunSteal, Sniffer: sniffInit, SnifferFn: sniffFn, DNSHijackOff: !*tunDNSHijack,
+		MaxUDP: *tunMaxUDP, MaxUDPPer: *tunMaxUDPPer, MaxTCP: *tunMaxTCP, DNSBypass: *tunDNSBypass, FakeIP: *tunFakeIP, FakeIPRange: *tunFakeRange, Steal: *tunSteal, Sniffer: sniffInit, SnifferFn: sniffFn, DNSHijackOff: !*tunDNSHijack, UDPNetstack: *tunUDPNetstack,
 	}
 	// TUN 网卡被系统删掉（睡眠唤醒/驱动重置）时，内核已经救不回来：
 	// 退出进程让守护进程重建，而不是留一个"路由指向不存在的隧道"的假分流在跑。

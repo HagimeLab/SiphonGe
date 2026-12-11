@@ -133,15 +133,28 @@ func (u *upstream) exchange(ctx context.Context, q []byte, dst netip.AddrPort, d
 	case "udp":
 		return u.exchangeUDP(ctx, q)
 	case "tcp":
-		return u.exchangeStream(ctx, q, false)
+		return u.exchangeStream(ctx, q, false, d)
 	case "tls":
-		return u.exchangeStream(ctx, q, true)
+		return u.exchangeStream(ctx, q, true, d)
 	case "https":
 		return u.exchangeHTTPS(ctx, q)
 	case "tunnel":
 		return u.exchangeTunnel(ctx, q, dst, d)
 	}
 	return nil
+}
+
+// dialUpstream 是"到 DNS 服务器"的 TCP 拨号。
+//
+// respect-rules 打开时（d.RuleDial 非空）交给路由按 rules 拨：DNS 服务器域名能命中
+// DOMAIN 规则走代理，避免本地 DNS 直连被投毒。否则绑物理网卡直连——这条路径绝不
+// 能走系统解析器/SOCKS 入站，否则"解析要解析"直接成环。
+func dialUpstream(ctx context.Context, d *Deps, network, addr string) (net.Conn, error) {
+	if d != nil && d.RuleDial != nil {
+		return d.RuleDial(ctx, network, addr)
+	}
+	nd := netx.Dialer(upstreamTimeout)
+	return nd.DialContext(ctx, network, addr)
 }
 
 func (u *upstream) exchangeUDP(ctx context.Context, q []byte) []byte {
@@ -170,10 +183,10 @@ func (u *upstream) exchangeUDP(ctx context.Context, q []byte) []byte {
 // exchangeStream 处理 tcp:// 与 tls://：同一套 2 字节长度前缀帧。
 // 连接从池里借，成功归还、失败丢弃。不做单连接多路复用——那需要自己做 TxID 队列，
 // 一旦某条查询慢，整条连接上的其它查询都会被拖住。
-func (u *upstream) exchangeStream(ctx context.Context, q []byte, withTLS bool) []byte {
+func (u *upstream) exchangeStream(ctx context.Context, q []byte, withTLS bool, d *Deps) []byte {
 	conn := u.borrow()
 	if conn == nil {
-		c, err := u.dialStream(ctx, withTLS)
+		c, err := u.dialStream(ctx, withTLS, d)
 		if err != nil {
 			return nil
 		}
@@ -215,10 +228,14 @@ func (u *upstream) exchangeStream(ctx context.Context, q []byte, withTLS bool) [
 	return resp
 }
 
-func (u *upstream) dialStream(ctx context.Context, withTLS bool) (net.Conn, error) {
-	d := netx.Dialer(upstreamTimeout)
-	addr := netip.AddrPortFrom(u.addrs[0], uint16(u.spec.Port)).String()
-	c, err := d.DialContext(ctx, "tcp", addr)
+func (u *upstream) dialStream(ctx context.Context, withTLS bool, d *Deps) (net.Conn, error) {
+	target := netip.AddrPortFrom(u.addrs[0], uint16(u.spec.Port)).String()
+	// respect-rules：目标用域名交给 rules 匹配、由落地机解析；
+	// 直连时用 bootstrap 出来的 IP，避免再走一次系统解析。
+	if d != nil && d.RuleDial != nil && u.spec.Host != "" {
+		target = net.JoinHostPort(u.spec.Host, strconv.Itoa(u.spec.Port))
+	}
+	c, err := dialUpstream(ctx, d, "tcp", target)
 	if err != nil {
 		return nil, err
 	}
@@ -385,7 +402,7 @@ func (u *upstream) ready(ctx context.Context, d *Deps) bool {
 	if ip, err := netip.ParseAddr(u.spec.Host); err == nil {
 		u.addrs = []netip.Addr{ip}
 		if u.spec.Scheme == "https" {
-			u.http = u.newHTTPClient()
+			u.http = u.newHTTPClient(d)
 		}
 		return true
 	}
@@ -406,20 +423,25 @@ func (u *upstream) ready(ctx context.Context, d *Deps) bool {
 	}
 	u.addrs = addrs
 	if u.spec.Scheme == "https" {
-		u.http = u.newHTTPClient()
+		u.http = u.newHTTPClient(d)
 	}
 	return true
 }
 
-func (u *upstream) newHTTPClient() *http.Client {
+func (u *upstream) newHTTPClient(d *Deps) *http.Client {
 	tr := &http.Transport{
 		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
 			u.mu.Lock()
 			addr := u.addrs[u.rr%len(u.addrs)]
 			u.rr++
 			u.mu.Unlock()
-			d := netx.Dialer(upstreamTimeout)
-			return d.DialContext(ctx, "tcp", netip.AddrPortFrom(addr, uint16(u.spec.Port)).String())
+			// respect-rules 时 URL 的域名直接交给 rules（落地机解析）；
+			// 否则拨 bootstrap 出来的 IP，TLS SNI / Host 头仍是域名。
+			target := netip.AddrPortFrom(addr, uint16(u.spec.Port)).String()
+			if d != nil && d.RuleDial != nil {
+				target = net.JoinHostPort(u.spec.Host, strconv.Itoa(u.spec.Port))
+			}
+			return dialUpstream(ctx, d, "tcp", target)
 		},
 		TLSHandshakeTimeout:   5 * time.Second,
 		TLSClientConfig:       &tls.Config{RootCAs: testRootCAs},

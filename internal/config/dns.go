@@ -27,7 +27,13 @@ type DNSConfig struct {
 	ProxyServerNameserver []string
 	Fallback              []string
 
-	FallbackFilter FallbackFilterConfig
+	// RespectRules：nameserver / fallback / nameserver-policy 里到 DNS 服务器的连接
+	// 是否按 rules 匹配（走代理或直连）。false 时一律直连（绑物理网卡），与历史行为一致。
+	// mihomo 要求开启时 proxy-server-nameserver 非空，否则解析代理服务器域名会绕回
+	// 自己的 DNS 成环——这里降级成告警而不是拒绝加载。
+	RespectRules bool
+
+	FallbackFilter   FallbackFilterConfig
 	NameserverPolicy map[string][]string
 	Hosts            map[string][]string
 	CacheMax         int
@@ -57,17 +63,18 @@ func parseDNSConfig(raw map[string]any, st *ParseStats) DNSConfig {
 		return DNSConfig{}
 	}
 	d := DNSConfig{
-		Enable:           true,
-		Listen:           str(raw, "listen"),
-		IPv6:             boolean(raw, "ipv6"),
-		EnhancedMode:     strings.ToLower(str(raw, "enhanced-mode")),
-		FakeIPRange:      str(raw, "fake-ip-range"),
-		FakeIPFilter:     strList(raw["fake-ip-filter"]),
-		DefaultNameserver: strList(raw["default-nameserver"]),
-		Nameserver:       strList(raw["nameserver"]),
+		Enable:                true,
+		Listen:                str(raw, "listen"),
+		IPv6:                  boolean(raw, "ipv6"),
+		EnhancedMode:          strings.ToLower(str(raw, "enhanced-mode")),
+		FakeIPRange:           str(raw, "fake-ip-range"),
+		FakeIPFilter:          strList(raw["fake-ip-filter"]),
+		DefaultNameserver:     strList(raw["default-nameserver"]),
+		Nameserver:            strList(raw["nameserver"]),
 		ProxyServerNameserver: strList(raw["proxy-server-nameserver"]),
-		Fallback:         strList(raw["fallback"]),
-		CacheMax:         num(raw, "cache-max"),
+		Fallback:              strList(raw["fallback"]),
+		CacheMax:              num(raw, "cache-max"),
+		RespectRules:          boolean(raw, "respect-rules"),
 	}
 	if _, ok := raw["enable"]; ok {
 		d.Enable = boolean(raw, "enable")

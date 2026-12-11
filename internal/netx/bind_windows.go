@@ -140,6 +140,10 @@ func Dialer(timeout time.Duration) net.Dialer {
 		Resolver: &net.Resolver{
 			PreferGo: true,
 			Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+				if f := resolverDial(); f != nil {
+					// proxy-server-nameserver：解析代理服务器域名专用（不参与 rules）
+					return f(ctx, network, address)
+				}
 				if dnsTrace {
 					println("[DNS TRACE] 出站解析 →", network, address)
 				}

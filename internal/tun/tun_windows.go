@@ -209,6 +209,10 @@ func (t *Tun) Close() error {
 		t.routeMu.Lock()
 		t.removeRoutesLocked()
 		t.routeMu.Unlock()
+		// NAT 会话先关：它们的读循环还会往设备写包，设备关掉之后再写会打一堆错误。
+		if t.nat != nil {
+			t.nat.close()
+		}
 		if t.st != nil {
 			t.st.Close()
 			t.st = nil
