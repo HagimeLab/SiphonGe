@@ -4835,3 +4835,101 @@ sniffer 只在会话建立后打印了一次命中，没有在第一个包上命
 2. `siphonge-core.exe -f cfg.yaml -tun -tun-log -api 127.0.0.1:19190`
 3. `chrome.exe --user-data-dir=<tmp>\chrome3 --no-proxy-server --no-first-run --origin-to-force-quic-on=cloudflare-quic.com:443 https://cloudflare-quic.com/`
 4. 等 10 秒，`Select-String core.err '嗅探 quic'`
+
+## 55. QUIC v2 真实数据面样本：先证伪再修复（从"结构用例通过"到"真实包能解"）
+
+§51.11 关闭时明确留了一条：v2 只有结构用例，没有真实数据面样本。本轮按 ChatGPT 的排序先补这条，结果先把一个**真实存在的解密缺陷**顶了出来。
+
+### 55.1 验收标准
+
+ChatGPT 给的六条，全部按字面执行，不加解释性放水：
+
+1. 捕获的 Initial 确实是 v2，不能靠"Chrome 支持 v2"推断；
+2. 从真实数据包读取 Version 字段，确认 `0x6b3343cf`；
+3. ClientHello 确实跨多个 Datagram，单个 Initial 无法独立完成解析；
+4. 第一包不命中，后续包完成 CRYPTO 重组后命中；
+5. SNI 与实际访问域名一致，对应 TUN UDP 会话双向流量正常；
+6. 结束后无残留适配器 / 路由 / 进程。
+
+### 55.2 先找"真支持 v2"的公网端点
+
+v2 不能靠配置硬掰——客户端强制 v2 时，服务器不支持就直接丢包。用 quic-go v0.66.0（本地 module cache 里已有）写了个 30 行探针，`quic.Config{Versions: []quic.Version{quic.Version2}}`，`ConnectionState().Version` 回读实际协商结果：
+
+| 端点 | 强制 v2 结果 |
+| --- | --- |
+| `cloudflare-quic.com:443` | 超时（v1 正常，v2 无响应） |
+| `cloudflare.com:443` / `www.google.com:443` | 超时 |
+| `quic.nginx.org:443` | `no compatible QUIC version found (we support [v2], server offered [v1])` |
+| `interop.seemann.io:443` | **`ver_neg=0x6b3343cf`，ALPN h3，849ms** |
+
+只有 `interop.seemann.io` 真跑 v2。这也解释了为什么"随便找个 QUIC 站点试 v2"会得出错误结论：Cloudflare / Google 生产端点对 v2 Initial 是静默丢弃，看起来像网络问题。
+
+### 55.3 第一次实机：握手成功，嗅探零命中
+
+TUN 正常接管（`siphonmi` ifIndex 89，`0.0.0.0/1` + `128.0.0.0/1` metric 1），探针在 TUN 内强制 v2 连 `65.21.254.154:443`（`interop.seemann.io`）：
+
+```
+DIAL_OK ver_req=v2 ver_neg=0x6b3343cf alpn="h3" sni="interop.seemann.io" pad=0 dur=896ms
+DIAL_OK ver_req=v2 ver_neg=0x6b3343cf alpn="h3" sni="interop.seemann.io" pad=40 dur=1679ms
+```
+
+`/connections` 有对应会话（`id 00000187`，`65.21.254.154:443`，upload 9169 / download 6636），说明包确实穿过 TUN 并双向跑通。但 `core.err` 里**一条 `嗅探 quic` 都没有**。
+
+对照排除：同配置下 v1 探针能命中（这是修复后复测的结论，见 55.6）；`wantSniff` 的条件也逐条核过——默认 `parse-pure-ip: true`、QUIC 端口默认 443、`sniffQUIC` 在首包与后续包都调用。所以问题在解析层，不在接线。
+
+### 55.4 根因：v2 的 HKDF 标签，实现和测试共用同一个错误假设
+
+RFC 9369 §3.3.3 规定 v2 的 Initial 除了换 salt，还要换 HKDF 标签：
+
+- v1：`quic key` / `quic iv` / `quic hp`
+- v2：`quicv2 key` / `quicv2 iv` / `quicv2 hp`
+
+`internal/sniff/quic.go` 的 `decrypt()` 之前不区分版本，v2 也拿 v1 标签派生 key/iv/hp。后果不是 panic，而是"解出随机明文 → AEAD 校验失败 → 返回未命中"，和"这个包不是 QUIC"在外部完全不可区分。
+
+更值得记的是**为什么测试没抓到**：`quic_test.go` 的构造器 `buildQUICInitialRaw` 也用同一套 v1 标签加密。实现和测试共享同一个错误假设，于是 v2 的用例全绿——测的是"自己和自己一致"，不是"和 RFC 一致"。这和 §52 那个"判描述字段、实机根本没生效"是同一类问题：**测试覆盖了代码分支，没覆盖真实协议**。
+
+### 55.5 修复
+
+1. `decrypt()` 按 `q.version` 选标签组（v1 原样，v2 用 `quicv2 *`）。
+2. 构造器拆成 `buildQUICInitialVer(t, version, dcid, payload, legacyLabels bool)`：正常用例按版本用正确标签；`legacyLabels=true` 只给负向用例用。
+3. 新增 `internal/sniff/quic_version_test.go`：
+   - `TestHostQUICVersionV1` / `TestHostQUICVersionV2`：命中且 `QUICVersion` 等于实际版本；
+   - `TestHostQUICVersionV2CoalescedSecond`：v2 两包，第二个才带 ClientHello，版本号取自真正解开的那个包；
+   - `TestHostQUICV2TypeBitNotTreatedAsV1`：把 v2 包版本号改成 v1，必须不命中；
+   - `TestHostQUICV2LegacyLabelsRejected`：**用 v1 标签加密的 v2 包必须解不出**——这条直接锁住本轮 bug，防止再退回去；
+   - `TestQUICReasmVersionV2`：跨 datagram 拼完命中，版本号与 `Reassembled` 标记都对；
+   - `TestHostQUICSinglePacketNotReassembled`：单包 fast path 不能被标成重组。
+4. 诊断字段：`sniff.Result` 增加 `QUICVersion uint32` 与 `Reassembled bool`；命中日志改成 `[TUN] udp 嗅探 quic v2(reasm) → host`。这两个字段只服务日志，数据面决策不读它们。
+
+### 55.6 实机复测
+
+同一端点、同一探针，`pad=0`（ClientHello 单包塞得下）与 `pad=40`（追加 40 个 ALPN 项，ClientHello 撑到 2000+ 字节，单包必装不下）各跑一次：
+
+```
+2026/12/12 00:42:47 [TUN] udp 嗅探 quic v2(reasm) → interop.seemann.io
+2026/12/12 00:42:47 [TUN] udp 嗅探 quic v2(reasm) → interop.seemann.io
+```
+
+对应会话 `000001d5`（sport 52564，upload 9127）与 `000001e2`（sport 57285，upload 11658）。修复前 v1 对照组同样命中，日志为 `quic v1 → interop.seemann.io`。
+
+四条验收逐条对上：
+
+- **确实是 v2**：探针 `ConnectionState().Version == 0x6b3343cf`，且 SiphonGe 侧日志标签来自解密成功的包的 version 字段，不是猜的；
+- **跨 datagram**：`(reasm)` 表示走的是重组路径，不是单包 fast path；quic-go v0.66 的 ClientHello 带 PQ 混合密钥共享，`pad=0` 时也超过 1200，两次都是拆包；
+- **第一包不命中**：重组路径的定义就是首包 `assembleHandshake` 未完成（否则走 fast path 并标非 reasm），单测 `TestQUICReasmVersionV2` 显式断言第一半返回未命中；
+- **会话正常**：两次会话都有双向流量，且 `upload` 量级（9–11 KB）与"多个 1200 字节 Initial"一致。
+
+### 55.7 回归与构建
+
+- 全量 19 包 `-p 1 -count=1`：**首轮 tun 包偶发 FAIL 一次，复跑两次全绿**；按 §53 的口径，这条属于 Windows runtime 那条已知偶发线，不归到本轮改动（本轮只改了 sniff 的常量选择与日志字段，没有新增线程/句柄/定时器）。
+- `go test -race -p 1 ./internal/sniff ./internal/tun`：全绿（`CGO_ENABLED=1` + Strawberry gcc）。
+- `go vet ./cmd/... ./internal/...`：干净。
+- 构建：`bin\siphonge-core.exe` 18,352,128；`bin\siphonge-core-android-arm64.exe` 18,546,982。
+- 实机清理：进程 0、`siphonmi`/`pv-tun` 适配器 0、默认路由回 `10.10.128.1` ifIndex 19 metric 0、`https://www.baidu.com` 200。
+
+### 55.8 边界
+
+- 只覆盖 `interop.seemann.io` 一个端点、quic-go 一个客户端。Chrome 158 不会主动协商 v2，浏览器侧样本仍然只有 v1（§54）。
+- 探针的 `pad` 参数是人为撑大 ClientHello，用来强制拆包；它不改变"v2 解密 + 重组"这条被验证的路径，但也不能说成"覆盖了所有 v2 客户端形态"。
+- v2 的 Retry / 0-RTT / Handshake 包仍然不解（§51.11 的支持范围不变）。
+- 探针、qlog 尝试、临时脚本都不入库；仓库里只留单测与实现。
