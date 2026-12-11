@@ -4246,3 +4246,138 @@ Write at udp_nat.go:557  by natSess.readLoop
 
 - DoH 分支本来就走 `http`，ctx 原样交给 `http.Client`，无需改动；`udp://` 与 `tcp://` / `tls://` 共用 `cancelOnDone`，同样受益。
 - 每次查询多一个短命 goroutine（`select` 在 `ctx.Done()` 与 `stop()` 之间），查询结束即退出，不做池化。
+## 49. 配置契约审计（配置面封版）
+
+定位：**不加新配置、不改配置结构**，只把"YAML 里写的东西，内核到底怎么执行"对齐，并把"写了不生效"的字段从静默吞掉改成启动时明说。每个结论都能追到代码位置。
+
+### 49.1 审出来的真问题（本轮已修）
+
+| 级别 | 问题 | 修法 |
+| --- | --- | --- |
+| P0（安全） | `allow-lan: true` 且 `secret` / `authentication` 都为空 → 同网段开放代理，无任何提示 | `configAudit` 启动告警 |
+| P0（安全） | `external-controller` 绑非回环地址且无 `secret` → 控制面 API 裸奔 | `configAudit` 启动告警（`publiclyBound`） |
+| P1 | `rule-providers.*.interval` **从未被解析**：`provider.RuleManager` 读 `Spec.Interval`，但 `config.Parse` 没赋值，用户写的 interval 全部落到 6 小时默认 | 解析补 `Interval` + 单测断言 |
+| P1 | `allow-lan: true` **不生效**：`Parse` 把"没写 bind-address"填成 `127.0.0.1`，`main` 里"allow-lan 且空"的分支永远走不到 | `bind-address` 用指针收 + `BindAddressSet`；`resolveBindHost` 按 mihomo 语义；`GET /configs` 回显跟随真实监听地址 |
+| P1 | `ipv6: true` **不生效**：TUN 只读 `-tun-ipv6` | 显式 flag > YAML > flag 默认值（`resolveTunOverrides`） |
+| P1 | `dns.fake-ip-range` **不生效**：TUN 只读 `-tun-fakeip-range` | 同上 |
+| P1 | `dns.enhanced-mode: redir-host` 静默按 fake-ip 跑 | `redir-host` 时 TUN 不再分配假 IP（域名规则交 sniffer）；被 `-tun-fakeip` 覆盖时告警 |
+| P2 | `redir-port` / `log-level` 只出现在 `/configs` 回显，无任何行为 | 启动审计日志明说"未生效 + 实际行为" |
+| P2 | 非法 `mode` 静默落回 `rule` | 启动审计日志 |
+
+### 49.2 配置契约表
+
+**顶层与入站 / 控制面**（生效方式：Live = PATCH /configs 热改；Rebuild = PUT /configs 重建；Restart = 需重启进程）
+
+| 配置路径 | 默认值 | 生效方式 | 说明 |
+| --- | --- | --- | --- |
+| `port` | 0（不监听） | Restart | 只有 port 时按旧行为同端口接 HTTP+SOCKS5；写了 socks-port/mixed-port 后退回纯 HTTP |
+| `socks-port` | 0（不监听） | Restart | |
+| `mixed-port` | 0（不监听） | Live（PATCH 换监听器） | 与 `port` 同时存在时优先作为主端口 |
+| `redir-port` | 0 | **未实现** | 不做 redir 入站，仅回显 + 启动告警 |
+| `allow-lan` | false | Live | true 时按 `resolveBindHost` 决定监听地址 |
+| `bind-address` | 未写：allow-lan 时 0.0.0.0，否则 127.0.0.1 | Live | 显式写了就原样使用；`*` 等同 0.0.0.0 |
+| `mode` | rule | Live | 只认 `rule` / `global` / `direct`，其它值告警并落 rule |
+| `log-level` | "" | **仅回显** | 内核日志不分级，`/logs` 的级别按关键字推断 |
+| `external-controller` | 127.0.0.1:9090 | Restart | `-api` 覆盖 |
+| `secret` | "" | Restart | `-secret` 覆盖；非回环监听且为空 → 告警 |
+| `ipv6` | false | Restart | YAML 生效；`-tun-ipv6` 显式指定时以命令行为准 |
+| `authentication` | [] | Rebuild | 格式非法直接退出（绝不静默退化成开放代理） |
+
+**TUN（仅命令行，YAML 无对应项）**
+
+| 开关 | 默认值 | 说明 |
+| --- | --- | --- |
+| `-tun` | false | 是否启动即接管；运行期由 `PATCH /configs {"tun":{"enable":...}}` 起停 |
+| `-tun-name` / `-tun-mtu` / `-tun-ip` / `-tun-dns` | pv-tun / 1500 / 198.18.0.1 / 1.1.1.1 | 改任一项需重建网卡（Restart） |
+| `-tun-ipv6` | false | 显式指定时覆盖 YAML `ipv6` |
+| `-tun-fakeip` | true | 显式指定时覆盖 `dns.enhanced-mode` |
+| `-tun-fakeip-range` | 198.19.0.0/16 | 显式指定时覆盖 `dns.fake-ip-range` |
+| `-tun-max-udp` / `-tun-max-udp-per` / `-tun-max-tcp` | 2048 / 64 / 2048 | 容量上限，Restart |
+| `-tun-dns-bypass` / `-tun-dns-hijack` / `-tun-sniff` | true / true / true | |
+| `-tun-udp-netstack` | false | true = 退回 netstack 对称语义（不建议） |
+| `-tun-steal` | false | 已有其它 TUN 时强制接管 |
+| `-tun-state` | "" | 起停状态落盘，重启后恢复 |
+
+**`dns:` 段**
+
+| 配置路径 | 默认值 | 生效方式 | 说明 |
+| --- | --- | --- | --- |
+| `enable` | 写了 dns 段即 true | Rebuild | 还需至少一个 nameserver/fallback/hosts，否则按"没配 DNS"走内置路径 |
+| `listen` | ""（不启） | Rebuild（PUT /configs 会重绑） | 独立 UDP/TCP DNS 服务 |
+| `ipv6` | false | **未生效** | 解析保留；上游是否走 IPv6 由上游 URL 决定 |
+| `enhanced-mode` | fake-ip | Restart | `fake-ip` / `redir-host`；其余值告警并落 fake-ip |
+| `fake-ip-range` | 198.19.0.0/16（flag 默认） | Restart | YAML 生效（本轮修） |
+| `fake-ip-filter` | [] | Rebuild | TUN 侧每次现取，热重载即生效 |
+| `default-nameserver` | [] | Rebuild | bootstrap 解析（解析 nameserver 里的域名） |
+| `nameserver` | [] | Rebuild | |
+| `proxy-server-nameserver` | [] | Rebuild | 非空时接管代理服务器域名解析，避免 respect-rules 成环 |
+| `fallback` | [] | Rebuild | |
+| `respect-rules` | false | Rebuild | 到 DNS 服务器的连接是否按 rules 走代理 |
+| `fallback-filter.geoip` / `geoip-code` | false / CN | Rebuild | CIDR 按国家代码现取，换 geoip.dat 或改 code 热重载即跟随 |
+| `fallback-filter.ipcidr` / `domain` | [] / [] | Rebuild | |
+| `nameserver-policy` | {} | Rebuild | 支持 `geosite:` 与 `rule-set:` 前缀 |
+| `hosts` | {} | Rebuild | |
+| `cache-max` | 4096 | Rebuild | |
+
+**`sniffer:` 段**（写了段就默认开；没写时沿用 `-tun-sniff`）
+
+| 配置路径 | 默认值 | 生效方式 |
+| --- | --- | --- |
+| `enable` | true | Rebuild（atomic 指针，无需重建网卡） |
+| `override-destination` | true | Rebuild |
+| `force-dns-mapping` | false | Rebuild |
+| `parse-pure-ip` | true | Rebuild |
+| `sniff.{TLS,HTTP,QUIC}.ports` | 443/8443、80/8080、443 | Rebuild（支持 `"8080-8880"` 与列表混写） |
+| `sniff.{TLS,HTTP,QUIC}.override-destination` | 沿用全局 | Rebuild |
+| `skip-domain` / `force-domain` | [] | Rebuild |
+| `skip-src-address` / `skip-dst-address` | [] | Rebuild（非法 CIDR 打日志忽略） |
+
+**策略组 / provider**
+
+| 配置路径 | 默认值 | 说明 |
+| --- | --- | --- |
+| `proxy-groups.*.type` | — | select / url-test / fallback / load-balance / relay |
+| `proxy-groups.*.url` | http://www.gstatic.com/generate_204 | 组级探测 URL（独立统计，不污染全局延迟） |
+| `proxy-groups.*.interval` | 300s | 探测间隔 |
+| `proxy-groups.*.timeout` | 5s | 单次探测超时 |
+| `proxy-groups.*.tolerance` | 50ms | url-test 迟滞 |
+| `proxy-groups.*.use` / `include-all` / `include-all-providers` | [] / false / false | provider 展开 |
+| `proxy-groups.*.filter` / `exclude-filter` / `exclude-type` | "" | 正则与协议类型过滤 |
+| `proxy-groups.*.strategy` | round-robin | load-balance 用：round-robin / consistent-hashing / sticky-sessions |
+| `rule-providers.*.type` / `behavior` / `url` / `path` / `format` | — / domain / — / — / 嗅探 | behavior: domain / ipcidr / classical；format: yaml / text / mrs |
+| `rule-providers.*.interval` | 6h（最小 60s） | **本轮才真正解析** |
+| `proxy-providers.*.interval` | 6h（最小 60s） | |
+| `proxy-providers.*.override.{additional-prefix,additional-suffix,dialer-proxy,skip-cert-verify,udp}` | — | 整批节点改写 |
+| `proxy-providers.*.health-check.{enable,url,interval,timeout,lazy}` | true / — / — / — / false | **仅解析**：探测在策略组层做 |
+
+### 49.3 解析保留、当前不改变行为的字段
+
+- `proxy-providers.*.health-check.*`：探测统一在策略组层，provider 自己的 health-check 只作为"组没写时"的语义参考，不单独起探测。
+- `override.udp`：UDP 能力由出站协议自己决定（实现了 UDPOutbound 才有），没有可以按节点关掉的开关。
+- `mux.min-streams`、`mux.padding`：MUX.Cool 不用这两个字段（smux 语义）。
+- `dns.ipv6`：DNS 上游的 IPv6 由上游 URL 决定，不走这个开关。
+
+### 49.4 验证
+
+单测：`internal/config` 新增 rule-provider interval 断言；`cmd/siphonge-core` 新增 `cfgbridge_test.go` 六个用例（YAML/flag 优先序、enhanced-mode → fake-ip、审计项、安全告警、`publiclyBound`、`resolveBindHost`）。
+
+Windows 实机（`bin\siphonge-core.exe`，混合入站 + API，不接管 TUN）：
+
+| 场景 | 结果 |
+| --- | --- |
+| `ipv6: true` + `dns.fake-ip-range` + `redir-port` + `log-level: warning` + `enhanced-mode: redir-host` | 日志：`TUN 开关按配置文件生效：ipv6=true fake-ip=false fake-ip-range=198.20.0.0/16` + 三条审计 |
+| `-tun-ipv6=false -tun-fakeip=true` 覆盖 | 日志：`ipv6=false fake-ip=true` + `ipv6: true 被命令行 -tun-ipv6=false 覆盖` + `redir-host 被命令行 -tun-fakeip 覆盖` |
+| `allow-lan: true` 且没写 bind-address | `mixed 入站已监听 0.0.0.0:17992`；`GET /configs` 返回 `"bind-address":"0.0.0.0"`；两条安全审计 |
+| `allow-lan: true` + 全空凭据 | 告警"同网段任何人都能直接使用这个代理（开放代理）" |
+
+回归：19 包全绿（`internal/tun` 3.985s）；`-race` 覆盖 `internal/api`（6.352s）、`internal/config`（1.421s）、`cmd/siphonge-core`（2.431s）；`go vet` 干净。
+
+体积：core 18,318,848 → **18,327,552**（+8,704）；android-arm64 18,415,910 未变（同样是页对齐吸收）。
+
+**已知 flaky（与本轮改动无关）**：19 包并行跑时 `internal/tun` 出现过一次 FAIL（2.77s，带全 goroutine dump）。单包 `-count=3`（10.4s）与全量复跑均通过。本轮 `internal/tun` 零改动，先记为时序断言在并发负载下过紧，留到 QUIC 专项时一并把这几处"等够时间就断言"改成事件驱动。
+
+**明确未做**
+
+- redir 入站（`redir-port`）没有实现，也不打算在配置面封版阶段补；
+- `log-level` 没有真正接入日志分级：`logbuf` 的级别是按关键字推断的，真要精确分级得改所有 `log.Printf` 调用点；
+- `dns.ipv6`、`dns.enhanced-mode` 的其它取值（如 `normal`）仍是"解析保留"。
