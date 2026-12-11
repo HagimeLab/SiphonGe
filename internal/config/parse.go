@@ -22,26 +22,26 @@ func Load(path string) (*Config, error) {
 // Parse 从字节解析配置。
 func Parse(b []byte) (*Config, error) {
 	var raw struct {
-		Port               int    `yaml:"port"`
-		SocksPort          int    `yaml:"socks-port"`
-		MixedPort          int    `yaml:"mixed-port"`
-		RedirPort          int    `yaml:"redir-port"`
-		AllowLan           bool   `yaml:"allow-lan"`
-		BindAddress        string `yaml:"bind-address"`
-		Mode               string `yaml:"mode"`
-		LogLevel           string `yaml:"log-level"`
-		ExternalController string `yaml:"external-controller"`
-		Secret             string `yaml:"secret"`
-		IPv6               bool   `yaml:"ipv6"`
+		Port               int     `yaml:"port"`
+		SocksPort          int     `yaml:"socks-port"`
+		MixedPort          int     `yaml:"mixed-port"`
+		RedirPort          int     `yaml:"redir-port"`
+		AllowLan           bool    `yaml:"allow-lan"`
+		BindAddress        *string `yaml:"bind-address"`
+		Mode               string  `yaml:"mode"`
+		LogLevel           string  `yaml:"log-level"`
+		ExternalController string  `yaml:"external-controller"`
+		Secret             string  `yaml:"secret"`
+		IPv6               bool    `yaml:"ipv6"`
 
 		// authentication 是入站的 "user:pass" 列表（mihomo 同名字段）。
 		// 支持 SOCKS5 用户名/密码（RFC 1929）与 HTTP Basic（Proxy-Authorization）。
 		// 用 []any 收：YAML 里写 `- alice:`（没引号、密码为空）会被解析成 map，不能因此整份配置失败。
 		Authentication []any `yaml:"authentication"`
 
-		Proxies        []map[string]any `yaml:"proxies"`
-		ProxyGroups    []map[string]any `yaml:"proxy-groups"`
-		Rules          []any            `yaml:"rules"`
+		Proxies     []map[string]any `yaml:"proxies"`
+		ProxyGroups []map[string]any `yaml:"proxy-groups"`
+		Rules       []any            `yaml:"rules"`
 
 		RuleProviders  map[string]map[string]any `yaml:"rule-providers"`
 		ProxyProviders map[string]map[string]any `yaml:"proxy-providers"`
@@ -60,7 +60,6 @@ func Parse(b []byte) (*Config, error) {
 		MixedPort:          raw.MixedPort,
 		RedirPort:          raw.RedirPort,
 		AllowLan:           raw.AllowLan,
-		BindAddress:        raw.BindAddress,
 		Mode:               raw.Mode,
 		LogLevel:           raw.LogLevel,
 		ExternalController: raw.ExternalController,
@@ -68,6 +67,12 @@ func Parse(b []byte) (*Config, error) {
 		IPv6:               raw.IPv6,
 		DNS:                raw.DNS,
 		SnifferRaw:         raw.Sniffer,
+	}
+	// bind-address 用指针收：要能区分"没写"（allow-lan 时按 mihomo 听 0.0.0.0）
+	// 与"写了 127.0.0.1"（只回环）。
+	if raw.BindAddress != nil {
+		c.BindAddress = *raw.BindAddress
+		c.BindAddressSet = true
 	}
 	// authentication: "user:pass"；格式不对的项只记告警并跳过（不拖垮整份配置），
 	// 但只要有格式错误就说明用户在配鉴权、别静默变成"无鉴权开放代理"，所以整体置空由调用方决定是否放行。
@@ -134,6 +139,10 @@ func Parse(b []byte) (*Config, error) {
 			URL:      str(m, "url"),
 			Path:     str(m, "path"),
 			Format:   str(m, "format"),
+			// interval 必须在解析期就拿到：provider.RuleManager 的刷新周期
+			// 直接读 Spec.Interval（秒），漏了这一项会让用户写的 interval 全部
+			// 落到 6 小时默认值。
+			Interval: num(m, "interval"),
 		})
 		c.Stats.RuleProviders++
 	}
@@ -165,26 +174,26 @@ func mergeMap[V any](m map[string]V, k string, v V) map[string]V {
 
 func parseProxy(m map[string]any) (Proxy, error) {
 	p := Proxy{
-		Name:   str(m, "name"),
-		Type:   strings.ToLower(str(m, "type")),
-		Server: str(m, "server"),
-		Port:   num(m, "port"),
-		UUID:   str(m, "uuid"),
-		Password: str(m, "password"),
-		Username: firstNonEmpty(str(m, "username"), str(m, "user")),
-		Cipher: str(m, "cipher"),
-		Network: strings.ToLower(str(m, "network")),
-		TLS:    boolean(m, "tls"),
-		SNI:    firstNonEmpty(str(m, "servername"), str(m, "sni"), str(m, "server-name")),
-		Flow:   str(m, "flow"),
-		Fingerprint: str(m, "client-fingerprint"),
+		Name:           str(m, "name"),
+		Type:           strings.ToLower(str(m, "type")),
+		Server:         str(m, "server"),
+		Port:           num(m, "port"),
+		UUID:           str(m, "uuid"),
+		Password:       str(m, "password"),
+		Username:       firstNonEmpty(str(m, "username"), str(m, "user")),
+		Cipher:         str(m, "cipher"),
+		Network:        strings.ToLower(str(m, "network")),
+		TLS:            boolean(m, "tls"),
+		SNI:            firstNonEmpty(str(m, "servername"), str(m, "sni"), str(m, "server-name")),
+		Flow:           str(m, "flow"),
+		Fingerprint:    str(m, "client-fingerprint"),
 		SkipCertVerify: boolean(m, "skip-cert-verify"),
-		ALPN:   strList(m["alpn"]),
-		DialerProxy: str(m, "dialer-proxy"),
-		Plugin: str(m, "plugin"),
-		PluginOpts: pluginOpts(m["plugin-opts"]),
-		PluginHeaders: pluginHeaders(m["plugin-opts"]),
-		Raw:    m,
+		ALPN:           strList(m["alpn"]),
+		DialerProxy:    str(m, "dialer-proxy"),
+		Plugin:         str(m, "plugin"),
+		PluginOpts:     pluginOpts(m["plugin-opts"]),
+		PluginHeaders:  pluginHeaders(m["plugin-opts"]),
+		Raw:            m,
 	}
 	if p.Name == "" {
 		return p, fmt.Errorf("缺少 name")
@@ -525,6 +534,7 @@ func parseHealthCheck(m map[string]any) *HealthCheckOpts {
 	}
 	return h
 }
+
 // pluginOpts 把 plugin-opts 拍平成 map[string]string（容忍 bool / 数字）。
 // headers 单独按 map 解析（见 pluginHeaders），这里必须跳过，
 // 否则会被 fmt.Sprint 拍成 "map[k:v]" 这种垃圾值。

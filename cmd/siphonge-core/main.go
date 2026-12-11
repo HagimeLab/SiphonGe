@@ -301,11 +301,23 @@ func main() {
 	dnsLn.Apply(cfg.DNSOpts.Listen, dnsEng)
 	defer dnsLn.Close()
 
+	// 命令行与 YAML 的重叠开关收口（见 cfgbridge.go）：
+	// 显式 flag > YAML > flag 默认值。热重载不重算这里——改 ipv6 / fake-ip-range
+	// 需要重建网卡，属于 Restart 生命周期，入口在启动参数。
+	setFlags := map[string]bool{}
+	flag.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+	tunOpts := resolveTunOverrides(cfg, *tunV6, *tunFakeIP, *tunFakeRange, setFlags)
+	if tunOpts.IPv6 != *tunV6 || tunOpts.FakeIP != *tunFakeIP || tunOpts.FakeIPRange != *tunFakeRange {
+		log.Printf("[配置] TUN 开关按配置文件生效：ipv6=%v fake-ip=%v fake-ip-range=%s",
+			tunOpts.IPv6, tunOpts.FakeIP, tunOpts.FakeIPRange)
+	}
+	logConfigAudit(configAudit(cfg, tunOpts), log.Printf)
+
 	tunCfg := tun.Config{
 		Engine: dnsEng, FakeIPFilter: cfg.DNSOpts.FakeIPFilter, FakeIPFilterFn: dnsEng.FakeIPFilter,
 		Name: *tunName, MTU: *tunMTU, Addr: *tunAddr, DNS: *tunDNS,
-		IPv6: *tunV6, Timeout: 5 * time.Minute, Verbose: *tunVerbose,
-		MaxUDP: *tunMaxUDP, MaxUDPPer: *tunMaxUDPPer, MaxTCP: *tunMaxTCP, DNSBypass: *tunDNSBypass, FakeIP: *tunFakeIP, FakeIPRange: *tunFakeRange, Steal: *tunSteal, Sniffer: sniffInit, SnifferFn: sniffFn, DNSHijackOff: !*tunDNSHijack, UDPNetstack: *tunUDPNetstack,
+		IPv6: tunOpts.IPv6, Timeout: 5 * time.Minute, Verbose: *tunVerbose,
+		MaxUDP: *tunMaxUDP, MaxUDPPer: *tunMaxUDPPer, MaxTCP: *tunMaxTCP, DNSBypass: *tunDNSBypass, FakeIP: tunOpts.FakeIP, FakeIPRange: tunOpts.FakeIPRange, Steal: *tunSteal, Sniffer: sniffInit, SnifferFn: sniffFn, DNSHijackOff: !*tunDNSHijack, UDPNetstack: *tunUDPNetstack,
 	}
 	// TUN 网卡被系统删掉（睡眠唤醒/驱动重置）时，内核已经救不回来：
 	// 退出进程让守护进程重建，而不是留一个"路由指向不存在的隧道"的假分流在跑。
@@ -349,14 +361,9 @@ func main() {
 		return
 	}
 
-	bindHost := "127.0.0.1"
-	if cfg.AllowLan {
-		// 只有显式 allow-lan 才可能监听 0.0.0.0，默认绝不把代理暴露到局域网
-		bindHost = cfg.BindAddress
-		if bindHost == "" || bindHost == "*" {
-			bindHost = "0.0.0.0"
-		}
-	}
+	// allow-lan 没写 bind-address 时按 mihomo 语义听 0.0.0.0；
+	// 没开 allow-lan 一律只听回环（见 cfgbridge.go 的 resolveBindHost）。
+	bindHost := resolveBindHost(cfg)
 	// 入站鉴权：写了 authentication 就按它开；格式非法直接退出，
 	// 绝不静默退化成"任何人都能用的开放代理"。
 	authList := cfg.Authentication
@@ -433,6 +440,8 @@ func main() {
 	// 端口/allow-lan 热改：换监听器，并同步系统代理里指向本机的端口，
 	// 否则面板改完端口后系统代理仍指着旧端口，用户就上不了网了。
 	as.SetInbound(mx)
+	// 回显必须等于真实监听地址（allow-lan 未写 bind-address 时是 0.0.0.0）。
+	as.SetBindAddr(bindHost)
 	as.SetOnPortChange(func(oldAddr, newAddr string) {
 		log.Printf("[入站] 监听地址已切换 %s → %s", oldAddr, newAddr)
 		fixSystemProxy(oldAddr, newAddr)

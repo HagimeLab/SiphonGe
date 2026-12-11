@@ -238,12 +238,16 @@ type HealthCheckOpts struct {
 
 // Config 是 Clash/mihomo 配置的运行时表示。
 type Config struct {
-	Port               int    `yaml:"port"`
-	SocksPort          int    `yaml:"socks-port"`
-	MixedPort          int    `yaml:"mixed-port"`
-	RedirPort          int    `yaml:"redir-port"`
-	AllowLan           bool   `yaml:"allow-lan"`
-	BindAddress        string `yaml:"bind-address"`
+	Port        int    `yaml:"port"`
+	SocksPort   int    `yaml:"socks-port"`
+	MixedPort   int    `yaml:"mixed-port"`
+	RedirPort   int    `yaml:"redir-port"`
+	AllowLan    bool   `yaml:"allow-lan"`
+	BindAddress string `yaml:"bind-address"`
+	// BindAddressSet 记录 YAML 里是否真的写了 bind-address。
+	// 必须区分"没写"与"写了 127.0.0.1"：没写时 allow-lan: true 应按 mihomo 语义听
+	// 0.0.0.0，而 Case 里默认填的 127.0.0.1 会让 allow-lan 静默失效。
+	BindAddressSet     bool   `yaml:"-"`
 	Mode               string `yaml:"mode"`
 	LogLevel           string `yaml:"log-level"`
 	ExternalController string `yaml:"external-controller"`

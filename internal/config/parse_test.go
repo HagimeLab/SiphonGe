@@ -96,6 +96,8 @@ func TestParseSample(t *testing.T) {
 	}
 	if p, ok := c.RuleProviders["ads"]; !ok || p.Behavior != "domain" {
 		t.Fatalf("rule-provider 解析错误: %+v", p)
+	} else if p.Interval != 86400 {
+		t.Fatalf("rule-provider 的 interval 必须解析（provider 刷新周期直接读它），得到 %d", p.Interval)
 	}
 }
 

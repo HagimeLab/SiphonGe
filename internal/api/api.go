@@ -167,6 +167,7 @@ func normalizeAddr(addr string) string {
 func New(addr, secret string, r *router.Router, cfg *config.Config, t Traffic) *Server {
 	s := &Server{r: r, cfg: cfg, secret: secret, traffic: t}
 	s.mixPort, s.allowLan, s.bindAddr = cfg.MixedPort, cfg.AllowLan, cfg.BindAddress
+	s.mixPort, s.allowLan, s.bindAddr = cfg.MixedPort, cfg.AllowLan, cfg.BindAddress
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /version", s.wrap(s.version))
 	mux.HandleFunc("GET /configs", s.wrap(s.getConfigs))
@@ -256,6 +257,20 @@ func (s *Server) SetInbound(c InboundControl) {
 
 // SetOnPortChange 注入"监听地址已切换"回调（用于同步系统代理里的端口）。
 func (s *Server) SetOnPortChange(fn func(oldAddr, newAddr string)) { s.onPortChange = fn }
+
+// SetBindAddr 覆盖 GET /configs 里回显的 bind-address。
+//
+// 为什么需要：allow-lan: true 但没写 bind-address 时，内核实际监听 0.0.0.0，
+// 而配置结构体里填的是 127.0.0.1（默认值）。不校正的话面板显示的监听地址
+// 与实际相反——这种"回显说谎"比不显示更糟。
+func (s *Server) SetBindAddr(host string) {
+	if host == "" {
+		return
+	}
+	s.mixMu.Lock()
+	s.bindAddr = host
+	s.mixMu.Unlock()
+}
 
 // Addr 返回归一化后的监听地址。
 func (s *Server) Addr() string { return s.srv.Addr }
