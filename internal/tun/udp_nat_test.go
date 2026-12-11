@@ -573,3 +573,35 @@ func TestUDPNatConcurrentClose(t *testing.T) {
 		t.Fatalf("并发 close 后会话表应清空，实际 %d 条", n)
 	}
 }
+
+// 首字节碰巧带 QUIC 长头位的非 QUIC UDP：嗅探失败必须原样转发、不建状态、不改目标。
+// 重组器只对能解开 Initial 的包留上下文，普通载荷（游戏/私有协议）不能占额度。
+func TestUDPNatBogusLongHeaderForwarded(t *testing.T) {
+	h := &natFakeHandler{}
+	tn, dev := startFakeTunWith(t, h, Config{})
+	defer tn.nat.close()
+	app := netip.MustParseAddrPort("198.18.0.1:53001")
+	dst := netip.MustParseAddrPort("1.2.3.4:443")
+
+	payload := make([]byte, 1200)
+	payload[0] = 0xc0 // 长头固定位，但 version 为 0、后面不是合法 Initial
+	dev.in <- buildIPv4UDP(app, dst, payload)
+	waitUntil(t, 2*time.Second, func() bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return h.sess != nil && len(h.sess.sentTo()) == 1
+	})
+	// 第二包走"目标已存在"分支：仍要转发（且不能因此新建会话）
+	dev.in <- buildIPv4UDP(app, dst, payload)
+	waitUntil(t, 2*time.Second, func() bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return len(h.sess.sentTo()) == 2
+	})
+	if n := atomic.LoadInt32(&h.opens); n != 1 {
+		t.Fatalf("同源端口同目标应复用会话，OpenUDP 实际调用 %d 次", n)
+	}
+	if n := tn.quicSniffer().Len(); n != 0 {
+		t.Fatalf("解不开的包不该留重组状态，实际 %d 条", n)
+	}
+}

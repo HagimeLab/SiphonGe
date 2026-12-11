@@ -303,6 +303,12 @@ func (n *udpNat) close() {
 		case <-time.After(wait):
 		}
 	}
+	// 停 TUN / 换网后旧连接的半截 CRYPTO 不能留着，否则下次重建会拼出跨连接的流。
+	// 走 quicSniffer() 而不是直接读字段：Once 提供 happens-before，和 run goroutine
+	// 里的懒创建不构成竞争（代价只是空表 Close）。
+	if n.t != nil {
+		n.t.quicSniffer().Close()
+	}
 }
 
 // getAll 给测试与统计用。
@@ -389,6 +395,13 @@ func (s *natSess) targetOf(dst netip.AddrPort, first bool, payload []byte) *natT
 	s.mu.Lock()
 	if t, ok := s.targets[dst]; ok {
 		s.mu.Unlock()
+		// 首包没拼出域名时（QUIC ClientHello 被拆到多个 UDP 包），后续包还要
+		// 继续喂重组器——只在目标创建时嗅探一次会让拆包场景永远凑不齐。
+		// 拿到域名后就不再嗅探。同一会话的 targetOf 只在 run goroutine 里调用，
+		// host 的读写在这一点上是串行的。
+		if t.host == "" {
+			s.sniffQUIC(dst, t, payload, "")
+		}
 		return t
 	}
 	s.mu.Unlock()
@@ -403,7 +416,6 @@ func (s *natSess) targetOf(dst netip.AddrPort, first bool, payload []byte) *natT
 	}
 
 	fakeHost := nt.host
-	fromFake := fakeHost != ""
 	// fake-ip 目标：把域名解析一次记下真实地址，回包要靠它认领（见 fakeFor）。
 	// 只对假 IP 场景做：嗅探出来的域名本来就从真实 IP 进来，键能对上。
 	// 异步解析，不阻塞首包——解析没回来时还有"单目标兜底"顶着。
@@ -414,20 +426,7 @@ func (s *natSess) targetOf(dst netip.AddrPort, first bool, payload []byte) *natT
 			}
 		}(fakeHost, nt)
 	}
-	sn := t.sniffer()
-	if sn.wantSniff(fakeHost, s.src, dst, false) {
-		if r, ok := sniff.HostQUIC(payload); ok {
-			switch {
-			case sn.Skipped(r.Host):
-			case r.Host != "":
-				nt.host = r.Host
-				nt.byHost = fromFake || sn.Override("quic", r.Host)
-				if t.cfg.Verbose {
-					t.logf("[TUN] udp 嗅探 quic → %s", r.Host)
-				}
-			}
-		}
-	}
+	s.sniffQUIC(dst, nt, payload, fakeHost)
 
 	// 先占目标维度额度再入表：额度失败就不建目标，下次再来还会重新判。
 	if !t.perDstAcquire(dst.Addr()) {
@@ -444,6 +443,31 @@ func (s *natSess) targetOf(dst netip.AddrPort, first bool, payload []byte) *natT
 	s.targets[dst] = nt
 	s.mu.Unlock()
 	return nt
+}
+
+// sniffQUIC 用一个上行包尝试识别 QUIC 目的域名。
+//
+// 单包完整就当场命中；被拆包的 ClientHello 由 TUN 级重组器按四元组累积，
+// 后续包到达时补上——所以"还没域名"的每个上行包都要调一次，不能只在建目标时调。
+// 首字节不是长头就直接返回：绝大多数 UDP 载荷在这一步被挡掉，不进重组器的锁。
+func (s *natSess) sniffQUIC(dst netip.AddrPort, nt *natTarget, payload []byte, fakeHost string) {
+	if len(payload) == 0 || payload[0]&0x80 == 0 {
+		return
+	}
+	t := s.n.t
+	sn := t.sniffer()
+	if !sn.wantSniff(fakeHost, s.src, dst, false) {
+		return
+	}
+	r, ok := t.quicSniffer().Sniff(sniff.QUICConnKey{Src: s.src, Dst: dst}, payload)
+	if !ok || r.Host == "" || sn.Skipped(r.Host) {
+		return
+	}
+	nt.host = r.Host
+	nt.byHost = fakeHost != "" || sn.Override("quic", r.Host)
+	if t.cfg.Verbose {
+		t.logf("[TUN] udp 嗅探 quic → %s", r.Host)
+	}
 }
 
 func (s *natSess) run() {

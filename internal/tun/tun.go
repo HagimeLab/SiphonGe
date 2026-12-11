@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/HagimeLab/SiphonGe/internal/dnsx"
+	"github.com/HagimeLab/SiphonGe/internal/sniff"
 
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
@@ -219,6 +220,19 @@ type Tun struct {
 	logMu  sync.Mutex
 	logWin time.Time
 	logN   int
+
+	// QUIC 跨包重组：ClientHello 被拆到多个 UDP 包时靠它拼回来。
+	// 延迟创建——不用 QUIC 嗅探的部署不付任何成本。
+	quicReasmOnce sync.Once
+	quicReasm     *sniff.QUICReassembler
+}
+
+// quicSniffer 返回 QUIC 重组器（首次调用时创建）。
+func (t *Tun) quicSniffer() *sniff.QUICReassembler {
+	t.quicReasmOnce.Do(func() {
+		t.quicReasm = sniff.NewQUICReassembler()
+	})
+	return t.quicReasm
 }
 
 // logf 是一秒最多 200 行的日志。控制台或重定向管道写满会阻塞调用方，
