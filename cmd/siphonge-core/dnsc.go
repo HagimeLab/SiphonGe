@@ -4,6 +4,7 @@ import (
 	"context"
 	"log"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -136,6 +137,58 @@ var errNoDNS = &dnsErr{"dns 引擎未初始化"}
 type dnsErr struct{ s string }
 
 func (e *dnsErr) Error() string { return e.s }
+
+// dnsListen 管 `dns.listen` 的独立 UDP/TCP 服务。
+//
+// 为什么单独抽一个：热重载时端口可能不变、也可能变，而"先开新再关旧"在
+// 端口相同、地址不同（127.0.0.1:1053 → 0.0.0.0:1053）时必撞
+// address already in use，所以这里统一串行化成"先关旧、再绑新"。
+// 同时记住上次尝试过的地址，避免同一个坏地址在每次热重载时刷一遍同样的错误。
+type dnsListen struct {
+	mu    sync.Mutex
+	srv   *dnsx.Server
+	tried string
+	last  string // 上次的失败原因，仅用于"只在变化时打日志"
+}
+
+// Apply 让监听器对齐配置里的 dns.listen：地址没变就什么都不做。
+func (d *dnsListen) Apply(addr string, r dnsx.Resolver) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	addr = strings.TrimSpace(addr)
+	if addr == d.tried {
+		return // 同一地址（已起或已失败过）不重复绑定
+	}
+	// 先关旧：端口可能相同，先开后关会 address already in use。
+	if d.srv != nil {
+		_ = d.srv.Close()
+		d.srv = nil
+	}
+	d.tried = addr
+	if addr == "" {
+		return // 没配就不监听，用 TUN 内联 / API 那条路径
+	}
+	srv, err := dnsx.StartListen(addr, r, log.Printf)
+	if err != nil {
+		// 起不来只影响这一个可选入口，不能让内核退出：把原因说清楚，等配置改对再重试。
+		log.Printf("[DNS] listen %s 启动失败: %v", addr, err)
+		d.last = err.Error()
+		return
+	}
+	d.srv = srv
+	d.last = ""
+}
+
+// Close 退出时收尾。
+func (d *dnsListen) Close() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.srv != nil {
+		_ = d.srv.Close()
+		d.srv = nil
+	}
+	d.tried = ""
+}
 
 // sniffCfgFrom 把 config 的 sniffer 段翻译成 TUN 侧执行形态。
 //

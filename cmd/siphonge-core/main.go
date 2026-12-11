@@ -8,8 +8,8 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"net/netip"
 	_ "net/http/pprof"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -23,9 +23,9 @@ import (
 	"github.com/HagimeLab/SiphonGe/internal/api"
 	"github.com/HagimeLab/SiphonGe/internal/config"
 	"github.com/HagimeLab/SiphonGe/internal/dnsx"
-	"github.com/HagimeLab/SiphonGe/internal/netx"
 	"github.com/HagimeLab/SiphonGe/internal/inbound"
 	"github.com/HagimeLab/SiphonGe/internal/logbuf"
+	"github.com/HagimeLab/SiphonGe/internal/netx"
 	"github.com/HagimeLab/SiphonGe/internal/outbound"
 	"github.com/HagimeLab/SiphonGe/internal/provider"
 	"github.com/HagimeLab/SiphonGe/internal/router"
@@ -159,7 +159,7 @@ func main() {
 	}
 
 	engine := rule.CompileWithSources(cfg.Rules, geo, src)
-	compileMS := time.Since(t1).Milliseconds()	// fallback-filter.geoip 要判断"答案 IP 是不是 CN"。这里只把需要的那一国前缀取出来
+	compileMS := time.Since(t1).Milliseconds() // fallback-filter.geoip 要判断"答案 IP 是不是 CN"。这里只把需要的那一国前缀取出来
 	// （CN 约一万条，约 0.5MB），随后 geoip.dat 的 14MB 原文照旧释放——
 	// 让 dnsx 自己再加载一份 MMDB 会白白多占十几 MB，违背这个项目的内存定位。
 	var geoCN []netip.Prefix
@@ -276,6 +276,12 @@ func main() {
 	// 代理出站仍然传 host:port 给落地机解析（见 netx.Lookup 的注释）。
 	netx.SetLookup(dnsEng.LookupIP)
 
+	// dns.listen：独立 UDP/TCP DNS 服务（mihomo 的 dns.listen）。
+	// 没配就不起——TUN 内联 :53 与 /dns/query 已经够用。
+	dnsLn := &dnsListen{}
+	dnsLn.Apply(cfg.DNSOpts.Listen, dnsEng)
+	defer dnsLn.Close()
+
 	tunCfg := tun.Config{
 		Engine: dnsEng, FakeIPFilter: cfg.DNSOpts.FakeIPFilter, FakeIPFilterFn: dnsEng.FakeIPFilter,
 		Name: *tunName, MTU: *tunMTU, Addr: *tunAddr, DNS: *tunDNS,
@@ -373,6 +379,8 @@ func main() {
 	// 热重载的共用侧路：DNS 引擎与 sniffer 策略都不在路由快照里，必须显式同步。
 	applySide := func(c *config.Config) {
 		dnsEng.Rebuild(c)
+		// listen 地址可能跟着改了：先关旧再绑新（端口相同、地址不同会撞 already in use）。
+		dnsLn.Apply(c.DNSOpts.Listen, dnsEng)
 		s := sniffCfgFrom(c, *tunSniff)
 		sniffCur.Store(&s)
 		log.Printf("[sniffer] 已同步（enable=%v override-destination=%v）", s.Enable, s.OverrideDestination)

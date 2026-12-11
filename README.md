@@ -3454,3 +3454,66 @@ provider 层的 `health-check`（`url/interval/timeout/lazy`）已解析，写�
 ### 33.7 下一步
 
 `dns.listen`：独立 UDP/TCP DNS 端口 + 与 `dns:` 段热重载同生命周期（现在只有 TUN 内联 DNS 和 `POST /dns/query`）。
+## 34. `dns.listen` 独立 UDP/TCP 服务（2026-12-11）：与引擎同缓存，热重载按 query 生效
+
+Gemini 给的顺序最后一项：`dns.listen` 涉及独立监听与热重载生命周期，所以放在配置面之后。
+现在 `dns.listen: "127.0.0.1:1053"` 会真的起一个 UDP + TCP 同端口的 DNS 服务，
+解析完全复用同一个 `dnsx.Engine`（缓存 / hosts / nameserver-policy / fallback / fake-ip 一致），
+不是另起一套简化解析。
+
+### 34.1 两个必须守住的点
+
+- **Resolver 每条查询现取**。`internal/dnsx/listen.go` 的 UDP 循环和 TCP 帧循环都不把引擎指针
+  缓存到循环外；传进来的是 `dnsReloader`（`atomic.Pointer` 门面），所以热重载后
+  同一条 Established TCP 连接的下一条查询立刻落到新引擎、新缓存。单测
+  `TestListenHotSwapAffectsEstablishedTCP` 就是拿一条长连接在两次查询之间换引擎来锁这条。
+- **改地址时先关旧再绑新**。端口相同、地址不同（`127.0.0.1:1053` → `0.0.0.0:1053`）
+  或端口不同，先开后关都会撞 `address already in use`。`cmd/siphonge-core/dnsc.go` 的
+  `dnsListen.Apply` 用一把锁把"关旧 → 绑新"串起来，并记住上次尝试过的地址，
+  避免每次热重载对同一个坏地址刷同一条错误。
+
+### 34.2 实现细节
+
+| 项 | 取值 |
+| --- | --- |
+| 端口复用 | UDP 先绑；端口写 `0` 时 TCP 跟着用 UDP 拿到的临时端口（`tcpAddrFor`），否则 `Addr()` 报出来的地址只有 UDP 能连 |
+| 启动失败 | 只影响这个可选入口，日志说明原因，内核继续跑；配置改对后下一次重载自动重试 |
+| 空 `listen` | `StartListen` 返回 `(nil, nil)`，不起服务（TUN 内联 :53 与 `/dns/query` 照旧） |
+| UDP 并发 | 信号量 256，打满直接丢包让客户端重试，不无界堆 goroutine |
+| TCP 帧 | 2 字节长度前缀，12 ≤ n ≤ 4096，10s 空闲超时，单连接最多 64 次查询；非法长度直接关连接 |
+| 应答失败 | `ServFail(q)` 兜底，绝不回空包让客户端干等 |
+| 超时 | 每条查询 10s（与上游 budget 叠加，取实际更短者） |
+
+`netx` 的网卡绑定在这里**不能**用：listen socket 是服务端套接字，绑物理网卡的
+`IP_UNICAST_IF` 会把绑定限制在某个网卡地址上，局域网/本机客户端就连不进了。
+
+### 34.3 实机验证（Windows，mihomo 已关，零残留）
+
+| 场景 | 结果 |
+| --- | --- |
+| `dns.listen: 127.0.0.1:15361`，`nameserver: udp://127.0.0.1:15371`（受控假上游答 `93.184.216.34`） | 手写 DNS 客户端：UDP 应答 `93.184.216.34`，TCP 应答同值、`rcode=0`、`an=1` |
+| 端口表 | `udp15361=1 tcp15361=1`（UDP/TCP 同端口） |
+| `PUT /configs` 把 listen 改成 `127.0.0.1:15353 → 15361` | 日志 `listen 已停止 127.0.0.1:15353` + `listen 已启动 127.0.0.1:15361（UDP+TCP）`；旧端口 `udp=0`，新端口 `udp=1 tcp=1` |
+| 地址被占用（本机残留假上游占着 15354） | 日志明确报 `bind: Only one usage of each socket address`，内核与其它入口不受影响 |
+| 收尾 | 进程 0 / 监听 0（17973、19173、15362、15371），直连 `www.example.com` 200 |
+
+第一次用真实上游（`udp://223.5.5.5`）时答案是 `198.18.0.4` —— 这是本机残留的
+`Mihomo`（Meta Tunnel）网卡 DNS 劫持了明文 :53，不是 listen 的问题；换成受控上游
+`127.0.0.1:15371` 后立刻返回假上游给的值，可以证明"listen → 引擎 → 上游"这条链路是通的。
+
+### 34.4 测试
+
+- `internal/dnsx/listen_test.go`：UDP + TCP 各答一次、`Addr()` 非空；
+  **长连接热换引擎**（同一 TCP 连接两次查询拿到两个不同答案）；
+  空地址返回 `(nil,nil)`、`Close` 幂等且关闭后端口不可连；非法帧长度直接关连接。
+- `internal/outbound/skipcert_test.go`：provider `override.skip-cert-verify`（`*bool`）→
+  `config.Proxy` → 出站构建后实际使用的值，trojan 覆盖成 false、socks5 覆盖成 true 两例
+  （Gemini 建议补的"整条链"断言）。
+
+19 包全绿。产物 core 18,177,536（+42 KB，listen 一套 UDP/TCP 服务）。
+
+### 34.5 仍未做
+
+- `dns.listen` 只做服务端，DoQ / DoH server 端不做。
+- 监听 socket 不做 SO_REUSEPORT / 多实例共享端口。
+- 与 TUN 的 :53 是两条独立入口，共用引擎缓存但不共用限流计数。
