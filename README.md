@@ -4635,3 +4635,91 @@ Windows，二进制 `-f cfg.yaml -tun -tun-log -tun-steal`：
 - `siphonge-svc` 的 `-tun-state` 状态文件名不含适配器名，不受影响。
 - README 里 §1~§51 的历史实测日志保留 `pv-tun` 原样——那是当时的真实输出，不改写历史记录；只有"当前默认值"这类声明性内容更新为 `siphonmi`。
 - `internal/tun/tun_windows.go` 整文件是 CRLF（历史遗留），`gofmt -l` 会列出它，但 `gofmt -w` 会产生 900 行全文件 diff，本轮不动，只保证改动行本身符合格式。
+
+## 53. TUN 偶发 FAIL 定性：Windows 上 Go runtime 的 netpoll 定时器句柄失效
+
+历史遗留现象：`go test ./internal/tun ./internal/api` 两包并行时，`internal/tun` 偶发 FAIL，堆栈尾指向 `tun_stack.go:218`（`startStack` 起的 goroutine），单包跑稳定。本节把它从"疑似泄漏/死锁"降级为一条有完整证据的工具链结论。
+
+### 53.1 完整失败现场（第一次真正抓到）
+
+`go test -v -count=1 -timeout 300s ./internal/tun ./internal/api`，第 20 轮：
+
+```
+=== RUN   TestUDPNatTrafficCountedOnce
+runtime: SetWaitableTimer failed; errno= 6
+fatal error: runtime: netpoll failed
+
+runtime stack:
+runtime.throw(...)
+	C:/Users/fan/sdk/go/src/runtime/panic.go:1245
+runtime.netpollQueueTimer(0x4c4b40)
+	C:/Users/fan/sdk/go/src/runtime/netpoll_windows.go:261
+runtime.netpoll(...)
+	C:/Users/fan/sdk/go/src/runtime/netpoll_windows.go:174
+```
+
+`errno 6` = `ERROR_INVALID_HANDLE`。失败点在 `=== RUN` 之后、任何测试断言执行之前。
+
+另外两次抓到的是同一个函数里的另一处：
+
+| 轮次 | API | errno | 含义 | 落在哪个测试 |
+| --- | --- | --- | --- | --- |
+| 第 2 次 | `NtCancelWaitCompletionPacket` | 3221225508 = `0xC0000008` | `STATUS_INVALID_HANDLE` | `TestGetConfigsReflectsTUN`（api 包） |
+| 第 3 次 | `NtCancelWaitCompletionPacket` | 3221225480 = `0xC0000010` | `STATUS_UNSUCCESSFUL` | `TestGetConfigsReflectsTUN`（api 包） |
+
+三次落在两个不同包的不同测试上，且都在测试刚开始时——与测试内容无关。
+
+### 53.2 复现率与对照组
+
+| 实验 | 结果 |
+| --- | --- |
+| 默认 16 核，`./internal/tun ./internal/api` 并行 | **3 / 70 轮失败（4.3%）**（20+25+25 轮，三次分别在第 20、11、14 轮） |
+| 同上但 `GOMAXPROCS=4` | 0 / 18 轮 |
+| 单包 `./internal/tun`，`-count=5`（同一进程跑 170 个测试） | 全绿 |
+| 单测 `TestUDPNatTrafficCountedOnce -count=20` | 全绿 |
+| 无项目代码的负载探针（16 goroutine 高频 `time.Timer` + 4 个 dial/close + 4 个分配，3s × 20 轮） | 全绿 |
+
+最后一项说明：单纯把机器压满不够，要复现还需要项目测试那种"每个用例起一套 gvisor netstack、并有大量线程创建/回收"的节奏。
+
+### 53.3 判定：runtime 的 per-M 句柄失效，不是测试逻辑问题
+
+go1.27.5 的 `src/runtime/netpoll_windows.go:242 netpollQueueTimer`：
+
+```go
+errno := stdcall(_NtCancelWaitCompletionPacket, mp.waitIocpHandle, 1)
+switch errno {
+case STATUS_CANCELLED, STATUS_SUCCESS:
+	dt := -delay / 100
+	if stdcall(_SetWaitableTimer, mp.waitIocpTimer, ...) == 0 {   // ← 第 1 次失败点
+		throw("runtime: netpoll failed")
+	}
+case STATUS_PENDING:
+	// 关联取消不了（竞态），这次不用高精度定时器
+default:
+	throw("runtime: netpoll failed")                              // ← 第 2/3 次失败点
+}
+```
+
+`mp.waitIocpTimer` / `mp.waitIocpHandle` 是 **per-M（每个 OS 线程）** 的：`os_windows.go:871` 的 `minit` 里创建，`os_windows.go:941` 的 `mfinal` 里关闭并置 0。仓库里没有任何 `CloseHandle` 触及它们（全文只有 `procinfo`、`siphonge-svc` 处理自己的进程句柄）。
+
+也就是说：那一瞬间，当前 M 上的定时器/完成包句柄已经无效。这是 **Windows + 高 P + 线程频繁扩缩时 runtime 自己的窗口**，不是 SiphonGe 的断言写错、goroutine 泄漏或死锁。
+
+按排查四分类对号：
+
+- goroutine 没退出：dump 里 `writeLoop` 都停在 `channel.ReadContext`，是正常阻塞，且有 `Close` 路径。
+- 断言窗口太紧：失败发生在断言之前，改 Sleep/放宽断言无效。
+- 资源共享竞争：测试各自起 fake device，不共享端口与全局状态。
+- 真死锁：dump 呈"全部阻塞在正常等待点"，且进程是被 `throw` 打死的，不是卡死。
+
+### 53.4 影响面与规避
+
+- **产物运行时**：线程数稳定、没有测试那种反复起停，命中概率远低于测试场景；即使命中也是进程 fatal 退出、不会静默写错数据。
+- **本地/CI 回归**：多包并行改为 `-p 1`（实测 6.8s → 约 11s），或 `GOMAXPROCS=4`。不要为此改测试断言。
+- **上游**：需要在 Go issue 里确认这条路径，是否有修复版本；本机 `GOPROXY=off`，暂时无法换版本做对照。
+
+### 53.5 复现脚本
+
+`C:\Users\fan\AppData\Local\Temp\failhunt\`（临时目录，未入库）：
+
+- `stat.ps1 -Rounds N [-Gomax 4]`：每轮独立 `round-NN.log`，失败即复制成 `FAIL-NN.log`，`rounds.txt` 记退出码、耗时、首条失败原因与最后一条 `=== RUN`。
+- `probe\main.go`：无项目代码的负载对照。
