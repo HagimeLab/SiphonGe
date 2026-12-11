@@ -42,7 +42,7 @@ func main() {
 	tunOn := flag.Bool("tun", false, "启用 WinTun 虚拟网卡（需管理员 + exe 同目录 wintun.dll）")
 	tunState := flag.String("tun-state", "", "TUN 开关状态文件（传入时：起停状态落盘，重启后自动恢复）")
 	tunCheck := flag.Bool("tun-check", false, "只做 TUN 前置检查后退出")
-	tunName := flag.String("tun-name", "pv-tun", "TUN 适配器名")
+	tunName := flag.String("tun-name", "siphonmi", "TUN 适配器名")
 	tunMTU := flag.Int("tun-mtu", 1500, "TUN MTU")
 	tunAddr := flag.String("tun-ip", "198.18.0.1", "TUN 网卡地址")
 	tunDNS := flag.String("tun-dns", "1.1.1.1", "下发给应用的 DNS")

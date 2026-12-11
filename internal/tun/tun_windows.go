@@ -346,7 +346,7 @@ func (t *Tun) configureIPv6() error {
 }
 
 // otherTunnel 检查是否已有别的网卡在接管全局流量。
-// 判据：默认路由（0.0.0.0/0）指向一张「非物理、非 pv-tun」的网卡。
+// 判据：默认路由（0.0.0.0/0）指向一张「非物理、非自家」的网卡。
 // Clash Verge / Mihomo 的 Meta Tunnel、WireGuard、Tailscale 都属于这一类。
 //
 // 一次 PowerShell 调用把路由和网卡都取回来（只在启动时跑一次，约 100ms）。
@@ -375,7 +375,7 @@ func otherTunnel() (string, bool) {
 			continue
 		}
 		desc := parts[1]
-		if strings.HasPrefix(desc, "pv-tun") || isPhysicalName(desc) {
+		if isOwnAdapterName(desc) || isPhysicalName(desc) {
 			continue
 		}
 		return desc, true
@@ -385,7 +385,7 @@ func otherTunnel() (string, bool) {
 
 // otherTunnelNative 是 otherTunnel 的原生实现：读路由表 + 网卡描述，不起任何进程。
 // 判据与 PowerShell 版一致：默认路由的下一跳不是 0.0.0.0，且所在网卡既不是物理网卡
-// 也不是 pv-tun 自己。返回 err 只表示"原生查询不可用"，由调用方回退 PowerShell。
+// 也不是自家适配器。返回 err 只表示"原生查询不可用"，由调用方回退 PowerShell。
 func otherTunnelNative() (string, bool, error) {
 	routes, err := nativeDefaultRoutes()
 	if err != nil {
@@ -397,12 +397,21 @@ func otherTunnelNative() (string, bool, error) {
 		if desc == "" {
 			continue
 		}
-		if strings.HasPrefix(desc, "pv-tun") || isPhysicalName(desc) {
+		if isOwnAdapterName(desc) || isPhysicalName(desc) {
 			continue
 		}
 		return desc, true, nil
 	}
 	return "", false, nil
+}
+
+// isOwnAdapterName 判断网卡描述是否属于 SiphonGe 自己。
+//
+// Wintun 遇到重名会自动加 " 2" 这类后缀，所以按前缀判；改名前的 "pv-tun"
+// 必须继续认——旧机器上可能还留着那个适配器，不认就会把它当成"别人的 TUN"
+// 而拒绝启动（这正是当初不敢改名的原因，现在两边都认）。
+func isOwnAdapterName(desc string) bool {
+	return strings.HasPrefix(desc, DefaultName) || strings.HasPrefix(desc, "pv-tun")
 }
 
 // isPhysicalName 粗判物理网卡：以太网/WLAN/无线/Intel/Realtek/MediaTek 之类。
@@ -703,7 +712,7 @@ func physicalInterfaceIndex(excludeNames ...string) (int, error) {
 }
 
 // tunnelIfIndexes 返回所有隧道型适配器的 ifIndex（含 IPv6 index）。
-// wintun 建的 pv-tun、mihomo 建的 Meta Tunnel 都是 IF_TYPE_TUNNEL(131)。
+// wintun 建的 siphonmi（旧版是 pv-tun）、mihomo 建的 Meta Tunnel 都是 IF_TYPE_TUNNEL(131)。
 func tunnelIfIndexes() map[int]bool {
 	out := make(map[int]bool, 4)
 	var size uint32 = 64 * 1024
@@ -718,7 +727,7 @@ func tunnelIfIndexes() map[int]bool {
 	}
 	if err != nil {
 		// 拿不到适配器类型就退化成"不排除"，靠默认路由本身兜底
-		// （SiphonGe 自己不加默认路由，所以默认路由不会是 pv-tun）。
+		// （SiphonGe 自己不加默认路由，所以默认路由不会是自家适配器）。
 		return out
 	}
 	for aa := (*windows.IpAdapterAddresses)(unsafe.Pointer(&buf[0])); aa != nil; aa = aa.Next {

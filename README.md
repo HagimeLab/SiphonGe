@@ -8,8 +8,9 @@
 > Windows 服务名 `SiphonGe`（显示名 `SiphonGe Proxy Core`）；IPC 套接字 `%ProgramData%\SiphonGe\control.sock`；
 > 服务日志 `%ProgramData%\SiphonGe\siphonge-svc.log`、内核日志 `siphonge-core.log`；TUN 状态文件 `siphonge-tun.state`；
 > 控制面版本串 `v1.19.0-SiphonGe`。
-> **故意不改的三处**：TUN 适配器名仍是 `pv-tun`（改名后旧机器上遗留的 wintun 适配器会被 `otherTunnel()` 认成"别人的 TUN"而拒绝启动）、
-> IPC 客户端 URL 里的假 host `http://pv`、环境变量 `PV_TUN_NETS`。
+> **TUN 适配器名已改为 `siphonmi`**（旧版是 `pv-tun`）。为了升级不炸：`isOwnAdapterName()` 同时认
+> `siphonmi*` 和 `pv-tun*` 两个前缀，旧机器上遗留的 `pv-tun` 适配器不会被 `otherTunnel()` 误判成"别人的 TUN"。
+> 仍然故意不改的两处：IPC 客户端 URL 里的假 host `http://pv`、环境变量 `PV_TUN_NETS`。
 >
 > **许可证：GPL-3.0**（全文见 `LICENSE`，第三方代码归属见 `NOTICE.md`）。选它的原因不是偏好，
 > 而是 `internal/congestion` / `internal/congestionv2` 是从 mihomo（GPL-3.0）逐字节移植的，
@@ -606,7 +607,7 @@ DNS 经隧道 1.1.1.1 返回真实记录（example.com → 172.66.147.243，未�
 | 参数 | 默认 | 说明 |
 |---|---|---|
 | `-tun` | 关 | 启用 WinTun 接管（需管理员 + wintun.dll） |
-| `-tun-name` | `pv-tun` | 适配器名 |
+| `-tun-name` | `siphonmi` | 适配器名（旧版默认 `pv-tun`，两个前缀都认） |
 | `-tun-mtu` | `1500` | MTU |
 | `-tun-ip` | `198.18.0.1` | 网卡地址（`/16`） |
 | `-tun-dns` | `1.1.1.1` | 下发给应用的 DNS（走隧道） |
@@ -4288,7 +4289,7 @@ Write at udp_nat.go:557  by natSess.readLoop
 | 开关 | 默认值 | 说明 |
 | --- | --- | --- |
 | `-tun` | false | 是否启动即接管；运行期由 `PATCH /configs {"tun":{"enable":...}}` 起停 |
-| `-tun-name` / `-tun-mtu` / `-tun-ip` / `-tun-dns` | pv-tun / 1500 / 198.18.0.1 / 1.1.1.1 | 改任一项需重建网卡（Restart） |
+| `-tun-name` / `-tun-mtu` / `-tun-ip` / `-tun-dns` | siphonmi / 1500 / 198.18.0.1 / 1.1.1.1 | 改任一项需重建网卡（Restart） |
 | `-tun-ipv6` | false | 显式指定时覆盖 YAML `ipv6` |
 | `-tun-fakeip` | true | 显式指定时覆盖 `dns.enhanced-mode` |
 | `-tun-fakeip-range` | 198.19.0.0/16 | 显式指定时覆盖 `dns.fake-ip-range` |
@@ -4602,3 +4603,35 @@ Retry 前后的 Initial 用不同 DCID（客户端按服务端给的 new DCID �
 **顺手记一个未定论的观察**：`/connections` 里那条 NAT UDP 会话的 `upload` 只显示 75（最后一次载荷大小），而这轮实际发上去的是 1235 + 1235 + 1200 + 75。`natSess.up` 在代码里是累加的（`s.up.Add`），所以更像是 `/connections` 的 UDP 条目上报语义问题，而不是丢包——两包都命中、出站也成功。此处不下结论，记为待核。
 
 **清理**：进程 kill、默认路由回到 `10.10.128.1`、无 `pv-tun` 适配器与 `198.18.*` 地址残留，`https://www.baidu.com` 返回 200。
+
+## 52. TUN 适配器改名：pv-tun → siphonmi
+
+### 52.1 改了什么
+
+| 位置 | 旧 | 新 |
+| --- | --- | --- |
+| `tun.Config.Name` 默认值 | `pv-tun` | `siphonmi`（`tun.DefaultName`） |
+| `-tun-name` 默认值 | `pv-tun` | `siphonmi` |
+| 自家适配器识别 | 前缀 `pv-tun` | 前缀 `siphonmi` **或** `pv-tun` |
+
+### 52.2 为什么两个前缀都要认
+
+`otherTunnel()` 的判据是"默认路由指向一张非物理、非自家的网卡"。升级前留下的 `pv-tun` 适配器如果不认，会被当成"别人的 TUN"而让启动直接失败——这正是当初不敢改名的原因。现在 `isOwnAdapterName()` 同时认两个前缀：新装的用 `siphonmi`，旧机器上残留的 `pv-tun` 仍然算自己，会被正常接管或清理。
+
+Wintun 重名时会自动加 `" 2"` 这类后缀，所以判定用前缀而不是等值。
+
+### 52.3 实机验证
+
+Windows，二进制 `-f cfg.yaml -tun -tun-log -tun-steal`：
+
+- `Get-NetAdapter`：`siphonmi` Up，InterfaceIndex 90，描述 `WireGuard Tunnel`（Wintun 的通用描述，与旧名一致）。
+- `Get-NetIPAddress`：`198.18.0.1/16 on siphonmi`。
+- `Get-NetRoute -InterfaceIndex 90`：`0.0.0.0/1`、`128.0.0.0/1` 均 metric=1，与该网卡一致。
+- 停止后：进程 0、无 `siphonmi`/`pv-tun` 适配器残留、默认路由回到 `10.10.128.1 on WLAN`、`https://www.baidu.com` 返回 200。
+
+### 52.4 影响面与没做的
+
+- `/configs` 的 `tun.device` 直接回 `cfg.Name`，无需另改。
+- `siphonge-svc` 的 `-tun-state` 状态文件名不含适配器名，不受影响。
+- README 里 §1~§51 的历史实测日志保留 `pv-tun` 原样——那是当时的真实输出，不改写历史记录；只有"当前默认值"这类声明性内容更新为 `siphonmi`。
+- `internal/tun/tun_windows.go` 整文件是 CRLF（历史遗留），`gofmt -l` 会列出它，但 `gofmt -w` 会产生 900 行全文件 diff，本轮不动，只保证改动行本身符合格式。

@@ -30,6 +30,13 @@ import (
 // 编译期断言：*dnsx.Engine 必须满足 TUN 侧的 Engine 接口（热重载代理同理）。
 var _ Engine = (*dnsx.Engine)(nil)
 
+// DefaultName 是 TUN 适配器默认名。
+//
+// 改名前的版本用 "pv-tun"。旧机器上可能还留着那个名字的适配器，所以
+// isOwnAdapterName 同时认两个前缀——否则升级后会把自家遗留适配器当成
+// "别人的 TUN"而拒绝启动。
+const DefaultName = "siphonmi"
+
 // device 是 TUN 设备的最小抽象。Windows 侧由 golang.zx2c4.com/wireguard/tun.Device
 // （WinTun 适配器）满足；Android 侧由 VpnService 给的 fd 包装满足——单包读写，
 // 用 1 个元素的 buf 切片调用同一套接口。
@@ -62,7 +69,7 @@ type UDPSession interface {
 
 // Config 是 TUN 的全部可调项。
 type Config struct {
-	Name        string        // 适配器名，默认 pv-tun
+	Name        string        // 适配器名，默认 siphonmi（见 DefaultName）
 	MTU         int           // 默认 1500
 	Addr        string        // 网卡地址，默认 198.18.0.1
 	PrefixLen   int           // 默认 16
@@ -108,7 +115,7 @@ type Config struct {
 
 func (c *Config) fill() {
 	if c.Name == "" {
-		c.Name = "pv-tun"
+		c.Name = DefaultName
 	}
 	if c.MTU == 0 {
 		c.MTU = 1500
