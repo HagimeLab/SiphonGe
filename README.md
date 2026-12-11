@@ -2513,3 +2513,37 @@ BenchmarkSS2022ConnWrite-16    5000    176.0 ns/op    1704 MB/s    0 B/op    0 a
 改之前是每写一次 16.4KB 分配，这一步把稳态写路径压到零分配（属主在写侧串行，
 复用不存在数据竞争）。UDP 侧没有等价的离线基准（`WriteTo` 要真 `*net.UDPConn`），
 收益按分配次数算：每包从 3 次降到 2 次（`plain` + 输出缓冲）。
+
+## 23. 混合入站的并发加固（2026-12-11）
+
+TUN 链路一直有硬顶（`MaxTCP=2048`、`MaxUDP=2048`、`MaxUDPPer=64`、DNS 独立 256），
+但显式代理端口没有对应的一层。这轮把 `internal/inbound` 补齐：
+
+- **Accept 失败不再退出**：FD 打满时内核会持续返回 `EMFILE`，旧代码直接 `return err`，
+  `main.go` 只打一行日志 —— 代理端口从此永久不接连接，只能重启进程。现在区分
+  `net.ErrClosed`（真关闭，退出）和资源类错误（10ms 起步翻倍退避、封顶 1s、继续接），
+  `acceptErrs` 计数进日志（首条 + 每 100 条），不刷屏。
+- **并发名额**：`sem` 通道大小 2048（与 TUN `MaxTCP` 对齐），在起协程**之前**扣，
+  满了就停止 `Accept`，新连接留在 backlog 排队 —— 压制的是协程和 FD 的上限，
+  不是拒绝服务。
+- **握手期 deadline 真正生效**：旧代码 `Peek(1)` 读到第一个字节就把读写 deadline
+  全清零，10 秒窗口形同虚设，客户端发 1 字节即可无限挂住（slowloris）。现在绝对
+  deadline 覆盖到「请求读完 + 目标拨通」：隧道建立后才在 `tunnel()` 里清除；明文
+  HTTP 读完请求头后改按 60 秒单向空闲续期（大文件下载不受总时长限制）；
+  SOCKS5 UDP ASSOCIATE 的控制连接在入口处清掉（它的寿命等于整个关联）。
+- **隧道空闲回收**：`tunnel()` 客户端侧包 `netx.WithIdle(10min)`，和 TUN 侧一致。
+  对端不回 FIN 的死隧道不会再一直占着出站连接和租约。
+- **明文 HTTP 拨号兜底**：`serveHTTP` 的 `DialContext` 用 `m.timeout` 包一层 ctx。
+  直连/各出站的 TCP 握手本来就有 10s，但链式代理（`dialer-proxy`）只认 ctx。
+- **SOCKS5 UDP 按目的地址记忆路由**：`get(dst)` 之前是每包先跑一次规则匹配
+  （665ns 量级）再查会话缓存，命中时把刚拿到的租约丢掉；现在 `byDst` 直接命中，
+  高 PPS 的 QUIC/游戏不再每包做一次 `route` + `procinfo.LookupUDP`。会话被摘掉时
+  记忆一并失效，不会指回已关闭的会话。
+
+新增 `internal/inbound/hardening_test.go`：`TestServeSurvivesAcceptError`（注入 3 次
+Accept 失败后仍能握手）、`TestNextAcceptBackoff`、`TestMixedConnCapBlocksAccept`
+（名额占满时新连接排队、释放后被接进来）、`TestUDPSessionPoolCachesRouteByDst`
+（同目的只路由一次、换目的重新路由、会话摘除后记忆失效）。
+
+实机冒烟（仅 mixed 入站，无 TUN、不动系统代理）：HTTP `204`、`socks5h` `204`、
+`--socks5-hostname` 走 UDP DNS `204`，进程退出后无残留。

@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/HagimeLab/SiphonGe/internal/outbound"
 	"github.com/HagimeLab/SiphonGe/internal/procinfo"
@@ -23,6 +24,9 @@ import (
 // 包格式：[RSV 00 00][FRAG][ATYP][ADDR][PORT][DATA]。
 // 这条 TCP 控制连接的生命周期就是这个 UDP 关联的生命周期 —— 客户端关掉它，我们就拆。
 func (m *Mixed) serveUDPAssociate(c net.Conn) (int64, int64, error) {
+	// 控制连接的生命周期就是整个关联：这里必须清掉入站握手期的绝对 deadline，
+	// 否则 10 秒后关联会被自己掐断。
+	_ = c.SetDeadline(time.Time{})
 	lip := net.IP{127, 0, 0, 1}
 	if ta, ok := c.LocalAddr().(*net.TCPAddr); ok {
 		lip = ta.IP
@@ -147,7 +151,10 @@ type udpSessionPool struct {
 
 	mu       sync.Mutex
 	sessions map[string]*pooledUDP
-	nextID   uint64
+	// byDst 是「目的地址 → 会话」的路由记忆：同一关联里同一个目的的高 PPS 流量
+	// 不再每包跑一次规则匹配 + 进程反查（udpRuleCtx 里带 procinfo.LookupUDP）。
+	byDst  map[string]*pooledUDP
+	nextID uint64
 }
 
 // pooledUDP 把会话、出站租约和身份绑在一起。id 用来判断"池里那条是不是我"，
@@ -211,6 +218,7 @@ func newUDPSessionPool(m *Mixed, onPacket func(string, []byte)) *udpSessionPool 
 		m:        m,
 		onPacket: onPacket,
 		sessions: make(map[string]*pooledUDP),
+		byDst:    make(map[string]*pooledUDP),
 	}
 }
 
@@ -236,6 +244,14 @@ func (p *udpSessionPool) srcOf() netip.AddrPort {
 }
 
 func (p *udpSessionPool) get(dst string) (*pooledUDP, error) {
+	// 快路径：这个目的已经路由过了，直接复用，不再跑规则匹配。
+	p.mu.Lock()
+	hit := p.byDst[dst]
+	p.mu.Unlock()
+	if hit != nil {
+		return hit, nil
+	}
+
 	ls, d := p.m.route(udpRuleCtx(dst, p.srcOf()))
 	if ls == nil {
 		return nil, fmt.Errorf("没有可用出站")
@@ -250,6 +266,7 @@ func (p *udpSessionPool) get(dst string) (*pooledUDP, error) {
 
 	p.mu.Lock()
 	if ps, ok := p.sessions[key]; ok {
+		p.byDst[dst] = ps
 		p.mu.Unlock()
 		ls.Release()
 		ps.trackDst(dst, d)
@@ -264,6 +281,7 @@ func (p *udpSessionPool) get(dst string) (*pooledUDP, error) {
 	}
 	p.mu.Lock()
 	if ps, ok := p.sessions[key]; ok {
+		p.byDst[dst] = ps
 		p.mu.Unlock()
 		_ = s.Close()
 		ls.Release()
@@ -273,6 +291,7 @@ func (p *udpSessionPool) get(dst string) (*pooledUDP, error) {
 	p.nextID++
 	ps := &pooledUDP{key: key, id: p.nextID, s: s, ls: ls, src: p.src}
 	p.sessions[key] = ps
+	p.byDst[dst] = ps
 	p.mu.Unlock()
 
 	ps.trackDst(dst, d)
@@ -316,6 +335,12 @@ func (p *udpSessionPool) evict(ps *pooledUDP) {
 		return
 	}
 	delete(p.sessions, ps.key)
+	// 目的地址记忆一并清掉，否则后面来的包会继续命中这条已关闭的会话。
+	for dst, v := range p.byDst {
+		if v == ps {
+			delete(p.byDst, dst)
+		}
+	}
 	p.mu.Unlock()
 	ps.dropAll()
 	_ = ps.s.Close()
@@ -329,6 +354,7 @@ func (p *udpSessionPool) closeAll() {
 		list = append(list, ps)
 	}
 	p.sessions = make(map[string]*pooledUDP)
+	p.byDst = make(map[string]*pooledUDP)
 	p.mu.Unlock()
 	for _, ps := range list {
 		ps.dropAll()

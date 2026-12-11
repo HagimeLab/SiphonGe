@@ -5,8 +5,10 @@ import (
 	"bufio"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/netip"
@@ -40,14 +42,34 @@ type Mixed struct {
 	route   RouteFunc
 	timeout time.Duration
 
+	// sem 是并发连接名额：在起协程之前扣，满了就不 Accept（backlog 顶住爆发）。
+	// 没有它的话，混合端口被打满时协程和 FD 会一路吃到底，最后连面板/出站都开不出来。
+	sem chan struct{}
+
+	// idle 是隧道建立后的空闲回收时长。TUN 侧一直有 netx.WithIdle，显式代理侧之前没有，
+	// 对端不回 FIN 的死隧道会一直占着出站连接和租约。
+	idle time.Duration
+
+	// acceptErrs 记 Accept 失败次数，仅在调试口径里暴露，便于判断是不是被 FD 上限打过。
+	acceptErrs atomic.Int64
+
 	active atomic.Int64
 	total  atomic.Int64
 	up     atomic.Int64
 	down   atomic.Int64
 }
 
+// defaultMaxConns 是混合入站的并发连接上限，与 TUN 的 MaxTCP 默认值对齐。
+const defaultMaxConns = 2048
+
 func NewMixed(ln net.Listener, route RouteFunc) *Mixed {
-	return &Mixed{ln: ln, route: route, timeout: 10 * time.Second}
+	return &Mixed{
+		ln:      ln,
+		route:   route,
+		timeout: 10 * time.Second,
+		sem:     make(chan struct{}, defaultMaxConns),
+		idle:    10 * time.Minute,
+	}
 }
 
 func (m *Mixed) Addr() string {
@@ -99,6 +121,7 @@ func (m *Mixed) Close() error {
 
 // Serve 阻塞地接受连接。
 func (m *Mixed) Serve() error {
+	var backoff time.Duration
 	for {
 		m.mu.Lock()
 		ln, gen, dead := m.ln, m.gen, m.dead
@@ -118,19 +141,46 @@ func (m *Mixed) Serve() error {
 			if swapped {
 				continue
 			}
-			return err
+			if errors.Is(err, net.ErrClosed) {
+				return err
+			}
+			// FD 打满时 Accept 会持续返回 EMFILE/ENFILE，连接被内核丢弃时是 ECONNABORTED。
+			// 这些都不是"监听器坏了"：直接 return 等于代理端口永久不再接连接，只能重启进程。
+			// 退避后继续接，日志按次数记，不刷屏。
+			backoff = nextAcceptBackoff(backoff)
+			if n := m.acceptErrs.Add(1); n == 1 || n%100 == 0 {
+				log.Printf("入站 Accept 失败 %d 次（最近: %v），%v 后重试", n, err, backoff)
+			}
+			time.Sleep(backoff)
+			continue
 		}
+		backoff = 0
+		m.sem <- struct{}{}
 		m.total.Add(1)
 		m.active.Add(1)
 		go func() {
+			defer func() { <-m.sem }()
 			defer m.active.Add(-1)
 			m.handle(c)
 		}()
 	}
 }
 
+// nextAcceptBackoff 让 Accept 连续失败时按 10ms 起步翻倍，封顶 1s，避免空转打满 CPU。
+func nextAcceptBackoff(cur time.Duration) time.Duration {
+	if cur <= 0 {
+		return 10 * time.Millisecond
+	}
+	if cur *= 2; cur > time.Second {
+		return time.Second
+	}
+	return cur
+}
+
 func (m *Mixed) handle(c net.Conn) {
 	defer c.Close()
+	// 握手阶段是绝对 deadline：从连上到"把请求读完 / 目标拨通"必须在这个窗口内完成。
+	// 隧道建立后才在 tunnel 里清掉，改由空闲超时兜底。
 	_ = c.SetDeadline(time.Now().Add(m.timeout))
 	br := bufio.NewReaderSize(c, 4096)
 
@@ -138,9 +188,6 @@ func (m *Mixed) handle(c net.Conn) {
 	if err != nil {
 		return
 	}
-	// 握手阶段结束后清除超时，隧道阶段由 keep-alive 与半关闭管理
-	_ = c.SetReadDeadline(time.Time{})
-	_ = c.SetWriteDeadline(time.Time{})
 
 	var up, down int64
 	if head[0] == 0x05 {
@@ -332,9 +379,18 @@ func (m *Mixed) serveHTTP(c net.Conn, br *bufio.Reader) (int64, int64, error) {
 	req.RequestURI = ""
 	removeHopByHop(req.Header)
 
+	// 请求头已经读完：握手期的绝对 deadline 到此为止，改按"单次读写间隔"续期。
+	// 不能留 10s 绝对值——明文 HTTP 可能是几百兆的下载，那会中途砍断；
+	// 也不能完全不设——慢速发请求体的客户端会把协程一直占住。
+	_ = c.SetDeadline(time.Time{})
+
 	tr := &http.Transport{
 		DisableKeepAlives: true,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			// 请求 ctx 本身没有 deadline（客户端连接不设总超时），拨号这一段自己兜住：
+			// 直连/各出站的 TCP 握手本来就有 10s，但链式代理（dialer-proxy）只认 ctx。
+			dctx, cancel := context.WithTimeout(ctx, m.timeout)
+			defer cancel()
 			host, portStr, _ := net.SplitHostPort(addr)
 			port, _ := strconv.Atoi(portStr)
 			rc := &rule.Ctx{Network: "tcp", DstPort: uint16(port)}
@@ -352,7 +408,7 @@ func (m *Mixed) serveHTTP(c net.Conn, br *bufio.Reader) (int64, int64, error) {
 			if ob == nil {
 				return nil, fmt.Errorf("没有可用出站")
 			}
-			conn, err := ob.OB.Dial(ctx, network, addr)
+			conn, err := ob.OB.Dial(dctx, network, addr)
 			if err != nil {
 				ob.Release()
 				return nil, err
@@ -367,9 +423,10 @@ func (m *Mixed) serveHTTP(c net.Conn, br *bufio.Reader) (int64, int64, error) {
 	defer tr.CloseIdleConnections()
 
 	// 明文 HTTP 也要计入上下行：请求体走上行、响应体走下行。
+	// 两个方向各自按"单次 io 间隔"续 deadline（httpIdle），大文件传输不受总时长限制。
 	var body *countReadCloser
 	if req.Body != nil {
-		body = &countReadCloser{ReadCloser: req.Body}
+		body = &countReadCloser{ReadCloser: req.Body, c: c, idle: httpIdle}
 		req.Body = body
 	}
 
@@ -380,7 +437,7 @@ func (m *Mixed) serveHTTP(c net.Conn, br *bufio.Reader) (int64, int64, error) {
 	}
 	defer resp.Body.Close()
 
-	cw := &countWriter{w: c}
+	cw := &countWriter{w: c, c: c, idle: httpIdle}
 	werr := resp.Write(cw)
 	var up int64
 	if body != nil {
@@ -389,13 +446,21 @@ func (m *Mixed) serveHTTP(c net.Conn, br *bufio.Reader) (int64, int64, error) {
 	return up, cw.n, werr
 }
 
-// countWriter / countReadCloser 只为统计明文 HTTP 的字节数。
+// httpIdle 是明文 HTTP 每方向的空闲期限：一次读/写卡住超过它就放弃这条请求。
+const httpIdle = 60 * time.Second
+
+// countWriter / countReadCloser 只为统计明文 HTTP 的字节数，顺带按 io 续 deadline。
 type countWriter struct {
-	w io.Writer
-	n int64
+	w    io.Writer
+	n    int64
+	c    net.Conn
+	idle time.Duration
 }
 
 func (c *countWriter) Write(p []byte) (int, error) {
+	if c.c != nil {
+		_ = c.c.SetWriteDeadline(time.Now().Add(c.idle))
+	}
 	n, err := c.w.Write(p)
 	c.n += int64(n)
 	return n, err
@@ -403,10 +468,15 @@ func (c *countWriter) Write(p []byte) (int, error) {
 
 type countReadCloser struct {
 	io.ReadCloser
-	n int64
+	n    int64
+	c    net.Conn
+	idle time.Duration
 }
 
 func (c *countReadCloser) Read(p []byte) (int, error) {
+	if c.c != nil {
+		_ = c.c.SetReadDeadline(time.Now().Add(c.idle))
+	}
 	n, err := c.ReadCloser.Read(p)
 	c.n += int64(n)
 	return n, err
@@ -440,6 +510,10 @@ func (m *Mixed) tunnel(c net.Conn, br *bufio.Reader, ob outbound.Outbound, targe
 		}
 	}
 
+	// 隧道已经通了：握手期的绝对 deadline 到这里才失效，之后由空闲超时接管。
+	// 客户端侧包 netx.WithIdle，和 TUN 侧一致；出站侧不包（各协议 SetDeadline 语义不一）。
+	_ = c.SetDeadline(time.Time{})
+
 	// 面板上的"关闭这条连接"要立刻断流，所以两边都关：只关远端的话，
 	// 上行方向会一直挂着等客户端自己收尾。
 	tc := track.Default().Add(meta, func() error {
@@ -450,7 +524,8 @@ func (m *Mixed) tunnel(c net.Conn, br *bufio.Reader, ob outbound.Outbound, targe
 	defer tc.Done()
 
 	// 客户端侧：读 = 上行，写 = 下行。
-	up, down := netx.Bidirectional(track.WrapClient(&bufferedConn{Conn: c, r: br}, tc), remote)
+	client := netx.WithIdle(&bufferedConn{Conn: c, r: br}, m.idle)
+	up, down := netx.Bidirectional(track.WrapClient(client, tc), remote)
 	return up, down, nil
 }
 

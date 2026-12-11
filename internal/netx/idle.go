@@ -9,9 +9,10 @@ import (
 // idleConn 给连接加空闲超时：每次读写前把 deadline 往后推 idle。
 //
 // 为什么不用固定 deadline：固定 deadline 会把正在传数据的连接也砍掉。
-// 为什么只包 TUN 侧：出站侧各种协议包装（TLS / VMess / XHTTP / Mux）实现
-// SetDeadline 的语义各不相同（有的直接取消流、有的干脆是空实现），包在它们外面
-// 风险大于收益；TUN 侧一旦超时，转发循环返回，两边的连接都会一起关掉。
+// 为什么只包"我们自己完全掌控"的那一侧（TUN 客户端连接、Mixed 入站客户端连接）：
+// 出站侧各种协议包装（TLS / VMess / XHTTP / Mux）实现 SetDeadline 的语义各不相同
+// （有的直接取消流、有的干脆是空实现），包在它们外面风险大于收益；入站侧一旦超时，
+// 转发循环返回，两边的连接都会一起关掉。
 type idleConn struct {
 	net.Conn
 	idle time.Duration
