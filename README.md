@@ -4581,3 +4581,24 @@ Retry 前后的 Initial 用不同 DCID（客户端按服务端给的 new DCID �
 新增 4 个用例：`CoalescedMixedDCIDNotMerged`、`HitKeepsOtherCtx`、`RangeLimit`、`FrameLimit`。数字见 §51.7（该节已按修复后结果更新）。
 
 仍然没做的与 §51.8 一致：Windows 实机真实拆包 ClientHello 验证、Handshake 层重组、连接迁移跟踪。三条修复都属于"嗅探侧边界"，不改变转发路径。
+
+### 51.10 Windows TUN 实机验证（拆包 ClientHello）
+
+§51.8 里挂着的"实机拆包场景未验证"这一条，本轮补上。
+
+**环境**：Windows + WLAN `10.10.135.105`（网关 `10.10.128.1`），二进制 `siphonge-core.exe`（HEAD `413bdc0`），启动参数 `-f cfg.yaml -tun -tun-log -tun-steal -api 127.0.0.1:19190`，配置含 `sniffer: {enable: true, override-destination: true}` 与 `MATCH,DIRECT`。
+
+**方法**：构造一个 976 字节的 ClientHello（尾部补 900 字节，模拟带 key_share 的真实尺寸），把 TLS handshake 记录拆成两半，各装进一个独立 Initial（每个都 PADDING 到 1200，实包 1235 字节），从本机 UDP socket 间隔 40ms 发往 `93.184.216.34:443`。这是构造的 QUIC 载荷，但走的是真实 TUN → NAT → DIRECT 出站数据面。
+
+**结果**：
+
+- 两个探针轮次各产生一次 `[TUN] udp 嗅探 quic → qsplit.siphonge.test`。第一包到达时日志无命中，第二包到达才命中——说明重组确实在两个 datagram 之间完成，也说明 §51.5 那条"`targetOf` 早返回分支必须继续喂重组器"的修复是必需的，不是防御性代码。
+- 首字节带长头位、但 version=0 的 1200 字节垃圾包（目标是 `1.1.1.1:443`）：无命中、无异常，进程稳定，普通流量继续通过。
+- 200 轮压测（每轮一个垃圾长头包 + 一个 900 字节普通载荷，各用独立源端口，共 400 包）：QUIC 命中数保持 0 增，无 panic，进程存活、内存无异常增长。解不开的长头包不会占重组状态。
+- 同目标（`93.184.216.34:443`）后续的普通载荷（75 字节）继续被转发，`/connections` 有对应 UDP 条目。
+
+**没拿到的样本**：真实浏览器/客户端的拆包 ClientHello。本机 `curl 8.22` 未编入 HTTP/3；headless Chrome 加 `--enable-quic --origin-to-force-quic-on=cloudflare-quic.com:443` 也没发出可观测的 QUIC 握手（推测是 TUN 接管后 Chrome 的 QUIC 探测走了回落路径）。所以"真实客户端产生拆包 ClientHello"这一条仍然缺样本，结论只覆盖"构造的 Initial 在真实数据面上被正确重组"。
+
+**顺手记一个未定论的观察**：`/connections` 里那条 NAT UDP 会话的 `upload` 只显示 75（最后一次载荷大小），而这轮实际发上去的是 1235 + 1235 + 1200 + 75。`natSess.up` 在代码里是累加的（`s.up.Add`），所以更像是 `/connections` 的 UDP 条目上报语义问题，而不是丢包——两包都命中、出站也成功。此处不下结论，记为待核。
+
+**清理**：进程 kill、默认路由回到 `10.10.128.1`、无 `pv-tun` 适配器与 `198.18.*` 地址残留，`https://www.baidu.com` 返回 200。
