@@ -4381,3 +4381,65 @@ Windows 实机（`bin\siphonge-core.exe`，混合入站 + API，不接管 TUN）
 - redir 入站（`redir-port`）没有实现，也不打算在配置面封版阶段补；
 - `log-level` 没有真正接入日志分级：`logbuf` 的级别是按关键字推断的，真要精确分级得改所有 `log.Printf` 调用点；
 - `dns.ipv6`、`dns.enhanced-mode` 的其它取值（如 `normal`）仍是"解析保留"。
+## 50. QUIC 嗅探第一阶段：ACK 帧解析与 Coalesced Packet 遍历
+
+基线 `19829e1`。本阶段只修 `internal/sniff` 里 QUIC Initial 嗅探的两个局部缺陷，**不实现跨 datagram 的 CRYPTO 重组**（留到下一阶段，按计划在此暂停）。
+
+### 50.1 问题
+
+1. **遇到 ACK 就放弃整包**。`cryptoTLSHandshake` 的帧循环遇到未实现类型直接 `b = nil`。客户端重传 Initial 时 ACK 常排在 CRYPTO 之前，这类包一个 SNI 都取不到——QUIC 站点域名嗅探实际是漏的。
+2. **只认 datagram 的第一个包**。`parseQUICInitial` 把整个 datagram 当作一个 Initial。"首包塞满 PADDING、第二个 Initial 才放 ClientHello"的形态完全采不到；而 `decrypt` 里还有 `if end > len(pkt) { end = len(pkt) }` 的截断兜底，一旦开始迭代就会把后续包的字节读进样本和密文。
+
+### 50.2 实现
+
+**Frame Parser（`quic_frame.go`，提交 `aaa058b`）**
+
+- `skipACKFrame` 按 RFC 9000 §19.3 逐字段解析：`Largest Acknowledged` / `ACK Delay` / `ACK Range Count` / `First ACK Range` / `(Gap, Range Length) × Count`，ACK_ECN 再多三个 ECN 计数；返回真实消耗长度，调用方按它推进。
+- `ACK Range Count` 上限 128（`maxACKRanges`）：嗅探在首包路径上，不能让畸形包用超大 count 空转，也不为它分配内存。
+- 字段截断 / 非法 VarInt / 超限 count → 本包判失败，**不做"猜一个长度跳过去"**——那会把后面的 CRYPTO 解到错位字节上，可能产出看起来合法的垃圾 SNI。
+- 其它未实现帧仍只终止当前包，已收集的 CRYPTO 不受影响。
+
+**包边界（同一提交）**
+
+- `quicInitial` 增加 `end = pnOffset + Length`；hp 采样、packet number、密文切片全部以包自身结尾为界，删掉"截到 datagram 尾"的兜底。`Length` 超出 datagram 在 `parseQUICInitial` 阶段就直接失败。
+
+**Packet Iterator（`quic_packet.go`，提交 `4196eba`）**
+
+- `quicServerName` 改为按包迭代：每个包长度只取自它自己的 `Length`，从 `q.end` 继续；绝不用 datagram 剩余长度代替。
+- `quicPacketSpan` 处理不需要解密的包：按 Long Header 结构（`dcidLen/dcid/scidLen/scid/[token]/Length`）精确算跨度后跳过（Handshake、0-RTT、支持的版本之外的包能被跨过）。
+- Retry（v1 `typ=0x03`、v2 `typ=0x00`）与版本协商包没有 `Length`，返回失败让迭代停止；短头包（首字节 `0x80` 位为 0）同样停止——三种情形都不猜边界。
+- 只解密 v1/v2 Initial；同一 datagram 内多个 Initial 各自按自己的 DCID 派生密钥（RFC 9001 §5.2，客户端会保持一致），不引入跨包状态。
+- 失败一律只是"未命中"，不影响数据面转发；不创建持久状态、不无界分配。
+
+### 50.3 测试
+
+新增 13 个用例（`quic_test.go` 5 组 + `quic_packet_test.go` 8 个），原有 3 个保持不变：
+
+| 类别 | 用例 | 结果 |
+| --- | --- | --- |
+| ACK | ACK 在 CRYPTO 前 / 后 | 均解出 SNI |
+| ACK_ECN | 在 CRYPTO 前（多 3 个 ECN 计数） | 解出 SNI |
+| 多 Range | `count=3`，含 1/2 字节混合 varint | 解出 SNI |
+| 畸形 ACK | ACK 截断 / ACK_ECN 截断 / 非法 VarInt（`0xC0` 后无字节）/ Range Count 超限 / Range 缺 Length | 全部未命中、不 panic |
+| Coalesced | 两个 Initial（首个带 / 第二个才带 ClientHello） | 均命中 |
+| Coalesced | Initial → Handshake → Initial | 跳过 Handshake 后取到第三个包的 SNI |
+| Coalesced | 首包 Length 超 datagram / 第二个包畸形 / 短头在末尾 | 未命中、不 panic |
+| 边界 | 尾部垃圾 / `quicPacketSpan` 的 Handshake、Retry、版本协商、短头分支 | 符合预期 |
+| 健壮性 | 2000 轮随机 datagram（含"真包 + 随机尾"） | 无 panic |
+
+测试构造器拆成 `buildQUICInitialFrames`（自动补 1200 字节 PADDING）与 `buildQUICInitialRaw`（原样 payload）。截断类用例必须用后者：Initial 尾部补的 `0x00` 会被 ACK 的 varint 读成字段，把截断填成合法值，测试就成了假的。
+
+### 50.4 验证
+
+- `go test ./internal/sniff/ -count=3`：0.741s，全绿。
+- `go test -race ./internal/sniff/`：1.654s，无竞争报告（本包无共享可变状态，主要确认解析路径无隐藏共享）。
+- 19 包全量（`-count=1 -timeout 300s`）：全绿，`internal/tun` 3.884s。
+- `go vet ./internal/sniff/`：干净；`gofmt -l`：无输出。
+- 构建：core 18,327,552 → **18,331,648**（+4,096，页对齐）；android-arm64 **18,415,910 未变**，用 Latin1 字节检索确认 `skipACKFrame`、`quicPacketSpan` 均在产物内（`maxACKRanges` 被内联，符合预期）。
+- Windows 实机：**本轮未做 TUN 实跑**。嗅探改动是纯解析路径，未改 TUN/入站接线；实机 QUIC 嗅探验证（真实浏览器访问 QUIC 站点、观察 sniff 日志命中域名）留到跨 datagram 重组完成后的整段验证，避免重复起停 TUN。
+
+### 50.5 明确未做
+
+- **跨 datagram 的 CRYPTO 重组**：ClientHello 被拆到多个 UDP 包时仍会漏。这是下一阶段，需要按连接（DCID）维护短生命周期重组状态，与本阶段"零跨包状态"的约束冲突，按要求在此暂停。
+- v2 的 coalesced 用例只覆盖了跨包结构（v1 的真实加密包 + v2 的结构包），没有造 v2 真包样本：需要 v2 的 salt/type 位以外的加密细节与真实客户端样本，本轮无此素材。
+- 拓扑上"Initial 之后跟 0-RTT 再跟 Initial"未单独造样本，但 `quicPacketSpan` 对 0-RTT 走的是同一条 Length 分支，Handshake 用例已覆盖该分支。
