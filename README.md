@@ -2902,8 +2902,10 @@ Gemini 核对 27 节时给的两条收尾建议，体量小但都堵"用户以�
 
 面板（metacubexd / zashboard）上有"清空 fake-ip"按钮，之前打过来是 404。现在：
 
-- `fakePool.Flush()`：整表清空并把分配游标归 1，返回清掉的条数。清空后**从头开始**
-  分配，不能接着旧游标往后跑，否则反复清理会让假 IP 越用越散。
+- `fakePool.Flush()`：整表清空、返回清掉的条数，**刻意不重置分配游标**。下游系统 DNS /
+  浏览器还缓存着 TTL 60 秒的旧假 IP，游标归 1 会让新域名立刻复用池头地址、和旧缓存撞车
+  （旧缓存拿 `198.19.0.1` 建连却反查成另一个域名，轻则证书错配、重则串站）；沿当前游标
+  继续环形分配，刚释放的地址要几万次分配后才复用，天然隔开那 60 秒。
 - `Tun.FlushFakeIP()` / `Tun.FakeIPEnabled()`：把池能力暴露到 Tun 上。
 - API 侧新增独立接口 `FakeIPFlusher{ FlushFakeIP() (int, error) }`，**没有**塞进
   `TUNController`：Mixed-only、Android 壳没注入的场景下，接口必须能明确拒绝。
@@ -2930,7 +2932,7 @@ Android 上这两类规则是"编译得进去、永远不命中"：VpnService �
 ### 28.3 验证
 
 单测：`internal/api` 的 flush（204 / 没注入 400 / 清理器报错 400）、
-`internal/tun` 的 `fakePool.Flush`（条数、旧 IP 反查失败、重新从头分配）、
+`internal/tun` 的 `fakePool.Flush`（条数、旧 IP 反查失败、不立刻复用刚释放的地址）、
 `internal/rule` 的 `ProcessRules`（枚举顺序 / 无进程规则返回空）、
 `internal/router` 的 `warnProcessRules`（Android 有告警且只列 3 条 / 其它平台不告警 / 无进程规则不告警）。
 

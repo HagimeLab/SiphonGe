@@ -132,8 +132,9 @@ func TestFakePoolFlush(t *testing.T) {
 	if _, ok := p.Lookup(a); ok {
 		t.Fatal("清空后旧假 IP 不该还能反查到域名")
 	}
-	// 重新分配必须从头开始，不能接着清空前的游标往后跑（否则池会用得越来越散）
-	if got := p.Get("a.example.com"); got != a {
-		t.Fatalf("清空后重新分配应从池头开始，期望 %s，实际 %s", a, got)
+	// 游标不重置：下游 DNS 还缓存着旧假 IP（TTL 60s），立刻复用池头会串站。
+	// 沿当前游标继续分配，新地址必须和刚释放的那个不同。
+	if got := p.Get("a.example.com"); got == a {
+		t.Fatalf("清空后不该立刻复用刚释放的 %s（会和下游 60s 缓存撞车）", a)
 	}
 }

@@ -171,13 +171,17 @@ func (p *fakePool) Lookup(ip netip.Addr) (string, bool) {
 // 给面板的 POST /cache/fakeip/flush 用：用户切了规则、怀疑假 IP 缓存了旧映射时手动清。
 // 清空后仍在用旧假 IP 的连接会反查不到域名，按 IP 匹配规则（通常落到 IP-CIDR/GEOIP 或直连），
 // 这是"主动清缓存"的预期后果，不做特殊处理。
+//
+// **刻意不重置 p.next**：下游系统 DNS / 浏览器还缓存着上次下发的假 IP（TTL 60 秒）。
+// 一旦把游标归 1，紧接着的新域名就会拿到池头地址，和缓存里的旧映射撞车——旧缓存拿着
+// 198.19.0.1 来建连，反查却成了另一个域名，轻则证书错配，重则串站。沿当前游标继续
+// 环形分配，刚释放的那段地址要几万次分配之后才会被复用，远超 60 秒，天然隔离。
 func (p *fakePool) Flush() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	n := len(p.byDomain)
 	p.byDomain = make(map[string]*fakeEnt, 256)
 	p.byAddr = make(map[netip.Addr]*fakeEnt, 256)
-	p.next = 1
 	return n
 }
 
