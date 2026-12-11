@@ -2540,6 +2540,12 @@ TUN 链路一直有硬顶（`MaxTCP=2048`、`MaxUDP=2048`、`MaxUDPPer=64`、DNS
   高 PPS 的 QUIC/游戏不再每包做一次 `route` + `procinfo.LookupUDP`。会话被摘掉时
   记忆一并失效，不会指回已关闭的会话。
 
+另外收了一个判空配置的口径分裂：`sub.ParseBytes` 之前只按 `Stats.Proxies / ProxyProviders / ProxyGroups` 判
+"这是不是 clash yaml"，`looksLikeYAML` 却已经把顶格 `rules:` 当信号键 —— 纯 `DIRECT/REJECT` 规则
+分流配置（测试、CI、临时排查不带节点）会在最后一步被当成"认不出订阅格式"扔掉。判定条件补上
+`Stats.Rules > 0`（`parse.go` 里本来就按条累加），新增 `internal/sub/parsebytes_test.go` 覆盖
+"纯规则配置能加载 / 垃圾内容仍报错 / 分享链接照旧走 URI 分支"。
+
 新增 `internal/inbound/hardening_test.go`：`TestServeSurvivesAcceptError`（注入 3 次
 Accept 失败后仍能握手）、`TestNextAcceptBackoff`、`TestMixedConnCapBlocksAccept`
 （名额占满时新连接排队、释放后被接进来）、`TestUDPSessionPoolCachesRouteByDst`

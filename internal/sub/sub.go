@@ -73,7 +73,9 @@ func ParseBytes(b []byte, ref string) (*config.Config, error) {
 		}
 		// 只看 Statistics.Proxies 会把"纯 provider 配置"判成非 yaml：
 		// 现代订阅可以一个 proxies: 都不写，节点全在 proxy-providers 里。
-		if c.Stats.Proxies > 0 || c.Stats.ProxyProviders > 0 || len(c.ProxyGroups) > 0 {
+		// 规则数也要算：纯 DIRECT/REJECT 的规则分流配置（测试、CI、临时排查）是
+		// 合法 clash yaml，looksLikeYAML 认 rules:，这里不能把它又扔掉。
+		if c.Stats.Proxies > 0 || c.Stats.ProxyProviders > 0 || len(c.ProxyGroups) > 0 || c.Stats.Rules > 0 {
 			return c, nil
 		}
 	}
@@ -147,21 +149,21 @@ func buildFromURIs(text, ref string) (*config.Config, error) {
 		names = append(names, p.Name)
 	}
 	c := &config.Config{
-		Mode: "rule",
+		Mode:    "rule",
 		Proxies: proxies,
 		ProxyGroups: []config.ProxyGroup{
 			{
-				Name:    "🚀节点选择",
-				Type:    "select",
-				Proxies: append([]string{"♻️自动选择", "DIRECT"}, names...),
-				URL:     "http://cp.cloudflare.com/generate_204",
+				Name:     "🚀节点选择",
+				Type:     "select",
+				Proxies:  append([]string{"♻️自动选择", "DIRECT"}, names...),
+				URL:      "http://cp.cloudflare.com/generate_204",
 				Interval: 180,
 			},
 			{
-				Name:    "♻️自动选择",
-				Type:    "url-test",
-				Proxies: names,
-				URL:     "http://cp.cloudflare.com/generate_204",
+				Name:     "♻️自动选择",
+				Type:     "url-test",
+				Proxies:  names,
+				URL:      "http://cp.cloudflare.com/generate_204",
 				Interval: 180,
 				Timeout:  5000,
 			},
