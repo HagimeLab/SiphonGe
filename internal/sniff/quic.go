@@ -42,22 +42,7 @@ const (
 	quicVersion2 = 0x6b3343cf
 )
 
-// quicServerName 解包 → 取 ClientHello → SNI。
-func quicServerName(b []byte) (string, bool) {
-	q, ok := parseQUICInitial(b)
-	if !ok {
-		return "", false
-	}
-	plain, ok := q.decrypt()
-	if !ok {
-		return "", false
-	}
-	hs, ok := cryptoTLSHandshake(plain)
-	if !ok {
-		return "", false
-	}
-	return clientHelloServerName(hs)
-}
+// quicServerName 与 datagram 内的包遍历见 quic_packet.go。
 
 type quicInitial struct {
 	pkt      []byte
