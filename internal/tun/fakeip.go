@@ -166,6 +166,21 @@ func (p *fakePool) Lookup(ip netip.Addr) (string, bool) {
 	return e.domain, true
 }
 
+// Flush 清空整张映射表，返回清掉的条数。
+//
+// 给面板的 POST /cache/fakeip/flush 用：用户切了规则、怀疑假 IP 缓存了旧映射时手动清。
+// 清空后仍在用旧假 IP 的连接会反查不到域名，按 IP 匹配规则（通常落到 IP-CIDR/GEOIP 或直连），
+// 这是"主动清缓存"的预期后果，不做特殊处理。
+func (p *fakePool) Flush() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := len(p.byDomain)
+	p.byDomain = make(map[string]*fakeEnt, 256)
+	p.byAddr = make(map[netip.Addr]*fakeEnt, 256)
+	p.next = 1
+	return n
+}
+
 // Len 返回当前映射数量（统计用）。
 func (p *fakePool) Len() int {
 	p.mu.Lock()

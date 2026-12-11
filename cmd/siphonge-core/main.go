@@ -352,6 +352,7 @@ func main() {
 	// 运行期由 tunCtl 管：-tun 决定启动时是否直接接管，PATCH /configs 可以随时起停。
 	tc := &tunCtl{cfg: tunCfg, r: r, tm: tm, statePath: *tunState}
 	as.SetTUN(tc)
+	as.SetFakeIP(tc)
 	defer tc.Close()
 	if *tunOn {
 		if err := tc.SetTUNEnable(true); err != nil {

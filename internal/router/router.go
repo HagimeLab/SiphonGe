@@ -454,7 +454,38 @@ func (r *Router) build(c *config.Config, eng *rule.Engine) (*Snapshot, error) {
 			s.hops[p.Name] = p.DialerProxy
 		}
 	}
+	warnAndroidProcessRules(c, eng)
 	return s, nil
+}
+
+// warnAndroidProcessRules 在 Android 上加载到 PROCESS-NAME / PROCESS-PATH 时明确告警。
+//
+// 这两种规则在 Android 内核态是"编译得进去、永远不命中"：VpnService 拿到的 fd 只有
+// 五元组，procinfo 在 Android 是空占位（SELinux 不让读别的 App 的 /proc/<pid>/cmdline），
+// 所以按进程名分流必须靠 VpnService 的 addAllowedApplication/addDisallowedApplication。
+// 不报警的话，用户只会看到"配置里写了分流，实际全都走了 MATCH"，几乎不可能自己定位。
+func warnAndroidProcessRules(c *config.Config, eng *rule.Engine) {
+	warnProcessRules(runtime.GOOS, c, eng)
+}
+
+// warnProcessRules 拆出 goos 参数只为可测：告警的分支在编译期定死（runtime.GOOS），
+// 不拆的话 Windows 上这条路径永远测不到。
+func warnProcessRules(goos string, c *config.Config, eng *rule.Engine) {
+	if goos != "android" || c == nil || eng == nil {
+		return
+	}
+	bad := eng.ProcessRules()
+	if len(bad) == 0 {
+		return
+	}
+	shown := bad
+	if len(shown) > 3 {
+		shown = shown[:3]
+	}
+	c.Stats.Warnings = append(c.Stats.Warnings, fmt.Sprintf(
+		"Android 上 PROCESS-NAME/PROCESS-PATH 不生效（共 %d 条，前几条：%s）；"+
+			"按应用分流请改用 VpnService 的 per-app 白/黑名单",
+		len(bad), strings.Join(shown, " | ")))
 }
 
 // proxyFingerprint 把一份节点配置压成指纹：名字 + 配置内容的序列化结果。

@@ -382,6 +382,18 @@ func (t *Tun) fakeLen() int {
 	return t.fake.Len()
 }
 
+// FakeIPEnabled 表示这次 TUN 是否带 fake-ip 池（配置里 fake-ip 关掉时就没有）。
+func (t *Tun) FakeIPEnabled() bool { return t.fake != nil }
+
+// FlushFakeIP 清空 fake-ip 映射，返回清掉的条数（没开 fake-ip 返回 0）。
+// 面板的 POST /cache/fakeip/flush 与 PATCH /configs 里重建快照以外的场景都走它。
+func (t *Tun) FlushFakeIP() int {
+	if t.fake == nil {
+		return 0
+	}
+	return t.fake.Flush()
+}
+
 // perDstAcquire 给某个目的 IP 记一个 UDP 会话额度；超过上限就拒绝。
 // 实测：国内 App 的 QUIC 在校园网里连不通时，10 秒内对同一个 112.47.x.x:443
 // 会开出 2000+ 个 5 元组（每个源端口一个会话），不按目的 IP 限流，

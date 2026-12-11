@@ -2893,3 +2893,65 @@ go test -count=1 -timeout 150s ./internal/rule ./internal/router ./internal/tun 
 ```
 
 20 包全绿。产物：core 17,412,608 / svc 7,660,544 / xraycfg 3,383,296。
+
+## 28. 收尾小件（2026-12-11）：`/cache/fakeip/flush` + Android 进程规则告警
+
+Gemini 核对 27 节时给的两条收尾建议，体量小但都堵"用户以为生效了"的坑。
+
+### 28.1 `POST /cache/fakeip/flush`
+
+面板（metacubexd / zashboard）上有"清空 fake-ip"按钮，之前打过来是 404。现在：
+
+- `fakePool.Flush()`：整表清空并把分配游标归 1，返回清掉的条数。清空后**从头开始**
+  分配，不能接着旧游标往后跑，否则反复清理会让假 IP 越用越散。
+- `Tun.FlushFakeIP()` / `Tun.FakeIPEnabled()`：把池能力暴露到 Tun 上。
+- API 侧新增独立接口 `FakeIPFlusher{ FlushFakeIP() (int, error) }`，**没有**塞进
+  `TUNController`：Mixed-only、Android 壳没注入的场景下，接口必须能明确拒绝。
+- 成功回 **204**（面板只看状态码），并打一行 `[API] 已清空 fake-ip 映射：N 条`。
+- 拒绝的三种情况都回 400 且带原因：没注入清理器、TUN 未运行、fake-ip 未启用。
+  返回"清成功 0 条"会让面板显示假成功，这里刻意不做宽容处理。
+- 清空后仍在用旧假 IP 的连接反查不到域名，会按 IP 匹配规则（落 IP-CIDR/GEOIP 或直连），
+  这是主动清缓存的预期后果，不做特殊兜底。
+
+### 28.2 Android 上的 PROCESS-NAME / PROCESS-PATH 告警
+
+Android 上这两类规则是"编译得进去、永远不命中"：VpnService 只给 fd（五元组），
+`internal/procinfo` 在 Android 是空占位（SELinux 不让普通 App 读别的 App 的
+`/proc/<pid>/cmdline`）。按应用分流只能靠 VpnService 的 per-app 白/黑名单。
+
+- `rule.Engine.ProcessRules()` 按顺序枚举这两类规则的原文。
+- `router.build()` 末尾按 `runtime.GOOS == "android"` 追加一条 `Stats.Warnings`：
+  带总条数与前 3 条原文，并直接给出"改用 VpnService per-app 名单"的出路。
+- 告警走既有通道：启动时由 `main.go` 的 `st.Warnings` 打印，热重载由 `watch.go` 打印，
+  面板侧通过 `/configs` 的 warnings 也能看到。
+- 告警逻辑拆出 `warnProcessRules(goos, c, eng)` 只为可测——`runtime.GOOS` 编译期定死，
+  不拆的话 Windows 上这条分支永远测不到。
+
+### 28.3 验证
+
+单测：`internal/api` 的 flush（204 / 没注入 400 / 清理器报错 400）、
+`internal/tun` 的 `fakePool.Flush`（条数、旧 IP 反查失败、重新从头分配）、
+`internal/rule` 的 `ProcessRules`（枚举顺序 / 无进程规则返回空）、
+`internal/router` 的 `warnProcessRules`（Android 有告警且只列 3 条 / 其它平台不告警 / 无进程规则不告警）。
+
+实机（Windows，mihomo TUN 已关）：
+
+| 场景 | 结果 |
+| --- | --- |
+| 不开 TUN 直接 POST flush | **400**（TUN 未运行） |
+| WinTun 起 `-tun -tun-name pf-tun` 后 POST flush | **204**，日志 `已清空 fake-ip 映射：15 条` |
+| 连按两次 | 第二次 **204**，日志 `0 条`（幂等） |
+| 清完再 `nslookup -vc after.example.com` | 仍拿到 `198.19.x`，池没被清坏 |
+| 经 Mixed 出站 | **200** |
+
+收尾：进程 0、适配器 0、`/1` 路由 0、直连 200、系统代理未动。
+
+### 28.4 复跑与产物
+
+```powershell
+$env:GOSUMDB='off'; $env:GOTOOLCHAIN='local'; $env:GOFLAGS='-mod=mod'; $env:GOPROXY='off'
+go test -count=1 -timeout 150s ./internal/api ./internal/tun ./internal/rule ./internal/router
+```
+
+20 包全绿。产物：core 17,419,264 / android-arm64 17,629,478（本轮重建）/ svc 7,660,544 /
+xraycfg 3,383,296。

@@ -687,6 +687,23 @@ func (e *Engine) Raw() []string {
 	return out
 }
 
+// ProcessRules 返回所有 PROCESS-NAME / PROCESS-PATH 规则的原始文本（按出现顺序）。
+//
+// 这两个类型只有 Windows（还有 macOS 的部分情况）能真正取到进程名：Android 上
+// internal/procinfo 是空占位——SELinux 不允许普通 App 读别的 App 的 /proc/<pid>/cmdline，
+// 内核启用 VpnService 后也拿不到对端 socket 的 uid。规则会被编译、会参与匹配，
+// 但永远命中不了。上层据此在加载配置时明确告警，别让用户对着"规则在跑却不生效"猜。
+func (e *Engine) ProcessRules() []string {
+	var out []string
+	for i := range e.entries {
+		switch e.entries[i].Kind {
+		case KProcessName, KProcessPath:
+			out = append(out, e.entries[i].Raw)
+		}
+	}
+	return out
+}
+
 // Entries 返回编译后的规则列表。Engine 在 Compile 之后不可变，
 // 调用方可以并发遍历，但不要修改（切片元素含内部索引用的产物）。
 // 面板展示请用它，不要再拿 Raw() 逐条 Parse——那是纯重复劳动。

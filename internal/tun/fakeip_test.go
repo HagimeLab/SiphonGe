@@ -114,3 +114,26 @@ func buildQuery(host string, qtype uint16) []byte {
 	b = append(b, byte(qtype>>8), byte(qtype), 0, 1)
 	return b
 }
+
+// TestFakePoolFlush 清表后：旧映射查不到，条数为 0，且重新分配从池头开始。
+func TestFakePoolFlush(t *testing.T) {
+	p := newFakePool(netip.MustParsePrefix("198.19.0.0/16"))
+	a := p.Get("a.example.com")
+	p.Get("b.example.com")
+	if p.Len() != 2 {
+		t.Fatalf("清空前应有 2 条，实际 %d", p.Len())
+	}
+	if n := p.Flush(); n != 2 {
+		t.Fatalf("Flush 应返回清掉的 2 条，实际 %d", n)
+	}
+	if p.Len() != 0 {
+		t.Fatalf("清空后应为 0 条，实际 %d", p.Len())
+	}
+	if _, ok := p.Lookup(a); ok {
+		t.Fatal("清空后旧假 IP 不该还能反查到域名")
+	}
+	// 重新分配必须从头开始，不能接着清空前的游标往后跑（否则池会用得越来越散）
+	if got := p.Get("a.example.com"); got != a {
+		t.Fatalf("清空后重新分配应从池头开始，期望 %s，实际 %s", a, got)
+	}
+}

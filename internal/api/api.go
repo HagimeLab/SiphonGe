@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -46,6 +47,14 @@ type InboundControl interface {
 	Addr() string
 }
 
+// FakeIPFlusher 由上层注入，承接 POST /cache/fakeip/flush。
+//
+// 单独一个接口而不是塞进 TUNController：不是所有运行形态都有 fake-ip（Mixed-only、
+// Android 壳未注入），没注入时接口返回明确的 400，而不是假装成功。
+type FakeIPFlusher interface {
+	FlushFakeIP() (int, error)
+}
+
 type Server struct {
 	r       *router.Router
 	cfg     *config.Config
@@ -68,6 +77,9 @@ type Server struct {
 
 	// tuns 非空时，PATCH /configs 里的 tun.enable 才可运行期起停 TUN。
 	tuns TUNController
+
+	// fake 非空时，POST /cache/fakeip/flush 才能清 fake-ip 映射。
+	fake FakeIPFlusher
 
 	// inc 非空时，PATCH /configs 里的 mixed-port / allow-lan / bind-address 才可热改监听器。
 	inc InboundControl
@@ -131,6 +143,7 @@ func New(addr, secret string, r *router.Router, cfg *config.Config, t Traffic) *
 	mux.HandleFunc("PUT /providers/proxies/{name}", s.wrap(s.refreshProvider))
 	mux.HandleFunc("GET /providers/proxies/{name}/healthcheck", s.wrap(s.refreshProvider))
 	mux.HandleFunc("GET /providers/rules", s.wrap(s.getRuleProviders))
+	mux.HandleFunc("POST /cache/fakeip/flush", s.wrap(s.flushFakeIP))
 	mux.HandleFunc("PUT /providers/rules/{name}", s.wrap(s.refreshRuleProvider))
 
 	s.srv = &http.Server{Addr: normalizeAddr(addr), Handler: cors(mux), ReadHeaderTimeout: 10 * time.Second}
@@ -146,6 +159,9 @@ func (s *Server) SetOnReady(fn func(net.Addr)) { s.onReady = fn }
 
 // SetTUN 注入 TUN 运行期开关（不注入时 PATCH /configs 的 tun 返回 400）。
 func (s *Server) SetTUN(c TUNController) { s.tuns = c }
+
+// SetFakeIP 注入 fake-ip 清理器（不注入时 POST /cache/fakeip/flush 返回 400）。
+func (s *Server) SetFakeIP(f FakeIPFlusher) { s.fake = f }
 
 // SetInbound 注入入站监听器控制（不注入时改端口返回 400）。
 //
@@ -760,6 +776,25 @@ func (s *Server) refreshProvider(w http.ResponseWriter, r *http.Request) error {
 			return fmt.Errorf("刷新成功但重载失败（旧节点继续服务）: %w", err)
 		}
 	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+// flushFakeIP 清空 fake-ip 映射表，对齐 mihomo 的 POST /cache/fakeip/flush。
+//
+// 返回 204 而不是 JSON：metacubexd / zashboard 只判状态码，多回一个 body 反而
+// 会让"清缓存成功"的提示走错分支。没注入清理器（没开 TUN、或纯 Mixed 形态）
+// 返回 400 并说明原因，不能静默成功——那会让用户以为映射清了，实际还在用旧假 IP。
+func (s *Server) flushFakeIP(w http.ResponseWriter, r *http.Request) error {
+	if s.fake == nil {
+		return fmt.Errorf("当前未启用 fake-ip（需要 TUN 运行中且 fake-ip 打开）")
+	}
+	n, err := s.fake.FlushFakeIP()
+	if err != nil {
+		return err
+	}
+	// 顺手记一条：清缓存是低频人工操作，留痕比多攒几行日志值钱。
+	log.Printf("[API] 已清空 fake-ip 映射：%d 条", n)
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }

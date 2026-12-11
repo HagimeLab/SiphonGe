@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -66,6 +67,21 @@ func (c *tunCtl) TUNEnabled() bool {
 }
 
 func (c *tunCtl) TUNDevice() string { return c.cfg.Name }
+
+// FlushFakeIP 清空当前 TUN 的 fake-ip 映射。
+// TUN 没跑 / 没开 fake-ip 都返回错误：池跟 Tun 实例同生共死，重开就是新表，
+// 这两种情况返回"清成功 0 条"会让面板显示假成功。
+func (c *tunCtl) FlushFakeIP() (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cur == nil {
+		return 0, errors.New("TUN 未运行")
+	}
+	if !c.cur.FakeIPEnabled() {
+		return 0, errors.New("fake-ip 未启用")
+	}
+	return c.cur.FlushFakeIP(), nil
+}
 
 // Close 供进程退出时兜底：把还在跑的 TUN 拆掉，别留指向死网卡的 /1 路由。
 func (c *tunCtl) Close() {
