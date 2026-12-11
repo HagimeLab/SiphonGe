@@ -74,8 +74,9 @@ func (d *fakeDevice) Close() error {
 type fakeHandler struct {
 	dialed   atomic.Int32
 	opened   atomic.Int32
-	lastDst  atomic.Value // netip.AddrPort
-	lastHost atomic.Value // string：嗅探出来的域名
+	lastDst  atomic.Value  // netip.AddrPort
+	lastHost atomic.Value  // string：嗅探出来的域名
+	peer     chan net.Conn // 非 nil 时把下游那一端交出去，给端到端用例读写
 }
 
 func (h *fakeHandler) DialTCP(ctx context.Context, src, dst netip.AddrPort, host string) (net.Conn, func(), error) {
@@ -83,7 +84,11 @@ func (h *fakeHandler) DialTCP(ctx context.Context, src, dst netip.AddrPort, host
 	h.lastDst.Store(dst)
 	h.lastHost.Store(host)
 	c, pc := net.Pipe()
-	pc.Close() // 另一端不读不写：握手由 netstack 自己做，数据面这里不关心
+	if h.peer != nil {
+		h.peer <- pc
+	} else {
+		pc.Close() // 另一端不读不写：握手由 netstack 自己做，数据面这里不关心
+	}
 	return c, func() {}, nil
 }
 

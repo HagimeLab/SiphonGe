@@ -2755,11 +2755,40 @@ fake-ip 命中时 `hostOf` 已经反查出域名，不再嗅探（省一次 200m
 
 `internal/sniff` 另有 5 组单测（6 种垃圾输入 + 截断遍历 + HTTP 三种形态）。
 
-一个诚实的结论：**合成分段数据包（SYN 后直接带 payload）会被 netstack 丢掉**，试了纯 ACK
-前置、正确 seq/ack、校验和全部合规仍不通（`CreateEndpoint` 的握手期语义所致）。所以
-"首包能否穿过 netstack 到达嗅探点"这条只能靠真机/真实流量验证，单测停在嗅探函数本身。
+### 26.6 端到端验证：用另一套 gVisor 栈当客户端
 
-### 26.6 复跑与产物
+一开始想手工拼包（SYN 之后直接带 payload）验证数据面，结论是**拼出来的包会被 netstack 丢掉**：
+试了纯 ACK 前置、seq/ack 正确、校验和 0xffff 全合规仍不通（`CreateEndpoint` 走的是握手期语义）。
+拼包这条路不可靠，改成让"对端也是一套 gVisor 栈"——它自己维护 TCP 状态机、自己发 ClientHello，
+我们只负责在两个 `channel.Endpoint` 之间搬包。等价于真机流量，但不需要管理员权限。
+
+`internal/tun/sniff_e2e_test.go` 的 `TestStackSniffEndToEndWithPeerStack` 一条用例验证四件事：
+
+1. 对端栈 `gonet.DialTCP` 拨 `93.184.216.34:443`，三次握手真实完成（我方 `CreateEndpoint` 等到了 ACK）；
+2. 对端写 ClientHello → 我方 `DialTCP` 拿到的 `host` 就是 SNI（日志实测 `[TUN] tcp e2e.example.com:443`）；
+3. 下游读到的首包与原始 ClientHello **逐字节一致**（`prefixConn` 回放正确）；
+4. 下游写响应 → 对端能读到（双向通路 + `CloseWrite` 透传都没丢）。
+
+这条用例把 26.3 里"只能靠真机验证"的结论推翻了一半：数据面本身可验证，之前失败的是拼包手法。
+真正的不可验证部分只剩"Windows 上 WinTun 网卡这一层"（需要管理员 + 没有别的 TUN 在跑）。
+
+### 26.7 实机验证（2026-12-11）：进程级冒烟通过，TUN 被占
+
+- **Mixed 入站进程级冒烟**（普通权限，不动系统代理）：`/version` 返回
+  `{"meta":true,"version":"v1.19.0-SiphonGe"}`；经代理 `https://www.baidu.com` 200/0.65s、
+  `https://example.com` 200/0.53s、`https://www.cloudflare.com` 200/3.02s、
+  `--socks5-hostname` 200/0.15s；退出后无残留进程。
+- **Windows TUN 实机验证做了两次都停在门口**：
+  1. 普通 shell 非管理员 → `-tun-check` 明确报"创建/删除虚拟网卡和路由都会失败"；
+  2. 提权到管理员后，TUN 主动拒绝启动：`已有其它 TUN 在接管全局流量（"Meta Tunnel"）`。
+     这台机器当前跑着 Clash Verge / mihomo 的 TUN，且是 fake-ip 模式（`www.baidu.com` 解析成
+     `198.18.0.4`），所以 `--resolve` 拿到的其实是假 IP，HTTPS/HTTP 200 是走了它的 TUN。
+
+结论：**WinTun 这一层要验证，必须先把 mihomo 的 TUN 关掉**（不能加 `-tun-steal` 硬抢——
+两个 TUN 同时改路由正是会整机断网的情况）。内核侧能验证的部分已经用对端栈覆盖，
+剩下一层等有测试窗口再补。
+
+### 26.8 复跑与产物
 
 ```powershell
 $env:GOSUMDB='off'; $env:GOTOOLCHAIN='local'; $env:GOFLAGS='-mod=mod'; $env:GOPROXY='off'
