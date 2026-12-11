@@ -43,6 +43,7 @@ func (m *Manager) Apply(c *config.Config) int {
 		it := m.items[name]
 		list := make([]string, 0, len(it.Proxies))
 		for _, p := range it.Proxies {
+			p = applyOverride(p, it.Spec.Override)
 			final := p.Name
 			if used[final] {
 				final = p.Name + " [" + name + "]"
@@ -71,8 +72,11 @@ func (m *Manager) Apply(c *config.Config) int {
 
 	// 展开策略组：use → 指定 provider 的节点；include-all → 全部节点。
 	allNodes := make([]string, 0, len(c.Proxies))
+	// nodeTypes 给组的 exclude-type 用：组的成员是名字，剔除要按类型就得有名字→类型表。
+	nodeTypes := make(map[string]string, len(c.Proxies))
 	for _, p := range c.Proxies {
 		allNodes = append(allNodes, p.Name)
+		nodeTypes[p.Name] = p.Type
 	}
 
 	for i := range c.ProxyGroups {
@@ -82,6 +86,7 @@ func (m *Manager) Apply(c *config.Config) int {
 		}
 		inc := compile(g.Filter)
 		exc := compile(g.ExcludeFilter)
+		skipTypes := splitTypes(g.ExcludeType)
 		have := make(map[string]bool, len(g.Proxies)+len(allNodes))
 		for _, x := range g.Proxies {
 			have[x] = true
@@ -95,6 +100,9 @@ func (m *Manager) Apply(c *config.Config) int {
 					continue
 				}
 				if g.Filter != "" && inc != nil && !inc.MatchString(n) {
+					continue
+				}
+				if typeExcluded(nodeTypes[n], skipTypes) {
 					continue
 				}
 				have[n] = true
@@ -122,5 +130,26 @@ func (m *Manager) Names(providerName string) []string { return m.lastNames[provi
 
 func rename(p config.Proxy, name string) config.Proxy {
 	p.Name = name
+	return p
+}
+
+// applyOverride 按 provider 的 override 块改写每个节点（注入时应用，不改 provider 原始列表，
+// 这样热重载重复 Apply 不会叠加前缀）。
+func applyOverride(p config.Proxy, o *config.ProviderOverride) config.Proxy {
+	if o == nil {
+		return p
+	}
+	if o.AdditionalPrefix != "" {
+		p.Name = o.AdditionalPrefix + p.Name
+	}
+	if o.AdditionalSuffix != "" {
+		p.Name += o.AdditionalSuffix
+	}
+	if o.DialerProxy != "" {
+		p.DialerProxy = o.DialerProxy
+	}
+	if o.SkipCertVerify != nil {
+		p.SkipCertVerify = *o.SkipCertVerify
+	}
 	return p
 }

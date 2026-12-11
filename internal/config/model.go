@@ -178,6 +178,7 @@ type ProxyGroup struct {
 	IncludeAllProviders bool     // include-all-providers：只塞 provider 的节点
 	Filter              string   // 正则：成员名必须匹配
 	ExcludeFilter       string   // 正则：成员名命中则剔除
+	ExcludeType         string   // 按协议类型剔除，如 "ss|http"，用 | 分隔，大小写不敏感
 }
 
 type RuleProvider struct {
@@ -196,7 +197,37 @@ type ProxyProvider struct {
 	Interval      int
 	Filter        string // 正则：节点名必须匹配
 	ExcludeFilter string // 正则：节点名命中则剔除
+	// ExcludeType 按协议类型剔除（mihomo 的 exclude-type），"ss|http" 这种写法，| 分隔。
+	ExcludeType string
+	// Override 是整批节点的统一改写（mihomo 的 override）。
+	Override *ProviderOverride
+	// HealthCheck 是 provider 自己的健康检查参数。我们的探测在策略组层做，
+	// 这里只解析保留（组没写 url/interval 时可以拿来当默认），不单独起探测。
+	HealthCheck *HealthCheckOpts
 	// Path 为空时的缓存位置由 dir/providers/<name>.yaml 兜底，不再落到进程当前目录
+}
+
+// ProviderOverride 是 proxy-provider 的 override 块。
+//
+// 常见用法是多机场合并：additional-prefix 加机场名前缀避免重名，
+// 或者整批节点统一挂 dialer-proxy。
+type ProviderOverride struct {
+	AdditionalPrefix string
+	AdditionalSuffix string
+	DialerProxy      string
+	SkipCertVerify   *bool
+	// UDP 只做解析保留：我们的 UDP 能力由出站协议自己决定（实现了 UDPOutbound 才有），
+	// 没有可以按节点关掉的开关，硬塞一个反而会造成"配了却不生效"的错觉。
+	UDP *bool
+}
+
+// HealthCheckOpts 对应 provider / group 里的 health-check 块。
+type HealthCheckOpts struct {
+	Enable   bool
+	URL      string
+	Interval int
+	Timeout  int
+	Lazy     bool
 }
 
 // Config 是 Clash/mihomo 配置的运行时表示。

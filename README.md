@@ -3362,3 +3362,95 @@ WireGuard 报文头是 `[Type 1B][Reserved 3B]`。WARP 靠这 3 字节携带 cli
 - 节点侧 `dns` 只支持 IP（域名上游不解析），够 `remote-dns-resolve` 用。
 - wg 的 UDP 会话按目标地址各建一条 netstack 连接，目标数上千时内存会涨（UDP 本来允许丢包，暂未做淘汰）。
 
+
+## 33. provider 配置面补齐（2026-12-11）：`exclude-type` / `override` / `health-check` / classical 告警
+
+Gemini 给的对齐顺序是"先配面、后监听"：`proxy-provider` 的
+`filter/exclude-filter/exclude-type/override` 与 `rule-provider` 的 behavior 细节
+属于纯配置层，改完不影响数据面；`dns.listen` 涉及独立监听与热重载生命周期，放到最后。
+这一节是前半截。`filter` / `exclude-filter` 本来就有（`provider.filter()` 正则），
+缺的是后三项。
+
+### 33.1 `exclude-type`：provider 与 group 都要有，且必须是精确类型名
+
+mihomo 的语义是**按节点类型**（`ss`、`vmess`、`http`…）剔除，`"a|b"` 分隔。
+
+- `internal/provider/provider.go`：`splitTypes()` 拆 `|` 并统一小写；
+  `typeExcluded()` 只做**精确匹配**，没有前缀模糊——否则 `exclude-type: "ss"`
+  会连 `ssr` 一起误伤（那是两种完全不同的协议）。
+- `internal/provider/expand.go`：组的成员只有名字，所以要额外建 `nodeTypes`
+  （名字 → 类型）才能按类型剔除；`Add()` 里正则与类型三条件叠加，顺序是
+  `exclude-filter` → `filter` → `exclude-type`，与 mihomo 的"逐条判断、任一不满足即跳过"等价。
+
+### 33.2 `override`：在注入时应用，绝不在 provider 原地改
+
+| 字段 | 行为 |
+| --- | --- |
+| `additional-prefix` / `additional-suffix` | 改节点名，重名后缀 ` [provider]` 逻辑仍在其后判断 |
+| `dialer-proxy` | 覆盖节点的前置跳板（同时兼容下划线的 `dialer_proxy`） |
+| `skip-cert-verify` | `*bool`：**显式 `false` 与"没写"必须能区分**，所以用指针而不是 bool |
+| `udp` | 解析保留但**忽略**，启动时打一条告警：UDP 能力由协议本身决定，不能靠配置翻转 |
+
+关键点是应用位置：provider 的节点列表 `it.Proxies` 保持原样，`applyOverride()`
+在 `Apply()` 往 `c.Proxies` 里塞的时候才改写副本。这样 `PUT /configs` 热重载重复
+`Apply()` 不会把 `[air] ` 叠成 `[air] [air] `（实测连续重载两次，名字完全不变）。
+
+`/providers/proxies` 的 `proxies` 列表也随之改成报告**注入后的最终名字**
+（`it.Names`），否则面板上显示 `JP-02`、实际 `/proxies` 里叫 `[air] JP-02 *`，
+对不上号。
+
+### 33.3 `health-check`：参数收下，探测口径说清楚
+
+provider 层的 `health-check`（`url/interval/timeout/lazy`）已解析，写了块默认
+`enable: true`，显式 `enable: false` 以配置为准。但本内核的探测调度挂在**策略组**
+上（#39 起每组独立参数），provider 层没有独立 ticker，所以启动时明说一句
+"实际探测按策略组的 url/interval 执行"，不假装生效。
+
+### 33.4 `rule-provider` 的两个真问题
+
+1. **`ipcidr` 的裸 IP 被静默丢**：mihomo 会把 `8.8.8.8` 当 `/32`、`2001:4860::8888`
+   当 `/128`。我们原来只认 `ParsePrefix`，机场规则集里那些单主机条目就整条消失了。
+   现在先试前缀、再试裸地址补位，仍解析不了的才计入失败。
+2. **`classical` 里表达不了的种类静默跳过**：`DST-PORT`、`PROCESS-NAME`、`GEOIP`、
+   `AND/OR/NOT` 这些 `rule.Set` 装不下。文件头写着"绝不能静默放过"，实现却真的静默了。
+   现在 `rule.Set` 多了 `Skipped` / `SkippedDetail` 两个诊断字段，解析时按种类计数，
+   加载后打一条告警，并通过 `GET /providers/rules` 暴露：
+
+```text
+[rule-provider] cls 有 4 条规则本内核无法表达，已跳过（DST-PORT×2, GEOIP×1, PROCESS-NAME×1）——这些规则不会生效
+```
+
+顺带把 `classical` 里的 `IP-CIDR`/`IP-CIDR6` 也支持裸 IP（只写地址不写掩码的也有）。
+
+### 33.5 实机验证（本机 `type: file` provider，不需要网络）
+
+配置：provider `air` 里 4 个节点（ss / vmess / http / trojan），
+`exclude-type: "ss|http"` + `override`（前缀 `[air] `、后缀 ` *`、`skip-cert-verify: true`）；
+组 `PROXY` 是 `select`，`use: [air]` 且 `exclude-type: "trojan"`；
+`rule-provider cls` 是 classical，8 行里有 4 行本内核表达不了。
+
+| 检查项 | 结果 |
+| --- | --- |
+| `GET /providers/proxies` | `count: 2`，`proxies: ["[air] JP-02 *","[air] SG-04 *"]`（ss/http 被剔除） |
+| `GET /proxies` | `DIRECT \| PROXY \| REJECT \| [air] JP-02 * \| [air] SG-04 * \| dummy`，前缀只出现一次 |
+| `GET /proxies/PROXY` | `all: ["dummy","[air] JP-02 *"]`（trojan 的 SG-04 被组剔除） |
+| `GET /providers/rules` | `count: 4`、`skipped: 4`、`skippedDetail: "DST-PORT×2, GEOIP×1, PROCESS-NAME×1"` |
+| 连续两次 `PUT /configs` | 名字不变（`[air] JP-02 *`），组展开不变 |
+| 启动日志 | `override.udp` / `health-check` 两条"已解析但不生效"的说明各出现一次 |
+| 收尾 | 进程 0 / 监听 0（17971、19171） |
+
+### 33.6 测试
+
+- `internal/config/provider_extra_test.go`：`exclude-type` + `override` 全字段往返、
+  `skip-cert-verify: false` 与"没写"的区分（指针非 nil 且为 false）、
+  `udp: true`、`health-check` 默认开启与显式 `enable: false`、下划线 `dialer_proxy`、没写时不产生默认块。
+- `internal/provider/gapcfg_test.go`：`splitTypes`/`typeExcluded`（`ss` 不匹配 `ssr`）、
+  provider 级 `exclude-type`、正则 + `exclude-filter` + `exclude-type` 三者叠加、
+  `applyOverride` 不改原节点（热重载不叠加）、classical 跳过明细断言、
+  `ipcidr` 裸 v4/v6 补位、组 `include-all` 与 `use` 两条路径的 `exclude-type`。
+
+19 包全绿。
+
+### 33.7 下一步
+
+`dns.listen`：独立 UDP/TCP DNS 端口 + 与 `dns:` 段热重载同生命周期（现在只有 TUN 内联 DNS 和 `POST /dns/query`）。

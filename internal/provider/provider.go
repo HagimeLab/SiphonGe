@@ -74,14 +74,22 @@ func New(specs map[string]config.ProxyProvider, dir string, logf func(string, ..
 		logf = func(string, ...any) {}
 	}
 	m := &Manager{
-		items: make(map[string]*Item, len(specs)),
-		dir:   dir,
-		logf:  logf,
+		items:     make(map[string]*Item, len(specs)),
+		dir:       dir,
+		logf:      logf,
 		lastNames: make(map[string][]string),
 	}
 	for name, sp := range specs {
 		m.items[name] = &Item{Name: name, Spec: sp}
 		m.order = append(m.order, name)
+		if sp.Override != nil && sp.Override.UDP != nil {
+			// UDP 能力由出站协议本身决定（ss/vmess/wg 各不相同），不能靠 override 翻转。
+			logf("[provider] %s: override.udp=%v 已解析但忽略（UDP 能力由协议决定）", name, *sp.Override.UDP)
+		}
+		if sp.HealthCheck != nil && sp.HealthCheck.Enable {
+			// provider 层的探测参数没有独立调度器：探测仍由引用它的策略组驱动。
+			logf("[provider] %s: health-check 已解析，实际探测按策略组的 url/interval 执行", name)
+		}
 	}
 	sort.Strings(m.order) // 固定顺序：注入结果不随 map 迭代抖动
 
@@ -316,11 +324,12 @@ func parseBody(b []byte, src string) ([]config.Proxy, error) {
 	return c.Proxies, nil
 }
 
-// filter 应用 filter / exclude-filter 正则。
+// filter 应用 filter / exclude-filter 正则与 exclude-type 类型剔除。
 func (it *Item) filter(list []config.Proxy) []config.Proxy {
 	re := compile(it.Spec.Filter)
 	ex := compile(it.Spec.ExcludeFilter)
-	if re == nil && ex == nil {
+	skippedTypes := splitTypes(it.Spec.ExcludeType)
+	if re == nil && ex == nil && len(skippedTypes) == 0 {
 		return list
 	}
 	out := make([]config.Proxy, 0, len(list))
@@ -331,9 +340,41 @@ func (it *Item) filter(list []config.Proxy) []config.Proxy {
 		if ex != nil && ex.MatchString(p.Name) {
 			continue
 		}
+		if typeExcluded(p.Type, skippedTypes) {
+			continue
+		}
 		out = append(out, p)
 	}
 	return out
+}
+
+// splitTypes 拆 "ss|http" 这种 exclude-type："无"与大小写都不敏感。
+func splitTypes(s string) map[string]bool {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil
+	}
+	out := make(map[string]bool, 4)
+	for _, part := range strings.Split(s, "|") {
+		part = strings.ToLower(strings.TrimSpace(part))
+		if part != "" {
+			out[part] = true
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// typeExcluded 判断节点类型是否在剔除名单里。
+// mihomo 的写法是精确类型名（ss、vmess…），所以这里不做前缀匹配——
+// 否则 exclude-type: "ss" 会把 ss 插件节点外的协议也误伤。
+func typeExcluded(typ string, set map[string]bool) bool {
+	if len(set) == 0 {
+		return false
+	}
+	return set[strings.ToLower(strings.TrimSpace(typ))]
 }
 
 func compile(expr string) *regexp.Regexp {
@@ -434,13 +475,18 @@ func (m *Manager) Status() map[string]any {
 		if strings.EqualFold(it.Spec.Type, "file") {
 			vehicle = "File"
 		}
+		names := it.Names
+		if len(names) == 0 {
+			// 还没注入过（例如 -stats 阶段）：退回原始名字
+			names = namesOf(it.Proxies)
+		}
 		out[name] = map[string]any{
 			"name":        name,
 			"type":        "Proxy",
 			"vehicleType": vehicle,
-		"updatedAt":   it.Updated.Format(time.RFC3339),
-			"count":       len(it.Proxies),
-			"proxies":     namesOf(it.Proxies),
+			"updatedAt":   it.Updated.Format(time.RFC3339),
+			"count":       len(names),
+			"proxies":     names,
 			"lastError":   it.Err,
 		}
 	}

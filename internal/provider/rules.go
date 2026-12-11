@@ -150,7 +150,17 @@ func (m *RuleManager) loadCache(it *RuleItem) bool {
 	it.Updated = statTime(p)
 	m.mu.Unlock()
 	m.logf("[rule-provider] %s 已从缓存加载 %d 条（%s）", it.Name, set.Len(), p)
+	m.warnSkipped(it.Name, set)
 	return true
+}
+
+// warnSkipped 把"集合表达不了、被丢掉的条目"打成一条明确告警。
+func (m *RuleManager) warnSkipped(name string, set *rule.Set) {
+	if set == nil || set.Skipped == 0 {
+		return
+	}
+	m.logf("[rule-provider] %s 有 %d 条规则本内核无法表达，已跳过（%s）——这些规则不会生效",
+		name, set.Skipped, set.SkippedDetail)
 }
 
 func (m *RuleManager) refresh(ctx context.Context, it *RuleItem) bool {
@@ -201,6 +211,7 @@ func (m *RuleManager) refresh(ctx context.Context, it *RuleItem) bool {
 		m.writeCache(it, b)
 	}
 	m.logf("[rule-provider] %s 已更新 %d 条（behavior=%s）", it.Name, set.Len(), it.Spec.Behavior)
+	m.warnSkipped(it.Name, set)
 	return set.Len() > 0
 }
 
@@ -284,7 +295,7 @@ func (m *RuleManager) Status() map[string]any {
 		if strings.EqualFold(it.Spec.Type, "file") {
 			vehicle = "File"
 		}
-		out[name] = map[string]any{
+		entry := map[string]any{
 			"name":        name,
 			"type":        "Rule",
 			"behavior":    it.Spec.Behavior,
@@ -294,6 +305,11 @@ func (m *RuleManager) Status() map[string]any {
 			"count":       it.count,
 			"lastError":   it.Err,
 		}
+		if it.Set != nil && it.Set.Skipped > 0 {
+			entry["skipped"] = it.Set.Skipped
+			entry["skippedDetail"] = it.Set.SkippedDetail
+		}
+		out[name] = entry
 	}
 	return out
 }
@@ -449,15 +465,25 @@ func parseIPProvider(b []byte) (*rule.Set, error) {
 		return nil, fmt.Errorf("没有解析出任何网段")
 	}
 	s := &rule.Set{Prefixes: make([]netip.Prefix, 0, len(lines))}
+	bad := 0
 	for _, line := range lines {
-		p, err := netip.ParsePrefix(line)
-		if err != nil {
+		if p, err := netip.ParsePrefix(line); err == nil {
+			s.Prefixes = append(s.Prefixes, p.Masked())
 			continue
 		}
-		s.Prefixes = append(s.Prefixes, p.Masked())
+		// mihomo 的 ipcidr 行为也接受裸 IP（按 /32 或 /128 处理），很多规则集就这么写。
+		if a, err := netip.ParseAddr(line); err == nil {
+			bits := 32
+			if a.Is6() {
+				bits = 128
+			}
+			s.Prefixes = append(s.Prefixes, netip.PrefixFrom(a, bits))
+			continue
+		}
+		bad++
 	}
 	if len(s.Prefixes) == 0 {
-		return nil, fmt.Errorf("没有解析出任何合法网段")
+		return nil, fmt.Errorf("没有解析出任何合法网段（跳过 %d 行）", bad)
 	}
 	return s, nil
 }
@@ -469,12 +495,14 @@ func parseClassicalProvider(b []byte) (*rule.Set, error) {
 	}
 	s := &rule.Set{}
 	skipped := 0
+	kinds := map[string]int{} // 跳过的规则种类计数：静默丢规则比报错更危险
 	for _, line := range lines {
 		// classical 的行没有目标列（`DOMAIN-SUFFIX,google.com`），
 		// 不能直接喂给 rule.Parse（它要求 KIND,PAYLOAD,TARGET 三段）。
 		i := strings.IndexByte(line, ',')
 		if i < 0 {
 			skipped++
+			kinds[strings.ToUpper(strings.TrimSpace(line))]++
 			continue
 		}
 		kind := strings.ToUpper(strings.TrimSpace(line[:i]))
@@ -497,17 +525,48 @@ func parseClassicalProvider(b []byte) (*rule.Set, error) {
 		case "IP-CIDR", "IP-CIDR6":
 			if p, err := netip.ParsePrefix(payload); err == nil {
 				s.Prefixes = append(s.Prefixes, p.Masked())
+			} else if a, err := netip.ParseAddr(payload); err == nil {
+				bits := 32
+				if a.Is6() {
+					bits = 128
+				}
+				s.Prefixes = append(s.Prefixes, netip.PrefixFrom(a, bits))
 			} else {
 				skipped++
+				kinds[kind]++
 			}
 		default:
+			// 端口/进程/AND-OR-NOT 这类规则 rule.Set 表达不了，只能跳过——
+			// 但要把数量与种类报出来，别让用户以为规则集完整生效了。
 			skipped++
+			kinds[kind]++
 		}
 	}
 	if s.Len() == 0 {
-		return nil, fmt.Errorf("classical 规则里没有可用的域名/IP 条目（跳过 %d 条）", skipped)
+		return nil, fmt.Errorf("classical 规则里没有可用的域名/IP 条目（跳过 %d 条：%s）", skipped, summarizeKinds(kinds))
+	}
+	if skipped > 0 {
+		s.Skipped = skipped
+		s.SkippedDetail = summarizeKinds(kinds)
 	}
 	return s, nil
+}
+
+// summarizeKinds 把 "DST-PORT:3, PROCESS-NAME:2" 拼成一行人话。
+func summarizeKinds(kinds map[string]int) string {
+	if len(kinds) == 0 {
+		return "无"
+	}
+	names := make([]string, 0, len(kinds))
+	for k := range kinds {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	parts := make([]string, 0, len(names))
+	for _, k := range names {
+		parts = append(parts, fmt.Sprintf("%s×%d", k, kinds[k]))
+	}
+	return strings.Join(parts, ", ")
 }
 
 func firstNonEmptyStr(a, b string) string {

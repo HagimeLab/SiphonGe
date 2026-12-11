@@ -35,6 +35,11 @@ type Domain struct {
 type Set struct {
 	Domains  []Domain
 	Prefixes []netip.Prefix
+
+	// Skipped / SkippedDetail 记录集合里表达不了、被跳过的条目（端口、进程、AND-OR-NOT…）。
+	// 只用于诊断与告警：静默丢掉规则会让"规则集生效了"变成假象。
+	Skipped       int
+	SkippedDetail string
 }
 
 // Len 返回集合里的匹配项总数。

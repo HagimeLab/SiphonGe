@@ -102,6 +102,7 @@ func Parse(b []byte) (*Config, error) {
 			IncludeAllProviders: boolean(m, "include-all-providers"),
 			Filter:              str(m, "filter"),
 			ExcludeFilter:       str(m, "exclude-filter"),
+			ExcludeType:         str(m, "exclude-type"),
 		}
 		g.Proxies = append(g.Proxies, strList(m["proxies"])...)
 		c.ProxyGroups = append(c.ProxyGroups, g)
@@ -135,6 +136,9 @@ func Parse(b []byte) (*Config, error) {
 			Interval:      num(m, "interval"),
 			Filter:        str(m, "filter"),
 			ExcludeFilter: str(m, "exclude-filter"),
+			ExcludeType:   str(m, "exclude-type"),
+			Override:      parseProviderOverride(m),
+			HealthCheck:   parseHealthCheck(m),
 		})
 		c.Stats.ProxyProviders++
 	}
@@ -456,6 +460,62 @@ func strMap(v any) map[string]string {
 	return out
 }
 
+// optBool 区分"没写"与"写了 false"：override / health-check 需要这个能力。
+func optBool(m map[string]any, k string) *bool {
+	if _, ok := m[k]; !ok {
+		return nil
+	}
+	b := boolean(m, k)
+	return &b
+}
+
+// subMap 取嵌套 map，不存在或类型不对返回 nil。
+func subMap(m map[string]any, k string) map[string]any {
+	v, ok := m[k].(map[string]any)
+	if !ok {
+		return nil
+	}
+	return v
+}
+
+// parseProviderOverride 解析 proxy-provider 的 override 块。
+func parseProviderOverride(m map[string]any) *ProviderOverride {
+	om := subMap(m, "override")
+	if om == nil {
+		return nil
+	}
+	o := &ProviderOverride{
+		AdditionalPrefix: str(om, "additional-prefix"),
+		AdditionalSuffix: str(om, "additional-suffix"),
+		DialerProxy:      firstNonEmpty(str(om, "dialer-proxy"), str(om, "dialer_proxy")),
+		SkipCertVerify:   optBool(om, "skip-cert-verify"),
+		UDP:              optBool(om, "udp"),
+	}
+	if o.AdditionalPrefix == "" && o.AdditionalSuffix == "" && o.DialerProxy == "" &&
+		o.SkipCertVerify == nil && o.UDP == nil {
+		return nil
+	}
+	return o
+}
+
+// parseHealthCheck 解析 health-check 块（provider / group 通用）。
+func parseHealthCheck(m map[string]any) *HealthCheckOpts {
+	hm := subMap(m, "health-check")
+	if hm == nil {
+		return nil
+	}
+	h := &HealthCheckOpts{
+		Enable:   true, // mihomo 写了块就默认开
+		URL:      str(hm, "url"),
+		Interval: num(hm, "interval"),
+		Timeout:  num(hm, "timeout"),
+		Lazy:     boolean(hm, "lazy"),
+	}
+	if _, ok := hm["enable"]; ok {
+		h.Enable = boolean(hm, "enable")
+	}
+	return h
+}
 // pluginOpts 把 plugin-opts 拍平成 map[string]string（容忍 bool / 数字）。
 // headers 单独按 map 解析（见 pluginHeaders），这里必须跳过，
 // 否则会被 fmt.Sprint 拍成 "map[k:v]" 这种垃圾值。
