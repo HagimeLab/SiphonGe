@@ -4381,6 +4381,7 @@ Windows 实机（`bin\siphonge-core.exe`，混合入站 + API，不接管 TUN）
 - redir 入站（`redir-port`）没有实现，也不打算在配置面封版阶段补；
 - `log-level` 没有真正接入日志分级：`logbuf` 的级别是按关键字推断的，真要精确分级得改所有 `log.Printf` 调用点；
 - `dns.ipv6`、`dns.enhanced-mode` 的其它取值（如 `normal`）仍是"解析保留"。
+
 ## 50. QUIC 嗅探第一阶段：ACK 帧解析与 Coalesced Packet 遍历
 
 基线 `19829e1`。本阶段只修 `internal/sniff` 里 QUIC Initial 嗅探的两个局部缺陷，**不实现跨 datagram 的 CRYPTO 重组**（留到下一阶段，按计划在此暂停）。
