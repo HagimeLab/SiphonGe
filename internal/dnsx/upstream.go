@@ -144,6 +144,25 @@ func (u *upstream) exchange(ctx context.Context, q []byte, dst netip.AddrPort, d
 	return nil
 }
 
+// cancelOnDone 让阻塞在 conn 上的读写能响应 ctx 的"取消"，而不只是 Deadline：
+// ctx 结束时把 deadline 拨到现在。返回 stop，查询结束后调用（幂等）。
+//
+// 为什么需要：exchangeUDP / exchangeStream 的 deadline 只取 ctx.Deadline()，
+// 纯 cancel 的 ctx 不会缩短它——查询会一直等到 upstreamTimeout，调用方取消
+// 传不下来。
+func cancelOnDone(ctx context.Context, conn interface{ SetDeadline(time.Time) error }) func() {
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = conn.SetDeadline(time.Now())
+		case <-done:
+		}
+	}()
+	var once sync.Once
+	return func() { once.Do(func() { close(done) }) }
+}
+
 // dialUpstream 是"到 DNS 服务器"的 TCP 拨号。
 //
 // respect-rules 打开时（d.RuleDial 非空）交给路由按 rules 拨：DNS 服务器域名能命中
@@ -168,6 +187,11 @@ func (u *upstream) exchangeUDP(ctx context.Context, q []byte) []byte {
 		deadline = dl
 	}
 	_ = c.SetDeadline(deadline)
+	// deadline 只管"到点"，管不了"调用方撤了"：ctx 是纯 cancel（没有 Deadline）
+	// 时，下面的 ReadFromUDP 会一直等到 3s 超时。挂一个取消观察者，ctx 一结束
+	// 就把 deadline 拨到现在，让读立刻返回。
+	stop := cancelOnDone(ctx, c)
+	defer stop()
 	ua := &net.UDPAddr{IP: net.IP(u.addrs[0].AsSlice()), Port: u.spec.Port}
 	if _, err := c.WriteToUDP(q, ua); err != nil {
 		return nil
@@ -206,6 +230,8 @@ func (u *upstream) exchangeStream(ctx context.Context, q []byte, withTLS bool, d
 		deadline = dl
 	}
 	_ = conn.SetDeadline(deadline)
+	stop := cancelOnDone(ctx, conn)
+	defer stop()
 	frame := make([]byte, 2+len(q))
 	binary.BigEndian.PutUint16(frame[:2], uint16(len(q)))
 	copy(frame[2:], q)

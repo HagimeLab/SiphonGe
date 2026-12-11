@@ -3,6 +3,7 @@ package dnsx
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -23,12 +24,16 @@ import (
 // 少量节点域名，UDP 够用，截断概率接近 0，真发生了就报错而不是静默换一条链路。
 
 // ProxyResolverDial 满足 net.Resolver.Dial 的签名。
-func (e *Engine) ProxyResolverDial(_ context.Context, network, _ string) (net.Conn, error) {
+//
+// 传入的 ctx 是**这次查询**的 ctx，必须带进连接：调用方取消（查询超时、
+// 热重载、换网重置）时，正在等的上游应答要能被立刻打断，而不是等满
+// upstreamTimeout。
+func (e *Engine) ProxyResolverDial(ctx context.Context, network, _ string) (net.Conn, error) {
 	switch network {
 	case "tcp", "tcp4", "tcp6":
 		return nil, errors.New("dnsx: proxy-server-nameserver 不支持 TCP 重试（应答被截断）")
 	}
-	return &resolverConn{e: e}, nil
+	return &resolverConn{e: e, ctx: ctx}, nil
 }
 
 // proxyUps 返回解析代理服务器域名用的上游：
@@ -51,9 +56,17 @@ func (e *Engine) proxyUps() []*upstream {
 
 // resolverConn 是一条"假连接"：Write 一条 DNS 查询就立刻拿回一条应答，Read 把它吐出来。
 // Go 的解析器在这个连接上串行收发，一把锁就够（并发查询是不同连接）。
+//
+// 锁的纪律：**不能**持着 mu 跑上游查询。否则 Close() 会卡在锁上，取消传播
+// 不及时，极端情况下与写方互等。现在 Write 只在读写状态时持锁，等待期间把
+// 当前查询的 cancel 挂在连接上，Close 取出来直接调。
 type resolverConn struct {
-	e  *Engine
-	mu sync.Mutex
+	e   *Engine
+	ctx context.Context // Dial 传进来的查询 ctx，可为 nil
+	mu  sync.Mutex
+
+	gen    uint64             // 写代次：迟到的旧 Write 不覆盖新结果
+	cancel context.CancelFunc // 当前在飞查询的 cancel，Close 用它打断
 
 	resp     []byte
 	off      int
@@ -64,11 +77,12 @@ type resolverConn struct {
 
 func (c *resolverConn) Write(p []byte) (int, error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.closed {
+		c.mu.Unlock()
 		return 0, net.ErrClosed
 	}
 	if len(p) < 12 {
+		c.mu.Unlock()
 		return len(p), nil
 	}
 	c.resp, c.off, c.err = nil, 0, nil
@@ -82,13 +96,40 @@ func (c *resolverConn) Write(p []byte) (int, error) {
 	}
 	if timeout <= 0 {
 		c.err = errors.New("dnsx: 解析代理服务器域名超时")
+		c.mu.Unlock()
 		return 0, c.err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	parent := c.ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	c.gen++
+	gen := c.gen
+	c.cancel = cancel
+	c.mu.Unlock()
+
 	resp, _ := c.e.race(ctx, q, netip.AddrPort{}, c.e.proxyUps())
+	ctxErr := ctx.Err()
 	cancel()
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.gen == gen {
+		c.cancel = nil
+	}
+	if c.closed {
+		return 0, net.ErrClosed
+	}
+	if c.gen != gen {
+		return len(p), nil // 已被更新的 Write 取代
+	}
 	if resp == nil {
-		c.err = errors.New("dnsx: proxy-server-nameserver 无应答")
+		if ctxErr != nil {
+			c.err = fmt.Errorf("dnsx: 解析代理服务器域名被取消: %w", ctxErr)
+		} else {
+			c.err = errors.New("dnsx: proxy-server-nameserver 无应答")
+		}
 		return 0, c.err
 	}
 	c.resp = resp
@@ -112,7 +153,13 @@ func (c *resolverConn) Read(p []byte) (int, error) {
 func (c *resolverConn) Close() error {
 	c.mu.Lock()
 	c.closed = true
+	cancel := c.cancel
+	c.cancel = nil
 	c.mu.Unlock()
+	// 锁外取消：Close 不能因为"写方正持锁等上游"而卡住。
+	if cancel != nil {
+		cancel()
+	}
 	return nil
 }
 

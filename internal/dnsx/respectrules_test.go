@@ -175,3 +175,98 @@ func TestProxyResolverConnRoundTrip(t *testing.T) {
 		t.Fatal("TCP 重试应明确报错")
 	}
 }
+
+// startBlackholeUDP 起一个只收不回的 UDP 上游：用来验证取消 / Close 能否
+// 打断正在等应答的查询（而不是等满 upstreamTimeout）。
+func startBlackholeUDP(t *testing.T) string {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			if _, _, err := pc.ReadFrom(buf); err != nil {
+				return
+			}
+		}
+	}()
+	return pc.LocalAddr().String()
+}
+
+// Dial 传入的 ctx 必须带进连接：调用方取消（查询超时 / 热重载 / 换网重置）
+// 要能立刻打断正在等上游应答的查询，而不是拖到 3s 超时。
+func TestProxyResolverHonorsCallerCancel(t *testing.T) {
+	addr := startBlackholeUDP(t)
+	e := New(Config{
+		Nameservers:      []string{"udp://1.1.1.1"},
+		ProxyNameservers: []string{addr},
+	}, Deps{})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	conn, err := e.ProxyResolverDial(ctx, "udp", "127.0.0.1:53")
+	if err != nil {
+		t.Fatalf("ProxyResolverDial 失败: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	q := NewQuery("node.example.net", TypeA)
+	go func() {
+		time.Sleep(80 * time.Millisecond)
+		cancel()
+	}()
+
+	start := time.Now()
+	if _, err := conn.Write(q); err == nil {
+		t.Fatal("调用方取消后 Write 应失败")
+	}
+	el := time.Since(start)
+	t.Logf("取消后 Write 返回耗时 %v（上游 upstreamTimeout=3s）", el)
+	if el > 1500*time.Millisecond {
+		t.Fatalf("取消应立刻生效（上游 3s 超时），实际等了 %v", el)
+	}
+}
+
+// Close 要能打断在飞查询，且不能因为写方持锁等上游而卡住。
+func TestProxyResolverCloseCancelsInflight(t *testing.T) {
+	addr := startBlackholeUDP(t)
+	e := New(Config{
+		Nameservers:      []string{"udp://1.1.1.1"},
+		ProxyNameservers: []string{addr},
+	}, Deps{})
+
+	conn, err := e.ProxyResolverDial(context.Background(), "udp", "127.0.0.1:53")
+	if err != nil {
+		t.Fatalf("ProxyResolverDial 失败: %v", err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+
+	q := NewQuery("node.example.net", TypeA)
+	done := make(chan error, 1)
+	go func() {
+		_, werr := conn.Write(q)
+		done <- werr
+	}()
+	time.Sleep(100 * time.Millisecond)
+
+	start := time.Now()
+	if err := conn.Close(); err != nil {
+		t.Fatalf("Close 失败: %v", err)
+	}
+	select {
+	case werr := <-done:
+		if werr == nil {
+			t.Fatal("Close 后在飞的 Write 应失败")
+		}
+		el := time.Since(start)
+		t.Logf("Close 到 Write 返回耗时 %v，错误 %v", el, werr)
+		if el > 1500*time.Millisecond {
+			t.Fatalf("Close 应立刻打断在飞查询，实际等了 %v", el)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close 后 Write 仍卡住（锁或取消未生效）")
+	}
+}

@@ -4212,3 +4212,37 @@ Write at udp_nat.go:557  by natSess.readLoop
 - `relay` UDP 的真实节点穿透实测（仍只有单测与结构约束）；
 - 安卓壳（Kotlin 侧保活/换网回调）——本轮只动了内核侧可测部分；
 - `udpNoReplyCap` 没做成 YAML 项：90s 是按"常见 QUIC 重试放弃时间 + 游戏心跳间隔"取的，先按常量跑；要开放配置的话得先有真实误判样本。
+
+## 48. DNS 代理上游的 ctx 取消
+
+`proxy-resolver-nameserver` 走的那条 `ProxyResolverDial` 路径此前有三处 ctx 失效（第三方 review 指出），本轮核实**全部成立**：
+
+1. `ProxyResolverDial(_ context.Context, ...)` 把 ctx 丢了，连接上拿不到调用方的取消与截止时间；
+2. `resolverConn.Write` 持 `c.mu` 跑完整个上游查询（`upstreamTimeout = 3s`）；
+3. `Close` 抢同一把 `c.mu`，于是关闭一个正卡在慢上游的连接最坏要等 3s。
+
+还有一处对方没提、但决定"取消能否立刻生效"的根因：`exchangeUDP` / `exchangeStream` 的 deadline **只取 `ctx.Deadline()`**，纯 `cancel()`（没有截止时间）的 ctx 传不下去，读照样等满 3s。只修 `resolverConn` 不够。
+
+**改动**
+
+- `internal/dnsx/proxyresolve.go`：`ProxyResolverDial` 保留 ctx；`resolverConn` 增加 `ctx` / `gen` / `cancel`。`Write` 只在锁内读状态、算超时，`context.WithTimeout(parent, timeout)` 派生后**解锁**再跑查询；回锁后按 `gen` 判旧（迟到结果直接丢弃）、按 `closed` 返回 `net.ErrClosed`、`resp == nil` 时按 `ctx.Err()` 区分"被取消"与"上游无应答"。`Close` 持锁置位并摘走 `cancel`，**解锁后**才 `cancel()`。
+- `internal/dnsx/upstream.go`：新增 `cancelOnDone(ctx, conn)` — ctx 结束时 `SetDeadline(time.Now())`，让阻塞的读写立即返回；`exchangeUDP` 与 `exchangeStream` 在 `SetDeadline` 之后各挂 `defer stop()`。
+
+**行为保证**
+
+- 调用方取消 → 查询立即返回：单测实测 **80.5ms**（即 cancel 时刻 + <1ms），改前要等满 3s。
+- `Close()` → 在飞查询立即返回 `net.ErrClosed`：实测 **0s**。
+- 旧查询的迟到结果按 `gen` 丢弃，不会覆盖新查询的应答。
+- singleflight 与缓存不受调用方取消影响：一个调用方撤了，别人正在等的同一查询继续在同一个上游上完成。
+
+**测试**
+
+- 新增 `TestProxyResolverHonorsCallerCancel`、`TestProxyResolverCloseCancelsInflight`（起一个只收不回的 UDP 上游，验证"取消"与"Close"都能打断在飞查询而不是等超时）。
+- `go test ./internal/dnsx/` 7.8s 全绿；`go test -race ./internal/dnsx/` 9.2s 全绿；19 包全量全绿；`go vet` 干净。
+- core 18,314,240 → **18,318,848**（+4,608）；android-arm64 18,415,910 未变，已在产物里检索到 `cancelOnDone` / `idleFor` / `fakeResolver` 三个符号，确认是页对齐吸收而不是新代码被裁掉。
+- 环境噪声一条：`-race` 跑 `internal/dnsx` 时 `listen_test.go` 偶发 `bind: An attempt was made to access a socket in a way forbidden by its access permissions`（Windows 动态端口保留块抢占 `:0` 分配），重跑即过，与代码无关。
+
+**未做**
+
+- DoH 分支本来就走 `http`，ctx 原样交给 `http.Client`，无需改动；`udp://` 与 `tcp://` / `tls://` 共用 `cancelOnDone`，同样受益。
+- 每次查询多一个短命 goroutine（`select` 在 `ctx.Done()` 与 `stop()` 之间），查询结束即退出，不做池化。
