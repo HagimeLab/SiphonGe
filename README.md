@@ -3517,3 +3517,27 @@ Gemini 给的顺序最后一项：`dns.listen` 涉及独立监听与热重载生
 - `dns.listen` 只做服务端，DoQ / DoH server 端不做。
 - 监听 socket 不做 SO_REUSEPORT / 多实例共享端口。
 - 与 TUN 的 :53 是两条独立入口，共用引擎缓存但不共用限流计数。
+## 35. WireGuard UDP 会话单 socket 化（2026-12-11）：一条 `gonet.UDPConn` 承载全部目标
+
+早先每个目标地址各开一条 `netstack.ListenUDPAddrPort(target:0)` 加一条 64KB 常驻 readLoop。目标一多就是 N 条 socket + N 条协程，且每条协程阻塞在 `ReadFrom`，会话关闭时只能靠 Close 打断——对移动端（大量 DNS/QUIC 小包、目标分散）很不友好。
+
+现在 `wgUDPSession` 只绑一条未连接 socket：`netstack.ListenUDPAddrPort(隧道本端地址:0)`，发用 `WriteTo(b, *net.UDPAddr)`，收用 `ReadFrom` 拿回包来源，再从 `cache` 反查是哪个 `host:port` 发来的。没有 readLoop，读由调用方的 `relay` 协程直接做（半关闭/超时语义不变）。
+
+要点：
+
+- **未连接 socket 的写目标**：gonet 的 `UDPConn`（gvisor 该版本）只有 `WriteTo(b, net.Addr)`，没有 `WriteToUDPAddrPort`；未连接时 `writeOptions.To` 生效，`addr` 必须是 `*net.UDPAddr`。目标名必须先 `net.ResolveUDPAddr` 再写。
+- **来源反查**：`ReadFrom` 只在回包时才知道来源，`cache` 是 `map[string]netip.AddrPort`，上限 `512`；超过就整表重建（不清空缓存，先塞当前目标再让它自然淘汰旧的），避免长时间跑成无界 map。
+- **写入超时**：`WriteTo` 带 10s `context`，防止 `remote-dns-resolve` 下目标解析卡住时永久阻塞。
+- **生命周期**：`OpenUDP` 现在返回 `(UDPSession, error)`，绑定失败直接报错给路由层，不再"先成功、后丢包"。
+
+回归与实测（Windows 本机，WireGuard 回环自建服务端 `127.0.0.1:51830`）：
+
+| 项目 | 结果 |
+| --- | --- |
+| `go build ./...` / 19 包 `go test` | 全绿 |
+| `TestWireGuardUDPSessionSingleSocketMultiTarget`（两目标 A/B 前缀、3 轮） | 来源与载荷都对，`len(cache)==2`，协程数 `<= before+8` |
+| 隧道内 TCP（curl 经 mixed 17961 访问 `wgtest.example:18082`） | `siphonge-wg-ok` |
+| 隧道内 UDP（SOCKS5 UDP ASSOCIATE 打 `wgtest.example:18081`） | `udp-through-wireguard` 原样回显 |
+| 30 并发 UDP 会话 × 3 包，连跑 5 轮（150 会话） | 全部正确、零串包；句柄稳定 307、线程 25，5 轮不增长 |
+
+体积：`bin\siphonge-core.exe` 18,177,536 → **18,175,488**。

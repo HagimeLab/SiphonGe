@@ -7,7 +7,6 @@ import (
 	"log"
 	"net"
 	"net/netip"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -288,7 +287,7 @@ func (w *WireGuard) OpenUDP(ctx context.Context) (UDPSession, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newWGUDPSession(ctx, w, n), nil
+	return newWGUDPSession(ctx, w, n)
 }
 
 // resolveTarget 把 "host:port" 变成 netip.AddrPort。
@@ -542,157 +541,123 @@ func (e *wgEndpoint) DstIP() netip.Addr { return e.ap.Addr() }
 func (e *wgEndpoint) SrcIP() netip.Addr { return netip.Addr{} }
 
 // ---- 隧道内 UDP 会话 ----
-
-type wgPacket struct {
-	data []byte
-	addr string
-}
-
-type wgTarget struct {
-	c *gonet.UDPConn
-}
+// 单 socket 方案：一条未连接的 gonet.UDPConn 承载整个会话的所有目标。
+// 早先是"每个目标一条 DialUDPAddrPort + 一个 64KB readLoop"，上千目标时
+// 内存和协程都是白给；netstack 暴露了 ListenUDPAddrPort（未连接端点），
+// 用 WriteTo(addr) / ReadFrom 就能拿到任意目标的回包来源。
+const wgUDPSessionTargets = 512 // 目标缓存上限，超了整表重建（UDP 允许丢包，重解析代价可忽略）
 
 type wgUDPSession struct {
 	w *WireGuard
 	n *netstack.Net
+	c *gonet.UDPConn
 
-	mu       sync.Mutex
-	targets  map[string]*wgTarget
-	deadline time.Time
-	closed   bool
-	pkts     chan wgPacket
-	done     chan struct{}
-	once     sync.Once
+	mu     sync.Mutex
+	cache  map[string]netip.AddrPort // "host:port" → 解析结果，避免每包都查 DNS
+	closed bool
+	once   sync.Once
 }
 
-func newWGUDPSession(ctx context.Context, w *WireGuard, n *netstack.Net) *wgUDPSession {
+func newWGUDPSession(ctx context.Context, w *WireGuard, n *netstack.Net) (*wgUDPSession, error) {
 	_ = ctx
-	return &wgUDPSession{
-		w:       w,
-		n:       n,
-		targets: make(map[string]*wgTarget),
-		pkts:    make(chan wgPacket, 64),
-		done:    make(chan struct{}),
+	// 必须绑到隧道内本端地址：空 laddr 的端点在 gvisor 里没有路由来源，
+	// Write 会直接报错。优先 IPv4（多数目标是 v4），没有 v4 本端地址才用 v6。
+	laddr := netip.AddrPort{}
+	for _, p := range w.opts.IPs {
+		if p.Addr().Is4() {
+			laddr = netip.AddrPortFrom(p.Addr(), 0)
+			break
+		}
 	}
+	if !laddr.IsValid() {
+		for _, p := range w.opts.IPs {
+			laddr = netip.AddrPortFrom(p.Addr(), 0)
+			break
+		}
+	}
+	c, err := n.ListenUDPAddrPort(laddr)
+	if err != nil {
+		return nil, fmt.Errorf("wireguard UDP 会话: %w", err)
+	}
+	return &wgUDPSession{
+		w:     w,
+		n:     n,
+		c:     c,
+		cache: make(map[string]netip.AddrPort, 64),
+	}, nil
 }
 
-func (s *wgUDPSession) target(ctx context.Context, addr string) (*wgTarget, error) {
+// dest 解析（并缓存）目标地址。域名走 remote-dns-resolve 的隧道内 DNS 或本地 dnsx。
+func (s *wgUDPSession) dest(ctx context.Context, addr string) (netip.AddrPort, error) {
 	s.mu.Lock()
-	if t, ok := s.targets[addr]; ok {
+	if ap, ok := s.cache[addr]; ok {
 		s.mu.Unlock()
-		return t, nil
+		return ap, nil
 	}
 	closed := s.closed
 	s.mu.Unlock()
 	if closed {
-		return nil, net.ErrClosed
+		return netip.AddrPort{}, net.ErrClosed
 	}
 
 	ap, err := s.w.resolveTarget(ctx, s.n, addr)
 	if err != nil {
-		return nil, err
+		return netip.AddrPort{}, err
 	}
-	c, err := s.n.DialUDPAddrPort(netip.AddrPort{}, ap)
-	if err != nil {
-		return nil, fmt.Errorf("wireguard UDP %s: %w", ap, err)
-	}
-	t := &wgTarget{c: c}
 
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		_ = c.Close()
-		return nil, net.ErrClosed
+		return netip.AddrPort{}, net.ErrClosed
 	}
-	s.targets[addr] = t
+	if len(s.cache) >= wgUDPSessionTargets {
+		s.cache = make(map[string]netip.AddrPort, 64)
+	}
+	s.cache[addr] = ap
 	s.mu.Unlock()
-
-	go s.readLoop(t, addr)
-	return t, nil
-}
-
-// readLoop 把每个目标的回包汇到同一个 channel，ReadFrom 统一出口。
-func (s *wgUDPSession) readLoop(t *wgTarget, addr string) {
-	buf := make([]byte, 65535)
-	for {
-		n, err := t.c.Read(buf)
-		if err != nil {
-			return
-		}
-		if n <= 0 {
-			continue
-		}
-		pkt := wgPacket{data: append([]byte(nil), buf[:n]...), addr: addr}
-		select {
-		case s.pkts <- pkt:
-		case <-s.done:
-			return
-		default:
-			// 上层来不及读就丢：UDP 本来允许丢包，绝不阻塞握手的读循环。
-		}
-	}
+	return ap, nil
 }
 
 func (s *wgUDPSession) WriteTo(p []byte, addr string) error {
 	// 首包要解析目标域名（remote-dns-resolve 时还在隧道里问 DNS）。
-	// 这里必须给超时：隧道内 DNS 不可达时无超时的 Background 会让 WriteTo 永久卡住。
+	// 必须给超时：隧道内 DNS 不可达时无超时的 Background 会让 WriteTo 永久卡住。
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	t, err := s.target(ctx, addr)
+	ap, err := s.dest(ctx, addr)
 	if err != nil {
 		return err
 	}
-	_, err = t.c.Write(p)
-	return err
+	_, err = s.c.WriteTo(p, net.UDPAddrFromAddrPort(ap))
+	if err != nil {
+		return fmt.Errorf("wireguard UDP 发往 %s: %w", ap, err)
+	}
+	return nil
 }
 
 func (s *wgUDPSession) ReadFrom(p []byte) (int, string, error) {
-	s.mu.Lock()
-	dl := s.deadline
-	s.mu.Unlock()
-
-	if dl.IsZero() {
-		select {
-		case pkt := <-s.pkts:
-			return copy(p, pkt.data), pkt.addr, nil
-		case <-s.done:
-			return 0, "", net.ErrClosed
+	n, from, err := s.c.ReadFrom(p)
+	if err != nil {
+		return 0, "", err
+	}
+	if ua, ok := from.(*net.UDPAddr); ok {
+		if a, ok := netip.AddrFromSlice(ua.IP); ok {
+			return n, netip.AddrPortFrom(a.Unmap(), uint16(ua.Port)).String(), nil
 		}
 	}
-	d := time.Until(dl)
-	if d <= 0 {
-		return 0, "", os.ErrDeadlineExceeded
-	}
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case pkt := <-s.pkts:
-		return copy(p, pkt.data), pkt.addr, nil
-	case <-s.done:
-		return 0, "", net.ErrClosed
-	case <-t.C:
-		return 0, "", os.ErrDeadlineExceeded
-	}
+	return n, from.String(), nil
 }
 
 func (s *wgUDPSession) SetReadDeadline(t time.Time) error {
-	s.mu.Lock()
-	s.deadline = t
-	s.mu.Unlock()
-	return nil
+	return s.c.SetReadDeadline(t)
 }
 
 func (s *wgUDPSession) Close() error {
 	s.once.Do(func() {
 		s.mu.Lock()
 		s.closed = true
-		targets := s.targets
-		s.targets = map[string]*wgTarget{}
+		s.cache = nil
 		s.mu.Unlock()
-		close(s.done)
-		for _, t := range targets {
-			_ = t.c.Close()
-		}
+		_ = s.c.Close()
 	})
 	return nil
 }

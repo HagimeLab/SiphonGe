@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -19,6 +20,7 @@ import (
 	"golang.zx2c4.com/wireguard/conn"
 	"golang.zx2c4.com/wireguard/device"
 	"golang.zx2c4.com/wireguard/tun/netstack"
+	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 )
 
 // wgKeypair 造一对 curve25519 密钥（wireguard 的私钥需要 clamp）。
@@ -384,5 +386,76 @@ func TestWireGuardLoopbackUDP(t *testing.T) {
 	}
 	if from != "10.66.0.2:18081" {
 		t.Errorf("回包来源不对: %s", from)
+	}
+}
+
+// 单 socket 的关键性质：多个目标共用一条 gonet.UDPConn，
+// 回包还能正确区分来源；协程数不随目标数增长（早先是每目标一条 readLoop）。
+func TestWireGuardUDPSessionSingleSocketMultiTarget(t *testing.T) {
+	cPriv, cPub := wgKeypair(t, 37)
+	sPriv, sPub := wgKeypair(t, 47)
+	port := freeUDPPort(t)
+	sNet := startWGServer(t, sPriv, cPub, port)
+
+	// 服务端两个端口各自回显带前缀的内容，用来区分回包来源
+	targets := []string{"10.66.0.2:18091", "10.66.0.2:18092"}
+	for i, addr := range targets {
+		ap := netip.MustParseAddrPort(addr)
+		uc, err := sNet.ListenUDPAddrPort(ap)
+		if err != nil {
+			t.Fatalf("服务端 UDP %s 监听失败: %v", addr, err)
+		}
+		defer uc.Close()
+		tag := []byte{'A' + byte(i)}
+		go func(uc *gonet.UDPConn, tag []byte) {
+			buf := make([]byte, 2048)
+			for {
+				n, from, err := uc.ReadFrom(buf)
+				if err != nil {
+					return
+				}
+				out := append(append([]byte{}, tag...), buf[:n]...)
+				_, _ = uc.WriteTo(out, from)
+			}
+		}(uc, tag)
+	}
+
+	w := newTestWireGuard(t, cPriv, sPub, port)
+	raw, err := w.OpenUDP(context.Background())
+	if err != nil {
+		t.Fatalf("OpenUDP 失败: %v", err)
+	}
+	defer raw.Close()
+	sess, ok := raw.(*wgUDPSession)
+	if !ok {
+		t.Fatalf("OpenUDP 应返回 *wgUDPSession，实际 %T", raw)
+	}
+
+	before := runtime.NumGoroutine()
+	for round := 0; round < 3; round++ {
+		for i, addr := range targets {
+			if err := sess.WriteTo([]byte("ping"), addr); err != nil {
+				t.Fatalf("写 %s 失败: %v", addr, err)
+			}
+			_ = sess.SetReadDeadline(time.Now().Add(10 * time.Second))
+			buf := make([]byte, 2048)
+			n, from, err := sess.ReadFrom(buf)
+			if err != nil {
+				t.Fatalf("读 %s 回显失败: %v", addr, err)
+			}
+			if from != addr {
+				t.Fatalf("回包来源 %s，期望 %s（单 socket 必须能区分来源）", from, addr)
+			}
+			if len(buf[:n]) != 5 || buf[0] != byte('A'+i) {
+				t.Fatalf("%s 回包内容不对: %q", addr, buf[:n])
+			}
+		}
+	}
+	// 只允许握手指纹/运行时抖动；每多一个目标多一条协程的实现会明显超标
+	if after := runtime.NumGoroutine(); after > before+8 {
+		t.Fatalf("协程数随目标增长：before=%d after=%d", before, after)
+	}
+	if got := len(sess.cache); got != len(targets) {
+		t.Fatalf("目标缓存应有 %d 条，实际 %d", len(targets), got)
 	}
 }
