@@ -284,8 +284,130 @@ func TestUDPNatFakeIPRewrite(t *testing.T) {
 	if got := s.fakeFor(real.Addr(), 5555); got != fake {
 		t.Fatalf("换端口回包也应还原，实际 %v", got)
 	}
-	if got := s.fakeFor(netip.MustParseAddr("8.8.8.8"), 443); got.IsValid() {
-		t.Fatalf("无关地址不该有 fake 映射，实际 %v", got)
+	// 单目标会话：任何未知来源都兜底还原成这个假 IP（宁多还原，不漏还原）
+	if got := s.fakeFor(netip.MustParseAddr("8.8.8.8"), 443); got != fake {
+		t.Fatalf("单目标会话应兜底还原成 %v，实际 %v", fake, got)
+	}
+}
+
+// fake-ip + 本地解析出站（DIRECT/WG/TUIC/Hy2）：回包源是解析出来的真实 IP，
+// targets 的键却是假 IP，必须靠建表时记下的 realIP 认领。
+func TestUDPNatFakeIPByResolvedAddress(t *testing.T) {
+	fake := netip.MustParseAddr("198.19.0.9")
+	real := netip.MustParseAddr("93.184.216.34")
+	src := netip.MustParseAddrPort("198.18.0.1:50004")
+
+	s := &natSess{
+		src: src,
+		targets: map[netip.AddrPort]*natTarget{
+			netip.AddrPortFrom(fake, 443): {fake: fake, host: "quic.example.com", byHost: true, realIP: []netip.Addr{real}},
+		},
+	}
+	if got := s.fakeFor(real, 443); got != fake {
+		t.Fatalf("应按 realIP 还原成 %v，实际 %v", fake, got)
+	}
+	// 远端换端口：realIP 匹配不看端口
+	if got := s.fakeFor(real, 8443); got != fake {
+		t.Fatalf("换端口仍应按 realIP 还原，实际 %v", got)
+	}
+	// 按 realIP 没命中，但整条会话只有一个假 IP 目标 → 兜底还原
+	if got := s.fakeFor(netip.MustParseAddr("9.9.9.9"), 443); got != fake {
+		t.Fatalf("单目标会话应兜底还原成 %v，实际 %v", fake, got)
+	}
+}
+
+// 多个假 IP 目标时不能兜底——宁可保留真实地址，也不能把 A 的假 IP 张冠李戴到 B 的回包上。
+func TestUDPNatFakeIPNoCrossTalk(t *testing.T) {
+	f1 := netip.MustParseAddr("198.19.0.11")
+	f2 := netip.MustParseAddr("198.19.0.12")
+	s := &natSess{
+		src: netip.MustParseAddrPort("198.18.0.1:50005"),
+		targets: map[netip.AddrPort]*natTarget{
+			netip.AddrPortFrom(f1, 443): {fake: f1, host: "a.example.com", byHost: true, realIP: []netip.Addr{netip.MustParseAddr("1.1.1.1")}},
+			netip.AddrPortFrom(f2, 443): {fake: f2, host: "b.example.com", byHost: true, realIP: []netip.Addr{netip.MustParseAddr("2.2.2.2")}},
+		},
+	}
+	if got := s.fakeFor(netip.MustParseAddr("2.2.2.2"), 443); got != f2 {
+		t.Fatalf("2.2.2.2 应还原成 %v，实际 %v", f2, got)
+	}
+	if got := s.fakeFor(netip.MustParseAddr("3.3.3.3"), 443); got.IsValid() {
+		t.Fatalf("多目标时不该兜底，实际 %v", got)
+	}
+}
+
+// ---------- 两段式空闲超时 ----------
+
+type deadlineSession struct {
+	mu     sync.Mutex
+	dl     []time.Duration
+	in     chan natFakeReply
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newDeadlineSession() *deadlineSession {
+	return &deadlineSession{in: make(chan natFakeReply, 8), closed: make(chan struct{})}
+}
+
+func (s *deadlineSession) WriteTo(p []byte, addr string) error { return nil }
+
+func (s *deadlineSession) ReadFrom(p []byte) (int, string, error) {
+	select {
+	case r := <-s.in:
+		return copy(p, r.data), r.from, nil
+	case <-s.closed:
+		return 0, "", io.EOF
+	}
+}
+
+func (s *deadlineSession) SetReadDeadline(t time.Time) error {
+	s.mu.Lock()
+	s.dl = append(s.dl, time.Until(t))
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *deadlineSession) Close() error {
+	s.once.Do(func() { close(s.closed) })
+	return nil
+}
+
+func (s *deadlineSession) deadlines() []time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]time.Duration(nil), s.dl...)
+}
+
+// 没收到过回包的会话只给 20s；收到一个回包后升回 idle/2+1s。
+func TestUDPNatNoReplyShortIdle(t *testing.T) {
+	tn, _ := startFakeTunWith(t, &natFakeHandler{}, Config{})
+	sess := newDeadlineSession()
+	dst := netip.MustParseAddrPort("1.2.3.4:443")
+	s := &natSess{
+		n:       tn.nat,
+		src:     netip.MustParseAddrPort("198.18.0.1:50020"),
+		ch:      make(chan natItem, 4),
+		done:    make(chan struct{}),
+		targets: map[netip.AddrPort]*natTarget{},
+		lastDst: dst,
+	}
+	var down int64
+	go s.readLoop(sess, &down)
+
+	waitUntil(t, 2*time.Second, func() bool { return len(sess.deadlines()) >= 1 })
+	if d := sess.deadlines()[0]; d < 19*time.Second || d > 21*time.Second {
+		t.Fatalf("无回包会话的首个读超时应约 20s，实际 %v", d)
+	}
+
+	sess.in <- natFakeReply{from: dst.String(), data: []byte("pong")}
+	waitUntil(t, 2*time.Second, func() bool { return len(sess.deadlines()) >= 2 })
+	// Config.Timeout 未设 → idle 5min，readIdle = 151s
+	if d := sess.deadlines()[1]; d < 150*time.Second || d > 152*time.Second {
+		t.Fatalf("收到回包后应升回 151s，实际 %v", d)
+	}
+	s.stop()
+	if got := atomic.LoadInt64(&down); got != 4 {
+		t.Fatalf("下行字节数应为 4，实际 %d", got)
 	}
 }
 

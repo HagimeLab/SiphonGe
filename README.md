@@ -4058,3 +4058,50 @@ sniffer:
 - `-tun-udp-netstack` 只有命令行开关，没有 YAML 配置项（排障用，不适合进配置）。
 
 体积：core 18,231,296 → **18300416**；android-arm64 18,415,910 → **18415910**（同一份代码，链接后字节数恰好未变）。
+## 46. 修 fake-ip 回包源还原 + 两段式 UDP 空闲超时（2026-12-11）
+
+外部评审在 `internal/tun/udp_nat.go` 里挑出一处真缺陷，顺带把 QUIC 重试风暴的积压问题一起收了。
+
+**缺陷一：fake-ip 目标的回包源地址还原不到**
+
+`targets` 的键是**入站目标**（假 IP，如 `198.19.0.10:443`），`fakeFor` 却拿回包的 `from`（真实地址）去查：
+
+| 出站类型 | `ReadFrom` 返回 | 还原结果 |
+| --- | --- | --- |
+| trojan / vless / ss（远端解析） | 域名 `host:port` | `parseUDPSource` 失败 → 退到 `lastDst`（假 IP）→ 恰好对上 |
+| DIRECT / WireGuard / TUIC / Hy2（本地解析） | 真实 IP `93.184.216.34:443` | 表里没这个键 → 放弃还原 → 回包源写成真实 IP |
+
+后者会让应用侧 QUIC 因为"对端地址不是它发的那个"直接丢包，等于这类目标在 TUN 下 UDP 不可用。
+
+修法：
+
+- `natTarget` 加 `realIP []netip.Addr`；
+- 建 target 时（条件：`fake.IsValid()` 且 `Config.Engine != nil`）**异步**解析域名一次记下来——800ms 超时、最多 4 条，解析没回来时还有兜底顶着，不阻塞首包；
+- `fakeFor` 改成四级匹配：`(ip, port)` 精确 → 同 IP 任意端口 → `realIP` 命中 → "整条会话只有一个假 IP 目标"就兜底返回它。
+
+兜底的边界是有意的：多目标会话**不**兜底，宁可保留真实地址，也不能把 A 的假 IP 张冠李戴到 B 的回包上。漏还原只是退化成现在的行为，还原错会让应用收到一个从没发过包的"对端"。
+
+**缺陷二：QUIC 重试风暴把 perDst 额度吃满**
+
+原来 `readIdle = idle/2 + 1s`（默认 5 分钟 → 2.5 分钟），一个回包都没收到过的死会话照样占 2.5 分钟。浏览器对被墙的 QUIC 目标重试时会连开几十个不同源端口，`tun-max-udp-per=64` 很快被这些收不到回包的会话占满，期间新请求全部 `udpDrop`。
+
+改成两段式：`gotReply` 为 false 时会话只给 **20s** 读超时，收到过任意回包就升回 `idle/2 + 1s`。既不伤长连接 P2P / 游戏，也能秒清重试堆积。
+
+**单测**（`internal/tun/udp_nat_test.go`）
+
+| 用例 | 断言 |
+| --- | --- |
+| `TestUDPNatFakeIPByResolvedAddress` | `realIP` 命中即还原，换端口也还原；`realIP` 没命中时单目标会话兜底还原 |
+| `TestUDPNatFakeIPNoCrossTalk` | 两个假 IP 目标时按 `realIP` 各归各位；未知来源不兜底 |
+| `TestUDPNatFakeIPRewrite`（改） | 单目标会话下未知来源按新语义兜底还原 |
+| `TestUDPNatNoReplyShortIdle` | 首个读超时 ≈20s；喂一个回包后下一次 ≈151s；下行字节数正确 |
+
+**一条不是缺口的项**
+
+评审建议补 `rule-provider` 的 `interval` 定时刷新，实际早已实现：`main.go` 里 `go rm.Run(...)`，内部每 1 分钟 tick 一次按 `interval`（默认 6h、下限 60s）判 due 刷新，失败保留旧数据、成功后 `onChange` 触发整体重载，启动 3s 后先补一次陈旧项。本轮没动它。
+
+**回归**
+
+19 包全绿。其中 `TestWireGuardResetNetworkRebuildsTunnel` 在"18 包并行 + 本包全量"时偶发踩到用例自带的 10s 上限（单跑 5.3s、整包跑 8.0s 都稳定通过）；本轮没有改动 `internal/outbound`，判定为并发抖动。
+
+体积：core 18,300,416 → **18303488**；android-arm64 18,415,910 → **18415910**（已用函数名 `resolveTargetHost` 检索确认新代码在两份二进制里，尺寸被链接填充吸收）。

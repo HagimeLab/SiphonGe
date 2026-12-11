@@ -27,6 +27,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/HagimeLab/SiphonGe/internal/netx"
 	"github.com/HagimeLab/SiphonGe/internal/sniff"
 )
 
@@ -185,11 +186,15 @@ func onesSum(parts ...[]byte) uint16 {
 
 // natTarget 记录一个目标地址的"路由形态"：
 //   - fake：目标其实是 fake-ip 时，回包源地址要改回这个假 IP，应用才认；
-//   - host/byHost：拨号时用域名还是 IP（与 TCP 侧的 overlay 语义一致）。
+//   - host/byHost：拨号时用域名还是 IP（与 TCP 侧的 overlay 语义一致）；
+//   - realIP：host 解析出来的真实地址。必须记下来——回包来自真实地址
+//     （DIRECT / WG / TUIC / Hy2 这类本地解析的出站就是这样），而 targets
+//     的键是入站的假 IP，不记这一份就永远对不上。
 type natTarget struct {
 	fake   netip.Addr
 	host   string
 	byHost bool
+	realIP []netip.Addr
 }
 
 type natItem struct {
@@ -330,6 +335,18 @@ func (s *natSess) targetOf(dst netip.AddrPort, first bool, payload []byte) *natT
 
 	fakeHost := nt.host
 	fromFake := fakeHost != ""
+	// fake-ip 目标：把域名解析一次记下真实地址，回包要靠它认领（见 fakeFor）。
+	// 只对假 IP 场景做：嗅探出来的域名本来就从真实 IP 进来，键能对上。
+	// 异步解析，不阻塞首包——解析没回来时还有"单目标兜底"顶着。
+	if nt.fake.IsValid() && nt.host != "" && t.cfg.Engine != nil {
+		go func(host string, nt *natTarget) {
+			if addrs := resolveTargetHost(host); len(addrs) > 0 {
+				s.mu.Lock()
+				nt.realIP = addrs
+				s.mu.Unlock()
+			}
+		}(fakeHost, nt)
+	}
 	sn := t.sniffer()
 	if sn.wantSniff(fakeHost, s.src, dst, false) {
 		if r, ok := sniff.HostQUIC(payload); ok {
@@ -477,9 +494,21 @@ func (s *natSess) readLoop(sess UDPSession, down *int64) {
 	}
 	// 读超时比空闲超时略短：先让读循环发现"没人用了"，由它关门。
 	readIdle := idle/2 + time.Second
+	// 两段式空闲：一个回包都没收到过的会话（QUIC 重试风暴、单向打点）只给 20s，
+	// 收到过回包就升回完整 idle。否则死会话会按 readIdle 占着 perDst 额度不放，
+	// 被墙目标的浏览器重试几十个源端口就能把上限吃满。
+	noReplyIdle := 20 * time.Second
+	if readIdle < noReplyIdle {
+		noReplyIdle = readIdle
+	}
+	gotReply := false
 
 	for {
-		_ = sess.SetReadDeadline(time.Now().Add(readIdle))
+		limit := readIdle
+		if !gotReply {
+			limit = noReplyIdle
+		}
+		_ = sess.SetReadDeadline(time.Now().Add(limit))
 		n, from, err := sess.ReadFrom(buf)
 		if err != nil {
 			// 超时：直接结束整条会话（单 goroutine 持有出口，避免两条路互相等）
@@ -526,11 +555,16 @@ func (s *natSess) readLoop(sess UDPSession, down *int64) {
 			}
 		}
 		*down += int64(n)
+		gotReply = true
 		s.last.Store(time.Now().UnixNano())
 	}
 }
 
 // fakeFor 找这个真实地址对应的 fake-ip。
+//
+// 匹配顺序有讲究：targets 的键是应用发出去的假 IP，而回包来自真实地址，
+// 所以先按"入站目标"精确匹配（嗅探路径），再按建表时记下的解析结果匹配
+// （fake-ip + 本地解析的出站），最后才用"整条会话只有一个假 IP 目标"兜底。
 func (s *natSess) fakeFor(ip netip.Addr, port uint16) netip.Addr {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -543,7 +577,50 @@ func (s *natSess) fakeFor(ip netip.Addr, port uint16) netip.Addr {
 			return t.fake
 		}
 	}
+	// 假 IP 只在下行方向存在：真实地址是建表时解析出来的那一组。
+	for _, t := range s.targets {
+		if !t.fake.IsValid() {
+			continue
+		}
+		for _, a := range t.realIP {
+			if a == ip {
+				return t.fake
+			}
+		}
+	}
+	// 兜底：只有一条假 IP 目标时不存在张冠李戴的可能，任何未知源都还原成它。
+	// 不还原的后果比还原错严重——应用（QUIC）会因对端地址不匹配直接丢包。
+	var only netip.Addr
+	fakes := 0
+	for _, t := range s.targets {
+		if t.fake.IsValid() {
+			only = t.fake
+			fakes++
+		}
+	}
+	if fakes == 1 {
+		return only
+	}
 	return netip.Addr{}
+}
+
+// resolveTargetHost 解析 fake-ip 目标背后的域名，用于回包源地址认领。
+// 超时短、失败就算了：宁可少一次还原，也不能让首包卡在解析上。
+func resolveTargetHost(host string) []netip.Addr {
+	ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+	defer cancel()
+	addrs, err := netx.Lookup(ctx, host)
+	if err != nil || len(addrs) == 0 {
+		return nil
+	}
+	if len(addrs) > 4 {
+		addrs = addrs[:4]
+	}
+	out := make([]netip.Addr, 0, len(addrs))
+	for _, a := range addrs {
+		out = append(out, a.Unmap())
+	}
+	return out
 }
 
 // fastUDP 在读循环里分流一个包：返回 true 表示已处理（转走或按策略丢弃），
