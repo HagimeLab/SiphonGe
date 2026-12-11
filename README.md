@@ -2734,6 +2734,8 @@ TUN 上应用直连 IP（硬编码、自建 DoH、关掉 fake-ip）时，到我�
 
 fake-ip 命中时 `hostOf` 已经反查出域名，不再嗅探（省一次 200ms 读和一次缓冲分配）。
 
+`prefixConn` 还必须透传 `CloseWrite()`：`netx.Bidirectional` 靠它做半关闭，`prefixConn` 直接嵌 `net.Conn` 接口会把`CloseWrite` 藏起来，嗅探一命中就退化成等 15 秒 `Grace` 强拆（Gemini 复查指出的，已补 + 单测）。
+
 ### 26.4 fd 非阻塞：Go 的 netpoller 只认非阻塞 fd
 
 `os.NewFile` 只有在 fd **已经**非阻塞时才会把它接进 runtime netpoller，否则退化成

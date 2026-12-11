@@ -454,3 +454,32 @@ func TestSniffPort(t *testing.T) {
 		}
 	}
 }
+
+// fakeCloseWriter 记录 CloseWrite 是否被透传到底层连接。
+type fakeCloseWriter struct {
+	net.Conn
+	closed atomic.Bool
+}
+
+func (f *fakeCloseWriter) CloseWrite() error {
+	f.closed.Store(true)
+	return nil
+}
+
+// 嗅探命中后连接会被 prefixConn 包一层：半关闭必须透传，
+// 否则 netx.Bidirectional 只能等 15s Grace 强拆（Gemini 指出的那处）。
+func TestPrefixConnForwardsCloseWrite(t *testing.T) {
+	under := &fakeCloseWriter{Conn: nil}
+	pc := &prefixConn{Conn: under, prefix: []byte("x")}
+	if err := pc.CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite: %v", err)
+	}
+	if !under.closed.Load() {
+		t.Fatal("CloseWrite 没透传到底层连接")
+	}
+	// 底层不支持半关闭时不能 panic
+	plain := &prefixConn{Conn: nil}
+	if err := plain.CloseWrite(); err != nil {
+		t.Fatalf("底层不支持时 CloseWrite 应返回 nil，得到 %v", err)
+	}
+}

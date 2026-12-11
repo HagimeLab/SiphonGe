@@ -548,6 +548,16 @@ func (c *prefixConn) Read(p []byte) (int, error) {
 	return c.Conn.Read(p)
 }
 
+// CloseWrite 必须透传：netx.Bidirectional 靠 CloseWrite 做半关闭，
+// 嗅探一命中就套上这层包装，不透传等于把"客户端发完 FIN 就收尾"降级成
+// 等 15 秒 Grace 强拆（文件下载/HTTP/1.0 这类短连接会明显变慢）。
+func (c *prefixConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
+}
+
 // tcpIdle 是 TCP 侧的空闲超时。UDP 那个值（默认 5 分钟）对 TCP 偏短，
 // 长轮询 / SSH / 远程桌面会被误杀，所以夹在 [2 分钟, 30 分钟] 之间。
 func (t *Tun) tcpIdle() time.Duration {
