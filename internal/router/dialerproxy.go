@@ -83,7 +83,33 @@ func (s *Snapshot) wireOneDialerProxy(p config.Proxy, ob outbound.Outbound, byNa
 		}
 		return c, nil
 	}
-	return outbound.SetDialer(ob, fn)
+	// WireGuard 这类纯 UDP 出站没有 TCP 拨号，握手也得经下一跳，否则前置形同虚设。
+	udpFn := func(ctx context.Context, addr string) (outbound.UDPSession, error) {
+		depth := dialDepth(ctx)
+		if depth >= maxDialerDepth {
+			return nil, fmt.Errorf("dialer-proxy 链超过 %d 层（疑似成环）", maxDialerDepth)
+		}
+		hop, err := s.resolveHop(next)
+		if err != nil {
+			return nil, fmt.Errorf("dialer-proxy %s: %w", next, err)
+		}
+		uo, ok := hop.(outbound.UDPOutbound)
+		if !ok {
+			return nil, fmt.Errorf("dialer-proxy %s: 下一跳 %q（%s）不支持 UDP", next, hop.Tag(), hop.Kind())
+		}
+		sess, err := uo.OpenUDP(context.WithValue(ctx, dialDepthKey{}, depth+1))
+		if err != nil {
+			return nil, fmt.Errorf("dialer-proxy %s: %w", next, err)
+		}
+		return sess, nil
+	}
+	errTCP := outbound.SetDialer(ob, fn)
+	errUDP := outbound.SetUDPDialer(ob, udpFn)
+	// 两者都接不上才算这个节点不支持 dialer-proxy；接上一个就够用。
+	if errTCP != nil && errUDP != nil {
+		return errTCP
+	}
+	return nil
 }
 
 // checkDialerCycle 沿 dialer-proxy 链静态走一遍：节点 → 下一跳节点 → …

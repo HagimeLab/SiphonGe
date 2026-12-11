@@ -37,6 +37,7 @@ type Proxy struct {
 	H2      *H2Opts
 	XHTTP   *XHTTPOpts
 	Mux     *MuxOpts
+	WG      *WireGuardOpts
 
 	// ss 的 SIP003 插件：plugin（obfs / v2ray-plugin）+ plugin-opts。
 	// 认不出来的插件名会在构建出站时明确报错，而不是当成裸 ss 连上去。

@@ -314,6 +314,14 @@ func parseProxy(m map[string]any) (Proxy, error) {
 	} else if p.Network == "xhttp" {
 		p.XHTTP = &XHTTPOpts{}
 	}
+	// WireGuard：mihomo 用 type: wireguard，部分订阅写 wg。
+	if p.Type == "wireguard" || p.Type == "wg" {
+		wg, err := parseWireGuard(m)
+		if err != nil {
+			return p, fmt.Errorf("%s: %w", p.Name, err)
+		}
+		p.WG = wg
+	}
 	return p, nil
 }
 

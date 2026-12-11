@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"strings"
 	"testing"
 
 	"github.com/HagimeLab/SiphonGe/internal/netx"
@@ -33,8 +34,10 @@ func TestTUNBridgeResolveUsesHook(t *testing.T) {
 	}
 }
 
-// 钩子失败时退回 netx.Resolve：这里用一个必定解析不了的域名，断言拿到无效地址
-// （而不是 panic 或空指针），调用方会按 IP 规则兜底。
+// 钩子失败时退回 netx.Resolve：断言拿到无效地址（而不是 panic 或空指针），调用方会按 IP 规则兜底。
+//
+// 这里故意用一个"名字本身非法"的主机名：本机可能挂着会吞掉并伪造答案的 DNS
+// （fake-ip 代理留下的虚拟网卡就干这事），真实 NXDOMAIN 域名在这类环境里反而有答案。
 func TestTUNBridgeResolveFallback(t *testing.T) {
 	netx.SetLookup(func(ctx context.Context, host string) ([]netip.Addr, error) {
 		return nil, errors.New("engine down")
@@ -42,7 +45,8 @@ func TestTUNBridgeResolveFallback(t *testing.T) {
 	t.Cleanup(func() { netx.SetLookup(nil) })
 
 	b := &TUNBridge{}
-	if ip := b.resolve("no-such-host.invalid"); ip.IsValid() {
+	bad := strings.Repeat("a", 300) + ".invalid" // 单个 label 超过 63 字节，解析器直接拒绝
+	if ip := b.resolve(bad); ip.IsValid() {
 		t.Fatalf("解析失败应返回无效地址，得到 %v", ip)
 	}
 }

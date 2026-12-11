@@ -165,6 +165,17 @@ func ListenUDP() (*net.UDPConn, error) {
 	return pc.(*net.UDPConn), nil
 }
 
+// ListenUDP6 是 ListenUDP 的 IPv6 版本（WireGuard 的 endpoint 可能是 v6）。
+// 必须显式 "udp6"：control 里对 v6 走的是 IPV6_UNICAST_IF（主机字节序）。
+func ListenUDP6() (*net.UDPConn, error) {
+	lc := net.ListenConfig{Control: control}
+	pc, err := lc.ListenPacket(context.Background(), "udp6", ":0")
+	if err != nil {
+		return nil, err
+	}
+	return pc.(*net.UDPConn), nil
+}
+
 // Resolve 解析域名，且解析流量走物理网卡。
 //
 // 这个函数是 TUN 模式的安全阀：TUN 起来以后 net.DefaultResolver 的 DNS 查询会进 TUN，

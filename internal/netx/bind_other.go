@@ -22,6 +22,11 @@ func ListenUDP() (*net.UDPConn, error) {
 	return net.ListenUDP("udp", nil)
 }
 
+// ListenUDP6 强制 IPv6（WireGuard 的 endpoint 可能是 v6）。
+func ListenUDP6() (*net.UDPConn, error) {
+	return net.ListenUDP("udp6", nil)
+}
+
 // Resolve 非 Windows 下直接用系统解析器（没有 TUN 自环问题）。
 func Resolve(ctx context.Context, host string) ([]netip.Addr, error) {
 	if ip, err := netip.ParseAddr(host); err == nil {

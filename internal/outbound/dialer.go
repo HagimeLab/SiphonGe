@@ -30,6 +30,28 @@ func SetDialer(ob Outbound, d DialFunc) error {
 	return fmt.Errorf("节点 %q（%s）不支持 dialer-proxy", ob.Tag(), ob.Kind())
 }
 
+// UDPDialFunc 是 dialer-proxy 接管后的底层 UDP 通道：
+// 给一个目标地址，返回一条"目标随包携带"的会话。
+// 纯 UDP 协议（wireguard）的握手也得走这里，否则前置节点形同虚设。
+type UDPDialFunc func(ctx context.Context, addr string) (UDPSession, error)
+
+// udpDialerAware 由"底层 UDP 通道可以被替换"的出站实现。
+type udpDialerAware interface {
+	SetUDPDialer(f UDPDialFunc)
+}
+
+// SetUDPDialer 给纯 UDP 出站注入 dialer-proxy 的下一跳通道。
+func SetUDPDialer(ob Outbound, f UDPDialFunc) error {
+	if ob == nil {
+		return fmt.Errorf("出站为空")
+	}
+	if a, ok := ob.(udpDialerAware); ok {
+		a.SetUDPDialer(f)
+		return nil
+	}
+	return fmt.Errorf("节点 %q（%s）不支持 dialer-proxy", ob.Tag(), ob.Kind())
+}
+
 // dialOverride 嵌在出站里，提供 SetDialer 与"优先用注入函数"的拨号。
 type dialOverride struct {
 	fn DialFunc

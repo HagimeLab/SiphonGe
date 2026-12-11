@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -246,5 +247,52 @@ func TestDialerProxyAbsent(t *testing.T) {
 	}
 	if len(c.Stats.Warnings) != 0 {
 		t.Fatalf("不该有告警: %v", c.Stats.Warnings)
+	}
+}
+
+// wgTestProxy 造一个能通过配置校验的 wireguard 节点（密钥只是格式合法的占位值）。
+func wgTestProxy(name, dialerProxy string) config.Proxy {
+	return config.Proxy{
+		Name: name, Type: "wireguard", Server: "162.159.192.1", Port: 2408,
+		DialerProxy: dialerProxy,
+		WG: &config.WireGuardOpts{
+			PrivateKey: "yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=",
+			PublicKey:  "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=",
+			IPs:        []netip.Prefix{netip.MustParsePrefix("172.16.0.2/32")},
+			AllowedIPs: []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")},
+			MTU:        1408, UDP: true,
+		},
+	}
+}
+
+// wireguard 是纯 UDP 出站，没有 TCP 拨号：dialer-proxy 必须走 UDP 钩子接上，
+// 不能因为 SetDialer 报"不支持"就把整个节点降级（前置也一样会被绕过）。
+func TestDialerProxyWireGuardUsesUDPHook(t *testing.T) {
+	c := &config.Config{Proxies: []config.Proxy{
+		{Name: "hop", Type: "http", Server: "127.0.0.1", Port: 1},
+		wgTestProxy("W", "hop"),
+	}}
+	s := testSnapshot(t, c)
+	if _, bad := s.nodes["W"].(*outbound.Unsupported); bad {
+		t.Fatalf("wg 带 dialer-proxy 不该降级: %v", c.Stats.Warnings)
+	}
+	if _, ok := s.nodes["W"].(*outbound.WireGuard); !ok {
+		t.Fatalf("节点类型不对: %T", s.nodes["W"])
+	}
+	if len(c.Stats.Warnings) != 0 {
+		t.Fatalf("不该有告警: %v", c.Stats.Warnings)
+	}
+}
+
+// wg 的下一跳解析同样要严格：查不到就降级，绝不静默直连。
+func TestDialerProxyWireGuardUnknownHop(t *testing.T) {
+	c := &config.Config{Proxies: []config.Proxy{wgTestProxy("W", "nope")}}
+	s := testSnapshot(t, c)
+	ob, ok := s.nodes["W"].(*outbound.Unsupported)
+	if !ok {
+		t.Fatalf("下一跳不存在应降级，实际 %T", s.nodes["W"])
+	}
+	if !strings.Contains(ob.Reason(), "找不到") {
+		t.Errorf("降级原因应说明找不到下一跳: %s", ob.Reason())
 	}
 }

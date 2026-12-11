@@ -106,6 +106,16 @@ func ListenUDP() (*net.UDPConn, error) {
 	return pc.(*net.UDPConn), nil
 }
 
+// ListenUDP6 同上，强制 IPv6（WireGuard 的 endpoint 可能是 v6）。
+func ListenUDP6() (*net.UDPConn, error) {
+	lc := net.ListenConfig{Control: control}
+	pc, err := lc.ListenPacket(context.Background(), "udp6", ":0")
+	if err != nil {
+		return nil, err
+	}
+	return pc.(*net.UDPConn), nil
+}
+
 // Resolve 解析域名，走自带上游 + protect 过的 socket。
 //
 // Android 上这是比 Windows 更要紧的安全阀：不 protect 的解析 socket 会被自己的

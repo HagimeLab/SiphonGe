@@ -144,6 +144,13 @@ func New(p config.Proxy) (Outbound, error) {
 		}
 		return h, nil
 
+	case "wireguard", "wg":
+		w, err := NewWireGuard(p)
+		if err != nil {
+			return &Unsupported{tag: p.Name, reason: err.Error()}, nil
+		}
+		return w, nil
+
 	default:
 		return &Unsupported{tag: p.Name, reason: "类型 " + p.Type + " 未实现"}, ErrUnknownType
 	}

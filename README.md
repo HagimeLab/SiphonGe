@@ -3254,3 +3254,111 @@ skip-domain: ["+.baidu.com"], force-domain: ["+.qq.com"]}`，`MATCH,DIRECT`。
 - `dns:` 热重载时 `fallback-filter.geoip` 的 CN 前缀集合不会重取（`geoip.dat` 启动后已释放），
   改它需要重启内核；`fake-ip-range` 同理（网卡参数）。
 - `sniffer.enable: false` 时不嗅探，但 fake-ip 反查仍然把域名交给规则（这是 fake-ip 的职责，不是嗅探）。
+
+## 32. WireGuard 出站（2026-12-11）：纯 Go，零新依赖，握手也走 netx
+
+mihomo 里 `type: wireguard` 是常见节点（WARP、自建 wg）。我们之前只能识别不能拨。
+这一节用 `golang.zx2c4.com/wireguard`（TUN 侧的 wintun 早就用它）的 `device` +
+`tun/netstack` 做完整出站：**外层 UDP 用自建 `conn.Bind` 在物理网卡上收发**，
+隧道内 TCP/UDP 走 netstack，交给同一套 Mixed/TUN 握手层。`go.mod` 没动。
+
+### 32.1 关键设计：为什么不能 `conn.NewDefaultBind()`
+
+wireguard-go 自带 bind 用 `net.ListenUDP` 裸 socket。放到我们这里有两个直接后果：
+
+- TUN 模式下 `0.0.0.0/1` 指向 TUN，裸 socket 会把 wg 自己的报文送回 TUN（自咬，握手永远超时）
+- Android 上不打 `protect(fd)`，VpnService 建立后 socket 直接不可用
+
+所以 `internal/outbound/wireguard.go` 自己实现 `conn.Bind`（`Open/Close/SetMark/Send/
+ParseEndpoint/BatchSize` 六个方法），底层只走 `netx.ListenUDP()` / 新增的
+`netx.ListenUDP6()`：Windows 上是 `IP_UNICAST_IF`（v6 走 `IPV6_UNICAST_IF`），
+Android 上是 `protect`。和 QUIC、直连 UDP 共用同一条被验证过的出口。
+
+第二个坑来自 wireguard-go 的生命周期：每次 `Up()` / 改端口都会先 `bind.Close()` 再
+`bind.Open()`。如果 `Close` 顺手把 bind 标记成"永久关闭"，第二次 `Open` 就返回
+`use of closed network connection`，日志成对出现 `Unable to update bind`——实测踩到，
+现在 `Close` 只关 socket、`shutdown()` 才置死（由出站自己的 `Close` 调用）。
+
+### 32.2 `reserved`（WARP 的 client id）：原地覆写，不是前置拼接
+
+WireGuard 报文头是 `[Type 1B][Reserved 3B]`。WARP 靠这 3 字节携带 client id，
+写法必须是**原地覆写 `pkt[1:4]`**；在前面插 3 字节会让 Type 错位、对端直接丢包。
+出站 `Send` 里按 `reserved` 覆写，入站 `receive` 里把 `pkt[1:4]` 归零再交给 device
+（wireguard-go 只认零值）。这两条各有单测，断言 Type 不被改、长度不变。
+
+入站还有一个必须自己守的规矩：`ReceiveFunc` 必须把有效包**紧凑地**放在
+`packets[0:n]`，跳过的坏地址不能留下空洞（否则 `sizes[n:n]` 里混进陈旧长度）。
+实测第一版按原索引写，坏地址后面的包全部错位。
+
+### 32.3 配置面（对齐 mihomo）
+
+| 字段 | 处理 |
+| --- | --- |
+| `type: wireguard` / `wg` | 都接受，进 `parseWireGuard` |
+| `private-key` / `public-key` / `pre-shared-key` | 必须是 32 字节 base64，构建期就校验，错了直接 `Unsupported` |
+| `server` / `port` | endpoint，域名在首次拨号时解析（走 `netx.Lookup` + `NoteSelfHost`，fake-ip 绕开） |
+| `ip` / `ipv6` | 隧道内本端地址，至少一个，裸地址按 `/32`(`/128`) 处理 |
+| `allowed-ips` | 缺省 `0.0.0.0/0` + `::/0`（与 mihomo 一致），逐条转成 UAPI `allowed_ip` |
+| `reserved` | `[1,2,3]`、`"AQID"`（base64）、`"0,0,0"` 三种写法，长度必须 3 |
+| `mtu` | 缺省 1408，限制 576–9000 |
+| `udp` | false 时 `OpenUDP` 明确报错，不静默丢弃 |
+| `remote-dns-resolve` + `dns` | true 时域名用隧道内的 netstack 向 `dns:53` 解析，本地运营商看不到；**写了 true 却没给 dns 会补 `1.1.1.1`**，绝不静默退回本地解析造成泄漏 |
+| `workers` | 解析保留、忽略（wireguard-go 自己按 CPU 起线程），不拒绝加载 |
+
+`uapi()` 生成 wireguard-go 的 UAPI 文本：密钥转 hex、`persistent_keepalive_interval=25`
+（与 mihomo 默认一致）、endpoint、逐条 `allowed_ip`。有 golden 测试锁住顺序与内容。
+
+### 32.4 `dialer-proxy` 的 UDP 钩子（纯 UDP 出站的新问题）
+
+之前 `dialer-proxy` 只接管 TCP 拨号（`outbound.SetDialer`）。wg 没有 TCP 拨号，
+它连服务端本身也是 UDP——只接 TCP 就等于"前置跳板形同虚设"。
+
+- `internal/outbound/dialer.go`：新增 `UDPDialFunc` / `SetUDPDialer` / `udpDialerAware`
+- `internal/router/dialerproxy.go`：同一个下一跳同时接 TCP 与 UDP 两路，
+  **两者都接不上才报"不支持 dialer-proxy"**；UDP 侧同样严格解析下一跳、同样受
+  `maxDialerDepth` 环检测保护
+- wg 的 `openSocket` 优先走注入的 UDP 通道，没注入才直连
+
+### 32.5 生命周期：懒启动 + 单飞 + 可关闭
+
+订阅里几十个 wg 节点全部 `Up()` 会白拉 goroutine 和握手包，所以 `ensure()` 到第一次
+`Dial`/`OpenUDP` 才建 device，`sync.Mutex` 内检查 `net != nil`（单飞）。`Close` 幂等，
+关闭后 `Dial` 明确报"已关闭"。启动失败会缓存 `startErr`，不会每次拨号都重试一遍握手。
+
+### 32.6 实机验证（本机自建 wg 服务端，不经外网）
+
+用户手上没有真实 wg 节点，所以用 `device` + `netstack` 在本机起一个真端点
+（`127.0.0.1:51830`，隧道内 `10.66.0.2`，提供 HTTP 与 UDP 回显），客户端走内核本体：
+
+| 场景 | 结果 |
+| --- | --- |
+| `curl -x http://127.0.0.1:17961 http://wgtest.example:18082/hello` | 200，`siphonge-wg-ok host=wgtest.example:18082 path=/hello`；服务端日志 `HTTP GET /hello from 10.66.0.1` |
+| SOCKS5 UDP ASSOCIATE → `wgtest.example:18081` | 回显 `udp-through-wireguard`；服务端日志 `UDP 21 字节 from 10.66.0.1` |
+| 隧道内 TCP 拨号 | `[WireGuard] wg-loop 已启动：endpoint 127.0.0.1:51830，本端 [10.66.0.1]，mtu 1420，allowed-ips 2 条` |
+| 收尾 | 进程 0 / 监听 0（17961、19161、51830） |
+
+服务端看到的源地址是 `10.66.0.1`（客户端的隧道地址），证明流量真的穿过了隧道，
+而不是落到 `10.66.0.2` 这条本机不可达地址上——普通直连不可能成功。
+
+### 32.7 测试与产物
+
+- `internal/config/wireguard_test.go`：缺省值（mtu/allowed-ips/无 DNS）、
+  `remote-dns-resolve` 补默认上游、9 类非法配置、`reserved` 三种写法、纯 v6 本端地址、完整 YAML 链路。
+- `internal/outbound/wireguard_test.go`：UAPI golden、`reserved` 原地覆写（长度不变）、
+  入站清零 + 坏地址跳过后仍紧凑、`Close` 幂等 + 关闭后拒绝拨号 + 未开 udp 报错、
+  **回环 e2e**（真 device + 真 UDP socket：TCP 回显、UDP 回显各一条）。
+- `internal/router/dialerproxy_test.go`：wg 带 `dialer-proxy` 不降级（UDP 钩子接上）、
+  下一跳不存在时降级且原因可读。
+
+19 包全绿。产物：core 18,135,552（+580 KB）/ android-arm64 18,284,838（+524 KB）——
+新增的是 `tun/netstack` 与 gvisor 的 TCP/IP 栈。
+
+### 32.8 仍未做 / 已知限制
+
+- `allowed-ips` 只用于 UAPI（决定哪些目标进隧道），不做"出站级网段过滤"：
+  节点被规则选中后，目标一律走隧道（与 outbound 语义一致，不与 mihomo 的
+  `allowed-ips` 作路由表用法的行为完全等价）。
+- `workers` 忽略（见 32.3）。
+- 节点侧 `dns` 只支持 IP（域名上游不解析），够 `remote-dns-resolve` 用。
+- wg 的 UDP 会话按目标地址各建一条 netstack 连接，目标数上千时内存会涨（UDP 本来允许丢包，暂未做淘汰）。
+
