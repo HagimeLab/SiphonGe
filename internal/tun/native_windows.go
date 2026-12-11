@@ -253,9 +253,19 @@ func nativeSetIPv4(ifIndex uint32, addr netip.Addr, bits int) error {
 
 // ---------- 适配器 ----------
 
-// adapterDescriptions 返回 ifIndex → 网卡描述（InterfaceDescription）。
-func adapterDescriptions() map[uint32]string {
-	out := make(map[uint32]string, 8)
+// adapterInfo 是一张网卡的两种名字。
+//
+// Desc 是 InterfaceDescription（驱动给的，Wintun 统一是 "WireGuard Tunnel"），
+// 用来判"是不是物理网卡"；Name 是 FriendlyName（适配器别名，即我们传的 siphonmi），
+// 判"是不是自家 TUN"必须用它——按 Desc 判的话所有 Wintun 网卡都长一样，分不出敌我。
+type adapterInfo struct {
+	Index uint32
+	Desc  string
+	Name  string
+}
+
+// adapterInfos 返回所有网卡的 (ifIndex, 描述, 别名)，IPv6 索引也展开成一条。
+func adapterInfos() []adapterInfo {
 	var size uint32 = 64 * 1024
 	buf := make([]byte, size)
 	err := windows.GetAdaptersAddresses(windows.AF_UNSPEC, 0, 0,
@@ -266,15 +276,22 @@ func adapterDescriptions() map[uint32]string {
 			(*windows.IpAdapterAddresses)(unsafe.Pointer(&buf[0])), &size)
 	}
 	if err != nil {
-		return out
+		return nil
 	}
+	out := make([]adapterInfo, 0, 8)
 	for aa := (*windows.IpAdapterAddresses)(unsafe.Pointer(&buf[0])); aa != nil; aa = aa.Next {
-		d := windows.UTF16PtrToString(aa.Description)
-		if aa.IfIndex != 0 {
-			out[aa.IfIndex] = d
+		info := adapterInfo{
+			Index: aa.IfIndex,
+			Desc:  windows.UTF16PtrToString(aa.Description),
+			Name:  windows.UTF16PtrToString(aa.FriendlyName),
 		}
-		if aa.Ipv6IfIndex != 0 {
-			out[aa.Ipv6IfIndex] = d
+		if aa.IfIndex != 0 {
+			out = append(out, info)
+		}
+		if aa.Ipv6IfIndex != 0 && aa.Ipv6IfIndex != aa.IfIndex {
+			ipv6 := info
+			ipv6.Index = aa.Ipv6IfIndex
+			out = append(out, ipv6)
 		}
 	}
 	return out

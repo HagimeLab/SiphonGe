@@ -359,28 +359,27 @@ func otherTunnel() (string, bool) {
 	}
 	t0 := time.Now()
 	defer func() { extCmdAdd(time.Since(t0)) }()
-	const script = `$a=@{}; Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | ForEach-Object { $a[[string]$_.ifIndex]=$_.InterfaceDescription }; ` +
+	// PowerShell 回退路径：一次取回路由 + 网卡的描述与别名，交给纯函数过滤。
+	const script = `$a=@{}; Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | ForEach-Object { $a[[string]$_.ifIndex]=$_.InterfaceDescription + '|' + $_.Name }; ` +
 		`Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Where-Object { $_.NextHop -ne '0.0.0.0' } | ForEach-Object { "$($_.ifIndex)|" + $a[[string]$_.ifIndex] }`
 	out, err := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", script).Output()
 	if err != nil {
 		return "", false
 	}
+	list := make([]adapterInfo, 0, 4)
 	for _, line := range strings.Split(string(out), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
-		parts := strings.SplitN(line, "|", 2)
-		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		// 每行：ifIndex|描述|别名
+		parts := strings.SplitN(line, "|", 3)
+		if len(parts) != 3 || parts[0] == "" {
 			continue
 		}
-		desc := parts[1]
-		if isOwnAdapterName(desc) || isPhysicalName(desc) {
-			continue
-		}
-		return desc, true
+		list = append(list, adapterInfo{Desc: parts[1], Name: parts[2]})
 	}
-	return "", false
+	return foreignTunnelName(list)
 }
 
 // otherTunnelNative 是 otherTunnel 的原生实现：读路由表 + 网卡描述，不起任何进程。
@@ -391,27 +390,66 @@ func otherTunnelNative() (string, bool, error) {
 	if err != nil {
 		return "", false, err
 	}
-	descs := adapterDescriptions()
+	infos := adapterInfos()
+	list := make([]adapterInfo, 0, len(routes))
 	for _, r := range routes {
-		desc := descs[r.IfIndex]
-		if desc == "" {
-			continue
+		for _, a := range infos {
+			if a.Index == r.IfIndex {
+				list = append(list, a)
+				break
+			}
 		}
-		if isOwnAdapterName(desc) || isPhysicalName(desc) {
-			continue
-		}
-		return desc, true, nil
 	}
-	return "", false, nil
+	name, ok := foreignTunnelName(list)
+	return name, ok, nil
 }
 
-// isOwnAdapterName 判断网卡描述是否属于 SiphonGe 自己。
+// foreignTunnelName 从"默认路由指向的网卡"里挑出别人的 TUN。
 //
-// Wintun 遇到重名会自动加 " 2" 这类后缀，所以按前缀判；改名前的 "pv-tun"
-// 必须继续认——旧机器上可能还留着那个适配器，不认就会把它当成"别人的 TUN"
-// 而拒绝启动（这正是当初不敢改名的原因，现在两边都认）。
-func isOwnAdapterName(desc string) bool {
-	return strings.HasPrefix(desc, DefaultName) || strings.HasPrefix(desc, "pv-tun")
+// 自有网卡（别名或描述是 siphonmi / pv-tun，含 Windows 的 " 2" 重名后缀）跳过：
+// 旧版本留下的 pv-tun 必须继续认，否则升级后会被当成外部 TUN 拒绝启动。
+// 常见物理网卡按描述跳过。抽成纯函数，升级兼容路径才能在单测里覆盖，不用真网卡。
+func foreignTunnelName(list []adapterInfo) (string, bool) {
+	for _, a := range list {
+		if isOwnAdapterName(a.Name) || isOwnAdapterName(a.Desc) || isPhysicalName(a.Desc) {
+			continue
+		}
+		name := a.Name
+		if name == "" {
+			name = a.Desc
+		}
+		return name, true
+	}
+	return "", false
+}
+
+// isOwnAdapterName 判断网卡名是否属于 SiphonGe 自己。
+//
+// Wintun 遇到重名会自动加 " 2" 这类后缀，所以按"本名 + 空格 + 数字"判；改名前的
+// "pv-tun" 必须继续认——旧机器上可能还留着那个适配器，不认就会把它当成"别人的
+// TUN"而拒绝启动（这正是当初不敢改名的原因，现在两边都认）。不能退化成裸前缀：
+// siphonmix / pv-tunnel 这类相邻名字不属于自己。
+func isOwnAdapterName(name string) bool {
+	return ownAdapterName(name, DefaultName) || ownAdapterName(name, legacyTunName)
+}
+
+// legacyTunName 是改名前的适配器名，只用于识别旧机器上的残留实例。
+const legacyTunName = "pv-tun"
+
+func ownAdapterName(name, base string) bool {
+	if name == base {
+		return true
+	}
+	rest, ok := strings.CutPrefix(name, base)
+	if !ok || len(rest) < 2 || rest[0] != ' ' {
+		return false
+	}
+	for _, r := range rest[1:] {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // isPhysicalName 粗判物理网卡：以太网/WLAN/无线/Intel/Realtek/MediaTek 之类。

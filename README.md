@@ -4612,15 +4612,19 @@ Retry 前后的 Initial 用不同 DCID（客户端按服务端给的 new DCID �
 | --- | --- | --- |
 | `tun.Config.Name` 默认值 | `pv-tun` | `siphonmi`（`tun.DefaultName`） |
 | `-tun-name` 默认值 | `pv-tun` | `siphonmi` |
-| 自家适配器识别 | 前缀 `pv-tun` | 前缀 `siphonmi` **或** `pv-tun` |
+| 自家适配器识别 | 描述前缀 `pv-tun` | 别名或描述等于 `siphonmi` / `pv-tun`，允许 Windows 的 `" 2"` 重名后缀（不再是裸前缀） |
 
 ### 52.2 为什么两个前缀都要认
 
-`otherTunnel()` 的判据是"默认路由指向一张非物理、非自家的网卡"。升级前留下的 `pv-tun` 适配器如果不认，会被当成"别人的 TUN"而让启动直接失败——这正是当初不敢改名的原因。现在 `isOwnAdapterName()` 同时认两个前缀：新装的用 `siphonmi`，旧机器上残留的 `pv-tun` 仍然算自己，会被正常接管或清理。
+`otherTunnel()` 的判据是"默认路由指向一张非物理、非自家的网卡"。升级前留下的 `pv-tun` 适配器如果不认，会被当成"别人的 TUN"而让启动直接失败——这正是当初不敢改名的原因。现在 `isOwnAdapterName()` 同时认两个名字：新装的用 `siphonmi`，旧机器上残留的 `pv-tun` 仍然算自己，会被正常接管或清理。
 
-Wintun 重名时会自动加 `" 2"` 这类后缀，所以判定用前缀而不是等值。
+Wintun 重名时会自动加 `" 2"` 这类后缀，所以判定是"本名，或本名 + 空格 + 数字"，裸前缀不算——`siphonmix`、`pv-tunnel` 这类相邻名字必须判成非自有。
 
-### 52.3 实机验证
+### 52.3 按别名判，不按描述判
+
+Wintun 网卡的 `InterfaceDescription` 统一是 `WireGuard Tunnel`（§52.4 实机 `Get-NetAdapter` 可见），只看描述分不出自家和 Clash 的 Meta Tunnel。所以 `otherTunnel()` 改成同时取 `FriendlyName`（适配器别名，即 `siphonmi` / `pv-tun`）和描述：别名为自家就跳过，描述兜底兼容。
+
+### 52.4 实机验证
 
 Windows，二进制 `-f cfg.yaml -tun -tun-log -tun-steal`：
 
@@ -4629,7 +4633,16 @@ Windows，二进制 `-f cfg.yaml -tun -tun-log -tun-steal`：
 - `Get-NetRoute -InterfaceIndex 90`：`0.0.0.0/1`、`128.0.0.0/1` 均 metric=1，与该网卡一致。
 - 停止后：进程 0、无 `siphonmi`/`pv-tun` 适配器残留、默认路由回到 `10.10.128.1 on WLAN`、`https://www.baidu.com` 返回 200。
 
-### 52.4 影响面与没做的
+### 52.5 升级兼容测试
+
+`tun_windows_name_test.go`（`//go:build windows`），两层都不碰真实网卡：
+
+- `TestIsOwnAdapterName`：`siphonmi` / `siphonmi 2` / `siphonmi 13` / `pv-tun` / `pv-tun 2` 为自有；`Ethernet`、`WLAN`、`Meta Tunnel`、`WireGuard Tunnel`、`siphonmix`、`pv-tunnel`、`siphonmi x`、只带空格的 `siphonmi `、`mypv-tun`、空串为非自有。
+- `TestForeignTunnelName`：把"默认路由 → 网卡"抽成纯函数 `foreignTunnelName([]adapterInfo)` 后直接喂列表。覆盖只有自家、自家 + 物理网卡、升级前的 `pv-tun`、`pv-tun 2`、别人的 Wintun（`Meta Tunnel`）、别名缺失时用描述兜底、空列表、多命中只取第一个。
+
+锁这条测试的意义：以后有人清理"旧的 pv-tun 识别"会立刻挂测试，而不是等到某台旧机器上启动失败才发现。
+
+### 52.6 影响面与没做的
 
 - `/configs` 的 `tun.device` 直接回 `cfg.Name`，无需另改。
 - `siphonge-svc` 的 `-tun-state` 状态文件名不含适配器名，不受影响。
@@ -4675,13 +4688,14 @@ runtime.netpoll(...)
 | --- | --- |
 | 默认 16 核，`./internal/tun ./internal/api` 并行 | **3 / 70 轮失败（4.3%）**（20+25+25 轮，三次分别在第 20、11、14 轮） |
 | 同上但 `GOMAXPROCS=4` | 0 / 18 轮 |
+| 19 包 `-p 1 -count=1` | 全绿（tun 3.97s / api 5.29s / outbound 8.08s） |
 | 单包 `./internal/tun`，`-count=5`（同一进程跑 170 个测试） | 全绿 |
 | 单测 `TestUDPNatTrafficCountedOnce -count=20` | 全绿 |
 | 无项目代码的负载探针（16 goroutine 高频 `time.Timer` + 4 个 dial/close + 4 个分配，3s × 20 轮） | 全绿 |
 
 最后一项说明：单纯把机器压满不够，要复现还需要项目测试那种"每个用例起一套 gvisor netstack、并有大量线程创建/回收"的节奏。
 
-### 53.3 判定：runtime 的 per-M 句柄失效，不是测试逻辑问题
+### 53.3 判定：故障在 runtime 的 Windows netpoll 路径（机制为假说）
 
 go1.27.5 的 `src/runtime/netpoll_windows.go:242 netpollQueueTimer`：
 
@@ -4702,7 +4716,9 @@ default:
 
 `mp.waitIocpTimer` / `mp.waitIocpHandle` 是 **per-M（每个 OS 线程）** 的：`os_windows.go:871` 的 `minit` 里创建，`os_windows.go:941` 的 `mfinal` 里关闭并置 0。仓库里没有任何 `CloseHandle` 触及它们（全文只有 `procinfo`、`siphonge-svc` 处理自己的进程句柄）。
 
-也就是说：那一瞬间，当前 M 上的定时器/完成包句柄已经无效。这是 **Windows + 高 P + 线程频繁扩缩时 runtime 自己的窗口**，不是 SiphonGe 的断言写错、goroutine 泄漏或死锁。
+也就是说：那一瞬间，当前 M 上的定时器/完成包句柄已经无效。**故障确定发生在 runtime 的 Windows netpoll 路径，不是 SiphonGe 的断言写错、goroutine 泄漏或死锁**。
+
+但"为什么无效"目前只是假说：`minit` 创建、`mfinal` 关闭并置 0，理论上 M 被复用时会在 `minit` 重建；高 P + 线程频繁扩缩下是否存在"关掉还没重建就被用"的窗口，需要上游确认。本节按"Go runtime / Windows netpoll 路径故障（项目侧未发现资源误关）"的口径写，不把机制写成事实。
 
 按排查四分类对号：
 
@@ -4712,6 +4728,17 @@ default:
 - 真死锁：dump 呈"全部阻塞在正常等待点"，且进程是被 `throw` 打死的，不是卡死。
 
 ### 53.4 影响面与规避
+
+Windows 回归与 CI 分层（`-p 1` 限制的是同时构建/测试的包数，不会把单个测试进程的 GOMAXPROCS 降下来）：
+
+| 场景 | 命令 | 定位 |
+| --- | --- | --- |
+| Windows PR CI | `go test -p 1 ./...` | 默认门禁，稳定可重复 |
+| Windows Race CI | `go test -race -p 1 ./...` | 独立并发安全检查 |
+| 本地快速回归 | `go test -p 1 ./...` | 开发者默认 |
+| runtime 观察 | 默认并行度、多轮 | 定期诊断，不作为 PR 阻断 |
+
+`GOMAXPROCS=4` 只作为诊断规避手段，不作为产品默认——它会降低调度并发度。
 
 - **产物运行时**：线程数稳定、没有测试那种反复起停，命中概率远低于测试场景；即使命中也是进程 fatal 退出、不会静默写错数据。
 - **本地/CI 回归**：多包并行改为 `-p 1`（实测 6.8s → 约 11s），或 `GOMAXPROCS=4`。不要为此改测试断言。
@@ -4723,3 +4750,12 @@ default:
 
 - `stat.ps1 -Rounds N [-Gomax 4]`：每轮独立 `round-NN.log`，失败即复制成 `FAIL-NN.log`，`rounds.txt` 记退出码、耗时、首条失败原因与最后一条 `=== RUN`。
 - `probe\main.go`：无项目代码的负载对照。
+
+### 53.6 环境指纹（失败现场）
+
+- `go version go1.27.5 windows/amd64`，`GOOS=windows`、`GOARCH=amd64`、`GOTOOLCHAIN=local`
+- `GOFLAGS=-mod=mod`、`GOPROXY=off`、`CGO_ENABLED=0`（非 -race 轮）
+- 16 个逻辑核，`GOMAXPROCS` 未显式设置（=16），`-p` 用默认值（=核数）
+- Windows 本机，WLAN `10.10.135.105`、网关 `10.10.128.1`；失败时 `./internal/tun` 与 `./internal/api` 两个测试二进制同时在跑
+
+后续若有上游修复，用同一台机器、同一脚本、同样的 `-p` / `GOMAXPROCS`，只换 Go 版本对照即可。
