@@ -4624,6 +4624,8 @@ Wintun 重名时会自动加 `" 2"` 这类后缀，所以判定是"本名，或�
 
 Wintun 网卡的 `InterfaceDescription` 统一是 `WireGuard Tunnel`（§52.4 实机 `Get-NetAdapter` 可见），只看描述分不出自家和 Clash 的 Meta Tunnel。所以 `otherTunnel()` 改成同时取 `FriendlyName`（适配器别名，即 `siphonmi` / `pv-tun`）和描述：别名为自家就跳过，描述兜底兼容。
 
+描述兜底只是次级策略：`WireGuard Tunnel` 这种通用描述不能单独证明网卡属于自己，所以只有描述恰好是 `siphonmi` / `pv-tun` 时才算自家；身份不明时按外部 TUN 处理——宁可拒绝启动，也不要把第三方隧道误排除。
+
 ### 52.4 实机验证
 
 Windows，二进制 `-f cfg.yaml -tun -tun-log -tun-steal`：
@@ -4688,6 +4690,8 @@ runtime.netpoll(...)
 | --- | --- |
 | 默认 16 核，`./internal/tun ./internal/api` 并行 | **3 / 70 轮失败（4.3%）**（20+25+25 轮，三次分别在第 20、11、14 轮） |
 | 同上但 `GOMAXPROCS=4` | 0 / 18 轮 |
+| 工具链对照 go1.27.4，同条件 100 轮 | 3 / 100（§53.7） |
+| 工具链对照 go1.27.5，同条件 100 轮 | 6 / 100（§53.7） |
 | 19 包 `-p 1 -count=1` | 全绿（tun 3.97s / api 5.29s / outbound 8.08s） |
 | 单包 `./internal/tun`，`-count=5`（同一进程跑 170 个测试） | 全绿 |
 | 单测 `TestUDPNatTrafficCountedOnce -count=20` | 全绿 |
@@ -4719,6 +4723,8 @@ default:
 也就是说：那一瞬间，当前 M 上的定时器/完成包句柄已经无效。**故障确定发生在 runtime 的 Windows netpoll 路径，不是 SiphonGe 的断言写错、goroutine 泄漏或死锁**。
 
 但"为什么无效"目前只是假说：`minit` 创建、`mfinal` 关闭并置 0，理论上 M 被复用时会在 `minit` 重建；高 P + 线程频繁扩缩下是否存在"关掉还没重建就被用"的窗口，需要上游确认。本节按"Go runtime / Windows netpoll 路径故障（项目侧未发现资源误关）"的口径写，不把机制写成事实。
+
+§53.7 的版本对照又扩大了失败光谱：`semawakeup` 的 `SetEvent`、`WaitForSingleObject`、`preemptM` 的 `DuplicateHandle` 都会在同一个进程里报 `errno=6`。所以候选解释至少有两个——per-M 句柄生命周期窗口，或进程句柄表层面的异常；两个都没被证明，本文不做取舍。
 
 按排查四分类对号：
 
@@ -4759,3 +4765,23 @@ Windows 回归与 CI 分层（`-p 1` 限制的是同时构建/测试的包数，
 - Windows 本机，WLAN `10.10.135.105`、网关 `10.10.128.1`；失败时 `./internal/tun` 与 `./internal/api` 两个测试二进制同时在跑
 
 后续若有上游修复，用同一台机器、同一脚本、同样的 `-p` / `GOMAXPROCS`，只换 Go 版本对照即可。
+
+### 53.7 工具链对照：go1.27.4 vs go1.27.5（各 100 轮）
+
+同一仓库、同一提交、同一台机器、同样默认并行度（`-p` 与 `GOMAXPROCS` 都不设），预编译后再计数：
+
+| 版本 | 失败 | 失败点 |
+| --- | --- | --- |
+| go1.27.4 | **3 / 100** | `SetWaitableTimer` errno 6 ×2；`setevent` errno 6 ×1 |
+| go1.27.5 | **6 / 100** | `setevent` errno 6 ×1；`waitforsingleobject wait_failed` errno 6 ×1；`NtCancelWaitCompletionPacket` 0xC0000010 ×2；`preemptM: duplicatehandle failed` ×2 |
+
+结论：
+
+- **不是 1.27.5 引入的回归**。1.27.4 同样复现，而且失败点更多，问题至少从 1.27.4 就存在。
+- **两个版本都复现，就不能拿"某版全绿"来证明修好**。3/100 与 6/100 在二项分布下不显著（p≈0.5），不能说 1.27.5 更差。
+- 失败光谱从"一个 per-M 定时器句柄"扩到 5 个 runtime 内部句柄操作：`SetWaitableTimer`（`waitIocpTimer`）、`NtCancelWaitCompletionPacket`（`waitIocpHandle`）、`SetEvent`（`waitsema`）、`WaitForSingleObject`、`DuplicateHandle`（`preemptM`）。全部是 `ERROR_INVALID_HANDLE` 一类，指向"进程句柄操作普遍失效"而不是单个句柄写错。
+- 项目侧仍然没有任何能解释的 `CloseHandle`：这 5 个句柄都由 runtime 创建和管理。
+
+工具链来源：`go1.27.4.windows-amd64.zip` 从 `mirrors.aliyun.com/golang` 取，SHA256 与 `go.dev/dl/?mode=json` 官方值一致（`178ab98950ac69ab25069307dc6ade79f3816e414cce95b4da166a115cde1e7e`），解压到独立目录，`GOTOOLCHAIN=local` + 绝对路径调用，不覆盖系统 1.27.5。
+
+处置不变：Windows 回归用 `-p 1`，不改测试断言、不改调度逻辑；`GOMAXPROCS=4` 只作诊断规避。下一层调查（如果做）应该是句柄表采样，而不是继续加测试轮数。
