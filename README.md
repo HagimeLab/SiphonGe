@@ -2553,3 +2553,93 @@ Accept 失败后仍能握手）、`TestNextAcceptBackoff`、`TestMixedConnCapBlo
 
 实机冒烟（仅 mixed 入站，无 TUN、不动系统代理）：HTTP `204`、`socks5h` `204`、
 `--socks5-hostname` 走 UDP DNS `204`，进程退出后无残留。
+## 24. 安卓（内核态）适配：抽平台共享层（2026-12-11）
+
+目标不是做 App，而是先让**核心二进制本身**能在 Android 上跑起来、被真机验证；
+前端（VpnService 壳）之后再加。这轮做的是"能编译 + 能跑 + 能转发"，TUN 数据面仍未接。
+
+### 24.1 `internal/tun` 原来没有平台隔离
+
+盘下来一个隐藏结构问题：`dns.go`（437 行）与 `fakeip.go`（174 行）**没有 build tag**，
+却直接读写 Windows 侧 `Tun` 的私有字段。用 `go build -gcflags=-e` 把非 Windows 的
+缺失符号全集打出来，一共 15 个：
+
+```
+dnsLive udpDrop dns dnsHit dnsDirectHit dnsDirectFail dnsProxyOK dnsOnce
+fake fakeHit selfBypass getBuf putBuf noteDst h logf
+```
+
+也就是说 `tun_other.go` 那 61 行空壳根本兜不住——想在安卓上拿到 DNS 拦截/fake-ip，
+必须先把共享状态和数据面从 Windows 文件里提出来。这轮做了前一半：
+
+- 新增 `internal/tun/tun.go`（无 build tag）：`Handler` / `UDPSession` / `Config` /
+  `Tun` 结构、`logf` / `noteDst` / `Stats` / `Traffic` / `getBuf` / `putBuf`。
+  `Tun` 只声明一次，平台差异靠方法所在文件与 `dev` 的实现来承担。
+- 设备收敛成三方法接口 `device{ Read(bufs, sizes, offset); Write(bufs, offset); Close() }`，
+  `golang.zx2c4.com/wireguard/tun.Device` 天然满足，未来的 fd 适配器（单包读写）也满足。
+  夹具只有 3 处：`t.dev.Read`（986）、`t.dev.Write`（1046）、`t.dev.Close`（458）。
+- `tun_other.go` 只剩 `Check` / `Start` / `Close` 桩；安卓上 `-tun` 明确报
+  `TUN 目前只实现了 Windows` 并继续提供 Mixed 入站，不静默假分流。
+
+### 24.2 `internal/netx` 的 Android 实现
+
+非 Windows 分支原来直接 `net.Dialer{}` + `net.DefaultResolver`，这在 Android 上两项都错：
+
+- **出站回环**：VPN 起来后本进程 socket 默认也会被路由回 TUN。Android 的正解是
+  `VpnService.protect(fd)`（Java 侧实例方法），所以 Go 侧只留钩子：
+  `netx.SetProtect(func(fd int) bool)`，`Dialer` 的 `Control` 对每个 socket 调用，
+  `ListenUDP` 用 `net.ListenConfig{Control: control}` 同样处理。
+- **没有系统解析器**：Android 无 `/etc/resolv.conf`，Go 会退回 `127.0.0.1:53`。
+  实测（Android 11 / arm64）：
+
+  ```
+  lookup: [] lookup www.baidu.com on [::1]:53: read udp [::1]:...->[::1]:53: read: connection refused
+  ```
+
+  所以 `bind_android.go` 自带上游：`netx.SetDNSServer("223.5.5.5")`（默认），
+  `Resolver{PreferGo: true, Dial: → protect 过的 udp}`。零新增依赖，复用标准库 DNS 客户端。
+
+### 24.3 真机结果（Android 11 / arm64 / 非 root，5G CPE M600 Pro）
+
+`GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build ./cmd/siphonge-core` → 16.0 MB，
+`adb push /data/local/tmp` 后直接可执行（非 root、无 VpnService、无 APK）：
+
+```
+混合入站已监听 127.0.0.1:7894
+external-controller 已监听 127.0.0.1:9094
+```
+
+`adb forward` 回来从 PC 打三条路径（`MATCH,DIRECT` 纯规则配置）：
+
+| 路径 | 结果 |
+| --- | --- |
+| HTTP 代理 → `http://www.baidu.com`（域名，内核解析） | `200`，0.098s |
+| HTTPS CONNECT → `https://www.baidu.com` | `200`，0.847s |
+| `--socks5-hostname` → `http://www.baidu.com`（域名走代理端解析） | `200`，0.098s |
+
+同一台机器上的裸 Go 二进制解析仍然失败（见 24.2 的对照），证明这三条 200 是
+`bind_android.go` 的 Resolver 在起作用，不是环境变化。
+
+`GOOS=linux/darwin/android × arm64` 三平台 `go build ./...` 全过；Windows 19 包测试全绿。
+
+### 24.4 还没做的（下一阶段）
+
+1. **TUN 数据面搬迁**：把 `startStack`（890–1090）与 `handleTCP` / `handleUDP` 挪进
+   无 tag 文件，新增 `tun_android.go`（VpnService fd 的单包读/写适配器）。
+2. **VpnService 壳**：`gomobile bind` 出 AAR（需 NDK），Kotlin 侧 `Builder.addAddress/addRoute/setSession`
+   + 前台服务 + `detachFd()` 交给 Go；DNS 指向 TUN 网关，让 `dns.go` 接管应
+   用侧查询。
+3. **按 UID 归因**：`procinfo_other.go` 是空实现，Android 上 `PROCESS-NAME` 规则会**静默失效**
+   （不报错、全落空）。要按 `/proc/net/*` + uid 反查包名重做。
+4. **功耗/内存**：`debug.SetMemoryLimit`、空闲时停健康探测与 QUIC 心跳。
+
+一键复跑（PC 侧）：
+
+```powershell
+go build -trimpath -ldflags '-s -w' -o core-android.exe ./cmd/siphonge-core   # GOOS=android GOARCH=arm64 CGO_ENABLED=0
+adb push core-android.exe /data/local/tmp/siphonge-core
+adb shell "cd /data/local/tmp && nohup ./siphonge-core -f core.yaml > core.log 2>&1 &"
+adb forward tcp:17894 tcp:7894
+curl -x http://127.0.0.1:17894 https://www.baidu.com/
+adb shell "pkill -9 -x siphonge-core"; adb forward --remove-all
+```

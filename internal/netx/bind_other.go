@@ -1,8 +1,9 @@
-//go:build !windows
+//go:build !windows && !android
 
 package netx
 
 import (
+	"context"
 	"net"
 	"net/netip"
 	"time"
