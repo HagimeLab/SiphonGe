@@ -79,11 +79,12 @@ func (d *directUDP) resolve(addr string) (*net.UDPAddr, error) {
 	if p := net.ParseIP(host); p != nil {
 		ip = p
 	} else {
-		// 域名必须走绑物理网卡的解析器：net.ResolveUDPAddr 用的是系统解析器，
-		// TUN 下会把域名查成假 IP（198.19.x.x），然后往假 IP 发包 → 死循环。
+		// 域名走 netx.Lookup：注入了 DNS 引擎就享受 DoH/fallback-filter，
+		// 没注入时退回绑物理网卡的 Resolve。绝不能用 net.ResolveUDPAddr——
+		// 那是系统解析器，TUN 下会把域名查成假 IP（198.19.x.x）再往假 IP 发包。
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		addrs, rerr := netx.Resolve(ctx, host)
+		addrs, rerr := netx.Lookup(ctx, host)
 		if rerr != nil || len(addrs) == 0 {
 			return nil, fmt.Errorf("解析 %s 失败: %v", host, rerr)
 		}

@@ -34,6 +34,16 @@ func (d *Direct) Kind() string { return "direct" }
 func (d *Direct) Close() error { return nil }
 
 func (d *Direct) Dial(ctx context.Context, network, addr string) (net.Conn, error) {
+	// 域名先走 netx.Lookup：注入 DNS 引擎时 DoH / fallback-filter / nameserver-policy
+	// 对真实建连生效；解析失败原样退回按域名拨（系统解析器），不让连接硬失败。
+	// 代理出站不走这一套：域名要留给落地机解析（CDN/GeoDNS + 按 Host 分流）。
+	if host, port, err := net.SplitHostPort(addr); err == nil && net.ParseIP(host) == nil {
+		if addrs, lerr := netx.Lookup(ctx, host); lerr == nil {
+			if ip, ok := netx.PreferIPv4(addrs, network); ok {
+				addr = net.JoinHostPort(ip.String(), port)
+			}
+		}
+	}
 	return d.d.DialContext(ctx, network, addr)
 }
 

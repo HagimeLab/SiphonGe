@@ -566,6 +566,34 @@ func (e *Engine) Query(ctx context.Context, name string, qtype uint16) ([]Answer
 	return Answers(resp), RCode(resp), nil
 }
 
+// LookupIP 是给 netx.Lookup 用的入口：直连出站与 TUNBridge 反查走它。
+//
+// 只查 A（够直连用，也避免每次都多打一条 AAAA 上去）；IPv6 字面量由 netx.Lookup
+// 自己短路。返回的地址已 Unmap，调用方可以直接当 4 字节用。
+func (e *Engine) LookupIP(ctx context.Context, host string) ([]netip.Addr, error) {
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return []netip.Addr{ip.Unmap()}, nil
+	}
+	q := NewQuery(host, TypeA)
+	if q == nil {
+		return nil, errBadName
+	}
+	resp, src := e.Resolve(ctx, q, netip.AddrPort{})
+	if resp == nil || src == SourceFail {
+		return nil, errResolveFailed
+	}
+	var out []netip.Addr
+	for _, a := range Answers(resp) {
+		if a.IP.IsValid() {
+			out = append(out, a.IP.Unmap())
+		}
+	}
+	if len(out) == 0 {
+		return nil, errResolveFailed
+	}
+	return out, nil
+}
+
 // Stats 返回累计计数（面板展示用）。
 func (e *Engine) Stats() Stats {
 	return Stats{

@@ -3049,11 +3049,8 @@ xraycfg 3,383,296。
 
 ### 29.4 已知限制（写清楚，别让面板骗人）
 
-- **拨号阶段的解析仍走系统解析器**：fake-ip 模式下 TUN 拿假 IP 反查出域名后，
-  是"按域名拨号"（出站自己解析），`dnsx` 只负责入站 :53 / TCP :53 / `/dns/query`。
-  也就是说 `DoH` + `fallback-filter` 目前决定的是"应用查到的答案"，还没有接管
-  "出站连到哪个 IP"。要彻底对齐 mihomo，需要把 `TUNBridge` 的拨号目标改成
-  "引擎解析出的真实 IP + 保留 host 供规则/SNI 使用"，这是一次独立改动，留到下一步。
+- ~~拨号阶段的解析仍走系统解析器~~：已在第 30 节补上——DIRECT 直连与 `TUNBridge` 的
+  域名→真实 IP 反查都改走 `dnsx` 引擎，代理出站仍按域名交给落地机解析。
 - `geosite:` 形式的 `nameserver-policy` 需要外部 geosite 匹配器（`Deps.GeoSiteMatch`），
   当前 `rule.Engine` 没暴露，写了会打日志跳过；`geoip` 污染判定需要 `geoip.dat`，
   没加载时启动即告警（本机仓库内没有该文件，实测走的是 domain/ipcidr 两条）。
@@ -3073,3 +3070,87 @@ go test -count=1 -timeout 180s ./cmd/... ./internal/api ./internal/config ./inte
 
 19 包全绿（`go vet ./internal/tun` 仍会卡死，不要跑）。产物：core 17,513,472 /
 android-arm64 17,629,478 / svc 7,660,544 / xraycfg 3,383,296。
+
+## 30. 拨号也走 `dns:` 引擎（2026-12-11）：DIRECT 直连 + `TUNBridge` 反查接管，代理出站仍传域名
+
+第 29 节把 `dns:` 段变成了真的解析引擎，但只覆盖"应用问什么"：
+fake-ip 下 TUN 拿到假 IP 反查出域名后是**按域名拨号**，DIRECT 出站自己用系统解析器，
+`DoH` / `fallback-filter` 对"真正连到哪个 IP"完全无效——内网域名、被污染域名、
+`hosts` 里的静态映射全都白写。本节把这条链接上。
+
+### 30.1 范围：只接管 DIRECT 与 TUN 反查，代理出站保持域名
+
+Gemini 那边给的边界（也是本节实现的边界）：
+
+| 路径 | 解析方 | 理由 |
+| --- | --- | --- |
+| DIRECT / `direct` 出站（TCP、UDP） | **`dnsx` 引擎** | 直连没有落地机，本机解析错就是连错 |
+| `TUNBridge`（假 IP → 域名 → 真实 IP） | **`dnsx` 引擎** | 路由两段匹配需要真实 IP，且拨号目标也要真 IP |
+| 代理出站（ss/vmess/vless/trojan/hy2/tuic…） | 落地机 | 提前本地解 IP 会让 CDN/GeoDNS 按本地位置分配，按 Host 分流的服务端只看得到 IP |
+
+实现上新增一层"可注入的解析钩子"，避免 `netx` 反过来依赖 `dnsx`（两个包互相引用）：
+
+- `internal/netx/lookup.go`：`LookupFunc`、`SetLookup`、`Lookup(ctx, host)`、`WithoutLookup(ctx)`、`PreferIPv4(addrs, network)`。
+  `Lookup` 的顺序是：IP 字面量直接返回 → 有钩子先用钩子 → 钩子报错/空结果退回 `netx.Resolve`（系统解析器）。
+  返回值统一 `Unmap`。
+- `netx.Resolve` **刻意不带钩子**：`dnsx` 自己的 bootstrap、节点探测、订阅下载继续用它，
+  否则"引擎解析要引擎解析"直接成环。`WithoutLookup(ctx)` 给调用方留了显式切断的闸门。
+- `dnsx.Engine.LookupIP(ctx, host)`：IP 字面量短路、只查 A、复用同一条 `Resolve`（缓存 / `hosts` /
+  policy / fallback 全部生效），失败返回 `errResolveFailed` 让上层退回系统解析。
+- `cmd/siphonge-core/main.go`：引擎构建完 `netx.SetLookup(dnsEngine.LookupIP)`，
+  `dns:` 段开关的两条分支都注入。
+- `outbound.Direct.Dial`：域名先 `Lookup` + `PreferIPv4`（IPv4 优先，避免双栈域名连到不可达的 AAAA），
+  拼成 `ip:port` 再拨；解析失败时**原样按域名拨**，不让连接硬失败。
+- `outbound.directUDP.resolve`、`router.TUNBridge.resolve`：`netx.Resolve` → `netx.Lookup`。
+- `dnsx` 的 `tunnel://` 上游新增 `defaultTunnelDNS = 1.1.1.1:53`：裸 `tunnel://` 在 `LookupIP`
+  这条路径上没有目的地址，缺省落在这里。
+
+顺手修的一个 TUN 侧真 bug：`netx` 的网卡绑定（Windows `IP_UNICAST_IF`）对**回环目的地**
+会直接失败（`connectex: The requested address is not valid in its context`），
+而回环流量本来不会被 TUN 抓走。`bind_windows.go` 现在对 `127.0.0.0/8`、`::1` 跳过绑定。
+
+### 30.2 怎么证明"直连真的走了引擎"
+
+关键是找一个"系统解析器绝不可能是对的"的目标：`127.0.0.1.nip.io`（公开通配 DNS，
+`<ip>.nip.io` 永远解析成该 IP）。配置只放一条 DoH，fake-ip 开：
+
+```yaml
+dns:
+  enhanced-mode: fake-ip
+  default-nameserver: [223.5.5.5]
+  nameserver: [https://doh.pub/dns-query]
+  fake-ip-filter: ["+.lan"]
+rules: [MATCH,DIRECT]
+```
+
+WinTun 起来后，同一域名在两处拿到两个完全不同的答案，而本地 18081 端口只有一个 HTTP 服务：
+
+| 观察点 | 结果 | 含义 |
+| --- | --- | --- |
+| `Resolve-DnsName 127.0.0.1.nip.io`（系统侧，被 :53 劫持） | `198.19.0.13` | fake-ip 生效，连它必失败 |
+| `curl http://127.0.0.1.nip.io:18081/` | **200 `dial-proof`** | 拨号那一刻用的是引擎答案 `127.0.0.1` |
+| `curl http://127.0.0.1:18081/`（对照） | 200 `dial-proof` | 本地服务本身正常 |
+| `curl https://example.com` | 200 | 数据面无回归 |
+| `GET /dns/query?name=127.0.0.1.nip.io` | `127.0.0.1`，Status 0 | 与拨号共享同一条 `Resolve` |
+| TUN 日志 `[TUN] tcp 127.0.0.1.nip.io:18081` | 有宿主名的 host 模式拨号，0 条"拨号失败" | 不是被系统解析蒙对的 |
+| 收尾 | 进程 0、适配器 0、`0.0.0.0/1` 路由 0、直连 200 | 零残留 |
+
+反证也跑过一版：把这条回环目的地的绑定问题留着（未修 `netx` 回环跳过）时，
+日志是 `dial tcp 127.0.0.1:18081: connectex: The requested address is not valid in its context`
+——地址已经是引擎给的 `127.0.0.1`，只是 socket 被绑到了 TUN 网卡。这条日志本身也是
+"解析走引擎"的证据。
+
+### 30.3 测试
+
+- `internal/netx/lookup_test.go`：钩子生效、返回值 `Unmap`、IP 字面量短路、`WithoutLookup` 不惊动钩子、`PreferIPv4`。
+- `internal/dnsx/lookup_test.go`：`LookupIP` 正常解析、IPv6 字面量、上游全挂必须报错（不能返回空列表骗上层）、`hosts` 命中。
+- `internal/outbound/direct_lookup_test.go`：钩子给 `127.0.0.1` → 真连上本地 listener；钩子报错时字面量 IP 不受影响。
+- `internal/router/tunbridge_resolve_test.go`：钩子 IP 生效、只解析一次、失败返回无效地址。
+
+19 包全绿（`go vet ./internal/tun` 仍会卡死，不要跑）。产物：core 17,519,616。
+
+### 30.4 仍未做
+
+- 代理出站的 domain 透传是有意保留的；如果某个节点后面需要"由落地机看到域名"以外的东西（比如服务端按 IP 分流），
+  没有例外机制——按 Gemini 的判断不需要。
+- `dns:` 段依旧不支持热重载，换上游要重启内核。

@@ -68,7 +68,8 @@ func (b *TUNBridge) resolve(host string) netip.Addr {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	var ip netip.Addr
-	if addrs, err := netx.Resolve(ctx, host); err == nil && len(addrs) > 0 {
+	// 优先问 DNS 引擎（DoH/fallback-filter/policy 全生效），没注入或失败退回物理网卡解析。
+	if addrs, err := netx.Lookup(ctx, host); err == nil && len(addrs) > 0 {
 		ip = addrs[0]
 	}
 

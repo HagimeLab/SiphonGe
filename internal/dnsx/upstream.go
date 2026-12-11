@@ -42,6 +42,10 @@ const (
 // testRootCAs 仅供测试注入自签根证书，生产恒为 nil（走系统根证书）。
 var testRootCAs *x509.CertPool
 
+// defaultTunnelDNS 是裸 tunnel:// 在没有目的地址时的落点（直连出站的 LookupIP、
+// 面板 /dns/query 都属于这种场景）。
+var defaultTunnelDNS = netip.MustParseAddrPort("1.1.1.1:53")
+
 // Spec 是一条上游的解析结果。
 type Spec struct {
 	Raw    string
@@ -319,6 +323,11 @@ func (u *upstream) exchangeTunnel(ctx context.Context, q []byte, dst netip.AddrP
 			return nil // 隧道上游只接受 IP 目标，域名会引出"解析要解析"的递归
 		}
 		target = netip.AddrPortFrom(ip, uint16(u.spec.Port))
+	}
+	if !target.IsValid() {
+		// 调用方没给目的（直连出站的 LookupIP / 面板查域名），裸 tunnel:// 落一个
+		// 公共 DNS：此时"沿用查询原本的目的地址"没有意义。
+		target = defaultTunnelDNS
 	}
 	sess, release, err := d.Tunnel(ctx, target)
 	if err != nil {

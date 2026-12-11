@@ -23,6 +23,7 @@ import (
 	"github.com/HagimeLab/SiphonGe/internal/api"
 	"github.com/HagimeLab/SiphonGe/internal/config"
 	"github.com/HagimeLab/SiphonGe/internal/dnsx"
+	"github.com/HagimeLab/SiphonGe/internal/netx"
 	"github.com/HagimeLab/SiphonGe/internal/inbound"
 	"github.com/HagimeLab/SiphonGe/internal/logbuf"
 	"github.com/HagimeLab/SiphonGe/internal/outbound"
@@ -246,6 +247,11 @@ func main() {
 		dnsEngine = dnsx.New(dnsx.Config{Nameservers: []string{"tunnel://"}, DirectFallback: true}, dnsDeps)
 		log.Printf("[DNS] 未配置 dns: 段，使用内置路径（隧道 → 直连兜底）")
 	}
+
+	// 直连流量（Direct 出站 + TUNBridge 反查）的域名解析交给 DNS 引擎：
+	// DoH/DoT/fallback-filter/nameserver-policy 对真实建连生效。
+	// 代理出站仍然传 host:port 给落地机解析（见 netx.Lookup 的注释）。
+	netx.SetLookup(dnsEngine.LookupIP)
 
 	tunCfg := tun.Config{
 		Engine: dnsEngine, FakeIPFilter: cfg.DNSOpts.FakeIPFilter,

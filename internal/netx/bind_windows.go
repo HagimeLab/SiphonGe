@@ -50,6 +50,12 @@ func control(network, address string, c syscall.RawConn) error {
 	if idx == 0 {
 		return nil
 	}
+	// 回环地址不需要（也不允许）绑物理网卡：Windows 上给回环目的地设 IP_UNICAST_IF，
+	// connect 直接报 `The requested address is not valid in its context`。
+	// 而 127.0.0.0/8 本来就不会被 TUN 抓走，绑了纯属自找失败。
+	if isLoopbackTarget(address) {
+		return nil
+	}
 	v6 := strings.HasSuffix(network, "6") || strings.HasPrefix(address, "[")
 	var serr error
 	err := c.Control(func(fd uintptr) {
@@ -86,6 +92,19 @@ func errString(err error) string {
 		return "nil"
 	}
 	return err.Error()
+}
+
+// isLoopbackTarget 判断 dial 目的地址是不是回环（"127.0.0.1:80" / "[::1]:80"）。
+func isLoopbackTarget(address string) bool {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		host = strings.Trim(address, "[]")
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	return ip.IsLoopback()
 }
 
 func itoa(v int) string {
