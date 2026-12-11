@@ -623,7 +623,7 @@ func TestSS2022UDPRejectsWrongClientSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer uc.Close()
-	u, err := newSS2022UDP(m, uc, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9})
+	u, err := newSS2022UDP(m, &directSSPacket{c: uc, server: &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9}})
 	if err != nil {
 		t.Fatal(err)
 	}

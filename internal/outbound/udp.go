@@ -27,6 +27,18 @@ type UDPOutbound interface {
 	OpenUDP(ctx context.Context) (UDPSession, error)
 }
 
+// StreamUDPOutbound 标记"UDP 承载在自己到服务器的 TCP 流上"的出站：
+// trojan 的 UDP ASSOCIATE、vless / vmess 的 UDP-over-stream。
+//
+// 为什么要单独标出来：relay 链的串联方式是"用前一跳的 TCP 隧道去连下一跳的服务器"，
+// 只有这类出站的 UDP 会跟着注入的拨号函数走，穿过前置节点才是真穿过。ss 的裸 UDP、
+// hy2/tuic 的 QUIC、wireguard 的隧道都不走注入的 TCP 拨号，放进链里就是绕过前置直连。
+type StreamUDPOutbound interface {
+	UDPOutbound
+	// UDPOverStream 只是标记，没有运行时语义。
+	UDPOverStream()
+}
+
 // ---- 直连 UDP ----
 
 type directUDP struct {

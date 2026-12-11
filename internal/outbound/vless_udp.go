@@ -45,6 +45,10 @@ func (v *VLESS) OpenUDP(ctx context.Context) (UDPSession, error) {
 	return s, nil
 }
 
+// UDPOverStream 满足 StreamUDPOutbound：每条 UDP 流都是自己到服务器的那条连接，
+// 被 dialer-proxy / relay 注入的拨号接管，所以 UDP 也跟着前置节点走。
+func (v *VLESS) UDPOverStream() {}
+
 type vlessUDPSession struct {
 	v *VLESS
 

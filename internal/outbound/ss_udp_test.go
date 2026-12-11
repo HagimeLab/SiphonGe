@@ -198,18 +198,52 @@ func TestSSUDPWithPluginStillPlain(t *testing.T) {
 	}
 }
 
-// dialer-proxy 只能接管 TCP 拨号：ss 的 UDP 必须明确报错，而不是静默直连漏真实出口 IP。
-func TestSSUDPDialerProxyRejected(t *testing.T) {
+// dialer-proxy 注入时，ss 的 UDP 要整包交给下一跳的 UDPSession（目标写成 ss 服务器），
+// 而不是本机裸 UDP 直连 —— 否则真实出口 IP 就漏了。
+func TestSSUDPDialerProxyUsesInjectedSession(t *testing.T) {
 	ob, err := NewSS("ss-udp", "127.0.0.1:8388", "aes-256-gcm", "pw")
 	if err != nil {
 		t.Fatalf("NewSS: %v", err)
 	}
-	if err := SetDialer(ob, func(ctx context.Context, network, addr string) (net.Conn, error) {
-		return nil, nil
+	fake := &recUDPSession{}
+	if err := SetUDPDialer(ob, func(ctx context.Context, addr string) (UDPSession, error) {
+		fake.dialed = addr
+		return fake, nil
 	}); err != nil {
-		t.Fatalf("SetDialer: %v", err)
+		t.Fatalf("SetUDPDialer: %v", err)
 	}
-	if _, err := ob.(UDPOutbound).OpenUDP(context.Background()); err == nil {
-		t.Fatal("dialer-proxy 下 ss 的 UDP 必须报错")
+	sess, err := ob.(UDPOutbound).OpenUDP(context.Background())
+	if err != nil {
+		t.Fatalf("注入后不该报错: %v", err)
+	}
+	if fake.dialed != "127.0.0.1:8388" {
+		t.Fatalf("注入通道应拿到 ss 服务器地址，实际 %q", fake.dialed)
+	}
+	if err := sess.WriteTo([]byte("hello"), "1.2.3.4:53"); err != nil {
+		t.Fatalf("WriteTo: %v", err)
+	}
+	if len(fake.sent) != 1 || fake.sent[0] != "127.0.0.1:8388" {
+		t.Fatalf("每个包都必须打给 ss 服务器，实际 %v", fake.sent)
+	}
+	if err := sess.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if !fake.closed {
+		t.Fatal("Close 必须传到注入会话")
 	}
 }
+
+// recUDPSession 是记录型的假 UDPSession，用来断言 ss 的包确实走了注入通道。
+type recUDPSession struct {
+	dialed string
+	sent   []string
+	closed bool
+}
+
+func (r *recUDPSession) WriteTo(p []byte, addr string) error {
+	r.sent = append(r.sent, addr)
+	return nil
+}
+func (r *recUDPSession) ReadFrom(p []byte) (int, string, error) { return 0, "", io.EOF }
+func (r *recUDPSession) SetReadDeadline(t time.Time) error      { return nil }
+func (r *recUDPSession) Close() error                           { r.closed = true; return nil }

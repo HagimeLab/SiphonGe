@@ -163,15 +163,23 @@ func TestRelayAsDialerProxyHop(t *testing.T) {
 	}
 }
 
-// UDP 必须明确报错：串链靠的是前一跳的 TCP 隧道，UDP 放过去就是绕过前置节点。
+// UDP 必须走 OpenUDP 判定：串链靠的是前一跳的 TCP 隧道，UDP 放过去就是绕过前置节点。
 func TestRelayRejectsUDP(t *testing.T) {
 	h1, h2 := startRelayHop(t), startRelayHop(t)
 	s := testSnapshot(t, relayConfig(h1, h2))
 	ob := s.resolve("R", 0)
 	if _, err := ob.Dial(context.Background(), "udp", "8.8.8.8:53"); err == nil {
 		t.Fatal("relay 的 UDP 应该直接报错，不能静默放行")
-	} else if !strings.Contains(err.Error(), "只支持 TCP") {
-		t.Fatalf("错误信息应说明只支持 TCP，得到 %v", err)
+	} else if !strings.Contains(err.Error(), "只接受 tcp") {
+		t.Fatalf("错误信息应说明 Dial 只接受 tcp，得到 %v", err)
+	}
+	// http 出站的 UDP 是逐请求直连，不走 TCP 流，链里必须拒绝。
+	uo, ok := ob.(outbound.UDPOutbound)
+	if !ok {
+		t.Fatal("relay 组现在应实现 UDPOutbound")
+	}
+	if _, err := uo.OpenUDP(context.Background()); err == nil {
+		t.Fatal("最后一跳是 http 出站时，OpenUDP 必须报错")
 	}
 }
 

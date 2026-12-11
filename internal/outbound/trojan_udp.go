@@ -32,6 +32,10 @@ func (t *Trojan) OpenUDP(ctx context.Context) (UDPSession, error) {
 	return &trojanUDP{t: t, ch: make(chan hy2UDPPacket, 256), quit: make(chan struct{})}, nil
 }
 
+// UDPOverStream 满足 StreamUDPOutbound：请求头走的是自己到服务器的 TLS 流，
+// 那条流会被 dialer-proxy / relay 注入的拨号接管，所以 UDP 也跟着前置节点走。
+func (t *Trojan) UDPOverStream() {}
+
 type trojanUDP struct {
 	t *Trojan
 

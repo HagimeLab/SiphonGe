@@ -10,8 +10,10 @@ package router
 // 三个实现取舍：
 //  1. 每个成员都复制一份独立实例（outbound.New 同一个 config.Proxy）。relay 会改成员的
 //     拨号函数，直接改共享节点会让"同名节点在别处"也悄悄走上游，串味且难排查。
-//  2. 只支持 TCP。串链靠的是"用前一跳的 TCP 隧道去连下一跳的服务器"，UDP 那条路
-//     注入的拨号函数根本不参与，硬放过去就是绕过前置节点直连（静默泄漏）。
+//  2. TCP 走最后跳的 Dial；UDP 只对"最后跳的 UDP 承载在自己到服务器的 TCP 流上"的出站
+//     开放（outbound.StreamUDPOutbound：trojan / vless / vmess），因为只有它们的 UDP
+//     会跟着注入的拨号走。ss 的裸 UDP、hy2/tuic 的 QUIC、wireguard 的隧道都不走注入的
+//     拨号，放进链里就是绕过前置节点直连（静默泄漏），必须明确拒绝。
 //  3. 构建失败（成员是分组、成员是 QUIC 类出站、成员构建失败）一律留一个 Unsupported，
 //     拨号时报明确原因，绝不静默退化成直连或单跳。
 
@@ -47,9 +49,32 @@ func (r *relayChain) Dial(ctx context.Context, network, addr string) (net.Conn, 
 		return nil, fmt.Errorf("relay 组 %q 没有可用成员", r.tag)
 	}
 	if network != "tcp" {
-		return nil, fmt.Errorf("relay 组 %q 只支持 TCP：UDP 无法穿过前置节点", r.tag)
+		return nil, fmt.Errorf("relay 组 %q 的 Dial 只接受 tcp（UDP 走 OpenUDP）", r.tag)
 	}
 	return r.hops[len(r.hops)-1].Dial(ctx, network, addr)
+}
+
+// OpenUDP 让 relay 组支持 UDP：只有最后跳的 UDP 走"自己到服务器的 TCP 流"时才放行。
+//
+// 为什么只放行这一类：链的串联是把前一跳的 Dial 注入到后一跳，注入点只作用在 TCP 拨号上。
+// trojan / vless / vmess 的 UDP 帧正是发在各自那条（被注入过的）TCP 流上，所以真穿过了前置；
+// ss 的裸 UDP、hy2/tuic 的 QUIC、wireguard 的隧道都直接冲自己的服务器去，放过去就是绕过前置直连。
+func (r *relayChain) OpenUDP(ctx context.Context) (outbound.UDPSession, error) {
+	if r.setErr != nil {
+		return nil, r.setErr
+	}
+	if len(r.hops) == 0 {
+		return nil, fmt.Errorf("relay 组 %q 没有可用成员", r.tag)
+	}
+	last := r.hops[len(r.hops)-1]
+	su, ok := last.(outbound.StreamUDPOutbound)
+	if !ok {
+		if _, isUDP := last.(outbound.UDPOutbound); isUDP {
+			return nil, fmt.Errorf("relay 组 %q 的最后跳 %s（%s）的 UDP 不走 TCP 流，无法穿过前置节点（放行等于直连泄漏）", r.tag, last.Tag(), last.Kind())
+		}
+		return nil, fmt.Errorf("relay 组 %q 的最后跳 %s（%s）不支持 UDP", r.tag, last.Tag(), last.Kind())
+	}
+	return su.OpenUDP(ctx)
 }
 
 // SetDialer 让 relay 组本身也能当 dialer-proxy 的下一跳：注入点在最前一跳。

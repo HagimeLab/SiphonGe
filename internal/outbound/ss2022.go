@@ -409,9 +409,8 @@ func saltLE(a, b []byte) bool {
 // ---- UDP ----
 
 type ss2022UDP struct {
-	m      *ss2022
-	c      *net.UDPConn
-	server *net.UDPAddr
+	m   *ss2022
+	pkt ssServerPacket
 
 	sessMu   sync.Mutex
 	sessID   uint64
@@ -430,8 +429,8 @@ type ss2022UDP struct {
 	rAEAD cipher.AEAD
 }
 
-func newSS2022UDP(m *ss2022, c *net.UDPConn, server *net.UDPAddr) (*ss2022UDP, error) {
-	u := &ss2022UDP{m: m, c: c, server: server, rbuf: make([]byte, ssMaxUDPDatagram)}
+func newSS2022UDP(m *ss2022, pkt ssServerPacket) (*ss2022UDP, error) {
+	u := &ss2022UDP{m: m, pkt: pkt, rbuf: make([]byte, ssMaxUDPDatagram)}
 	var b [8]byte
 	if _, err := io.ReadFull(rand.Reader, b[:]); err != nil {
 		return nil, err
@@ -495,8 +494,7 @@ func (u *ss2022UDP) WriteTo(p []byte, addr string) error {
 		plain = append(plain, hdr...)
 		plain = append(plain, p...)
 		out = u.udpAEAD.Seal(out, out[:ss2022UDPNonce24], plain, nil)
-		_, err = u.c.WriteToUDP(out, u.server)
-		return err
+		return u.pkt.send(out)
 	}
 
 	// AES：头部 16 字节（sessionId + packetId）用 psk 直接做块加密，
@@ -520,12 +518,11 @@ func (u *ss2022UDP) WriteTo(p []byte, addr string) error {
 	out := make([]byte, ss2022UDPHead16, ss2022UDPHead16+cap(plain)+u.wAEAD.Overhead())
 	copy(out, head[:])
 	out = u.wAEAD.Seal(out, nonce[:], plain, nil)
-	_, err = u.c.WriteToUDP(out, u.server)
-	return err
+	return u.pkt.send(out)
 }
 
 func (u *ss2022UDP) ReadFrom(p []byte) (int, string, error) {
-	n, _, err := u.c.ReadFromUDP(u.rbuf)
+	n, err := u.pkt.recv(u.rbuf)
 	if err != nil {
 		return 0, "", err
 	}
@@ -602,8 +599,8 @@ func ss2022ParseUDP(plain []byte, off int, wantSid uint64) ([]byte, string, erro
 	return plain[off+n:], addr, nil
 }
 
-func (u *ss2022UDP) SetReadDeadline(t time.Time) error { return u.c.SetReadDeadline(t) }
-func (u *ss2022UDP) Close() error                      { return u.c.Close() }
+func (u *ss2022UDP) SetReadDeadline(t time.Time) error { return u.pkt.setReadDeadline(t) }
+func (u *ss2022UDP) Close() error                      { return u.pkt.close() }
 
 // parseAddrHeader 是 addrHeader 的逆过程：解析 [type][addr][port]，返回地址串与消耗的字节数。
 func parseAddrHeader(b []byte) (string, int, error) {

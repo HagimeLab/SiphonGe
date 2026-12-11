@@ -3662,3 +3662,56 @@ WireGuard 选择"退回未启动"而不是"重开 bind"：换网后 `server` 是
 19 包 `go test` 全绿。体积：core 18,192,384 → **18,205,184**；android-arm64 18,350,374 → **18,415,910**。
 
 收尾：进程 0 / 适配器 0 / 系统代理 `ProxyEnable=0`。
+
+## 39. 补差距（二）：relay 组的 UDP + ss 的 UDP 走 dialer-proxy（2026-12-11）
+
+Gemini 挑刺里"relay 多跳只支持 TCP""ss 的 UDP 直接拒绝 dialer-proxy"两条属实，这轮补齐。
+
+**relay 组的 UDP**
+
+链的串联方式是把前一跳的 `Dial` 注入到后一跳，注入点只作用在 TCP 拨号上。所以能不能放行 UDP，取决于**最后跳的 UDP 是不是跑在它自己到服务器的那条 TCP 流上**：
+
+| 最后跳 | UDP 承载在哪 | 结论 |
+| --- | --- | --- |
+| trojan | 自己到服务器的 TLS 流里的 UDP ASSOCIATE | 放行（真穿过前置） |
+| vless / vmess | 自己的 TCP 流（或 MUX.Cool 子连接） | 放行（真穿过前置） |
+| shadowsocks | 本机裸 UDP 直冲 ss 服务器 | 拒绝（放过去 = 绕过前置直连） |
+| hysteria2 / tuic | 自己的 QUIC（UDP）连接 | 拒绝 |
+| wireguard | 自己的隧道 | 拒绝 |
+| http / socks5 | 逐请求直连 | 拒绝 |
+
+判定用新增的标记接口 `outbound.StreamUDPOutbound`（`UDPOutbound` + 无参标记方法 `UDPOverStream()`），由 trojan / vless / vmess 实现。`relayChain.OpenUDP` 只在最后跳满足它时才真正打开会话，其余情况给两种明确错误（"不支持 UDP" / "UDP 不走 TCP 流，放行等于直连泄漏"），绝不静默放行。
+
+`relayChain.Dial` 收到 `udp` 网络仍直接报错（UDP 一律走 `OpenUDP`）；relay 组现在实现了 `UDPOutbound`，所以它作为节点被选到时 UDP 也能转发。
+
+**ss 的 UDP 走 dialer-proxy**
+
+ss 的 UDP 是裸数据报，套不了 TCP 跳板——但可以整包交给**下一跳的 UDPSession**，目标写成本 ss 服务器。这样真实出口在下一跳那侧，不会从本机漏出去。
+
+为此把 ss 的"服务端通道"抽成 `ssServerPacket`（`send` / `recv` / `setReadDeadline` / `close`，**刻意不带地址**，因为 ss 的目标永远是自己那个服务器）：
+
+| 实现 | 用途 |
+| --- | --- |
+| `directSSPacket` | 默认路径：本机裸 UDP socket 直连服务端（classic ss 只认服务端回包，ss2022 保持历史上的不过滤） |
+| `ssSessionPacket` | dialer-proxy 注入时：`WriteTo(pkt, ss服务器)` / `ReadFrom` 忽略源 |
+
+`SS` 新增 `udpDial UDPDialFunc` 字段与 `SetUDPDialer`，`OpenUDP` 分叉：注入了就走会话、否则本机 socket + 解析服务端；SS-2022 的 UDP 一并改到这层（`newSS2022UDP(m, pkt)`），两条路径都覆盖。
+
+注入时服务端地址按配置原样（域名也原样）交给下一跳去解析——远端解析更符合"出口在下一跳"的语义。
+
+**验证**
+
+| 项目 | 结果 |
+| --- | --- |
+| `TestRelayOpenUDPAllowedForStreamFinalHop` | 最后跳是流式 UDP：放行、只打开一次会话 |
+| `TestRelayOpenUDPRejectsBareUDPFinalHop` | 最后跳是裸 UDP：报错且不真的打开会话 |
+| `TestRelayOpenUDPRejectsNoUDPFinalHop` | 最后跳不支持 UDP：报错 |
+| `TestRelayOpenUDPSingleStreamHop` | 单成员链同样放行；`Dial("udp")` 仍拒绝 |
+| `TestRelayRejectsUDP`（改） | 两跳 http 出站：`Dial("udp")` 报"只接受 tcp"，`OpenUDP` 报错 |
+| `TestSSUDPDialerProxyUsesInjectedSession`（新） | 注入后不报错；`WriteTo` 的每个包都打给 ss 服务器、不走本机 socket；`Close` 传到注入会话 |
+| `TestSSUDPRoundTrip` / `TestSS2022UDP*` | 默认（未注入）路径行为不变，SS-2022 的 UDP 收发照旧 |
+| 19 包 `go test` | 全绿 |
+
+未做：relay 的 UDP 端到端穿透实测（本机没有可用的真实 trojan/vless 服务端），目前由"注入点唯一 + 最后跳判定"的结构约束 + 单测保证。
+
+体积：core 18,205,184 → **18,213,888**（+8.7 KB）；android-arm64 18,415,910（不变，UDP 改动只在已有代码路径内）。

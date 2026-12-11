@@ -26,36 +26,43 @@ import (
 const ssMaxUDPDatagram = 65507 // IPv4 UDP 载荷上限
 
 // OpenUDP 满足 UDPOutbound。
+//
+// dialer-proxy 注入时不能像以前那样直接报错：ss 的 UDP 套不了 TCP 跳板，但可以整包
+// 走下一跳的 UDPSession（目标写成本 ss 服务器），这样真实出口在下一跳那侧，不会从本机漏出去。
 func (s *SS) OpenUDP(ctx context.Context) (UDPSession, error) {
-	if s.fn != nil {
-		// dialer-proxy 只能接管 TCP 拨号；ss 的 UDP 是裸 UDP，套不进去。
-		// 静默直连会把真实出口 IP 漏出去，所以明确报错。
-		return nil, fmt.Errorf("%s: dialer-proxy 不支持 ss 的 UDP（UDP 走不了 TCP 跳板）", s.tag)
-	}
-	c, err := netx.ListenUDP()
-	if err != nil {
-		return nil, err
-	}
-	server, err := s.resolveServer(ctx)
-	if err != nil {
-		_ = c.Close()
-		return nil, err
+	var pkt ssServerPacket
+	if s.udpDial != nil {
+		sess, err := s.udpDial(ctx, s.server)
+		if err != nil {
+			return nil, fmt.Errorf("%s: dialer-proxy 的 UDP 通道打开失败: %w", s.tag, err)
+		}
+		pkt = &ssSessionPacket{sess: sess, server: s.server}
+	} else {
+		c, err := netx.ListenUDP()
+		if err != nil {
+			return nil, err
+		}
+		server, err := s.resolveServer(ctx)
+		if err != nil {
+			_ = c.Close()
+			return nil, err
+		}
+		pkt = &directSSPacket{c: c, server: server, strict: true}
 	}
 	if s.m22 != nil {
-		u, uerr := newSS2022UDP(s.m22, c, server)
+		u, uerr := newSS2022UDP(s.m22, pkt)
 		if uerr != nil {
-			_ = c.Close()
+			_ = pkt.close()
 			return nil, uerr
 		}
 		return u, nil
 	}
-	return &ssUDP{s: s, c: c, server: server, rbuf: make([]byte, ssMaxUDPDatagram)}, nil
+	return &ssUDP{s: s, pkt: pkt, rbuf: make([]byte, ssMaxUDPDatagram)}, nil
 }
 
 type ssUDP struct {
-	s      *SS
-	c      *net.UDPConn
-	server *net.UDPAddr
+	s   *SS
+	pkt ssServerPacket
 
 	// rbuf 复用读缓冲：入站对每条会话只跑一个读循环，不支持并发 ReadFrom。
 	rbuf []byte
@@ -101,7 +108,7 @@ func (u *ssUDP) WriteTo(p []byte, addr string) error {
 	if len(out) > ssMaxUDPDatagram {
 		return fmt.Errorf("%s: UDP 载荷过大（%d 字节，ss 的 UDP 不分片）", u.s.tag, len(out))
 	}
-	if _, err := u.c.WriteToUDP(out, u.server); err != nil {
+	if err := u.pkt.send(out); err != nil {
 		return fmt.Errorf("%s: 写 ss UDP 包失败: %w", u.s.tag, err)
 	}
 	return nil
@@ -145,12 +152,9 @@ func (u *ssUDP) aeadFor(salt []byte) (cipher.AEAD, error) {
 
 func (u *ssUDP) ReadFrom(p []byte) (int, string, error) {
 	for {
-		n, from, err := u.c.ReadFromUDP(u.rbuf)
+		n, err := u.pkt.recv(u.rbuf)
 		if err != nil {
 			return 0, "", err
-		}
-		if !from.IP.Equal(u.server.IP) || from.Port != u.server.Port {
-			continue // 只认服务端回来的包
 		}
 		plain, err := u.open(u.rbuf[:n])
 		if err != nil {
@@ -167,5 +171,5 @@ func (u *ssUDP) ReadFrom(p []byte) (int, string, error) {
 	}
 }
 
-func (u *ssUDP) SetReadDeadline(t time.Time) error { return u.c.SetReadDeadline(t) }
-func (u *ssUDP) Close() error                      { return u.c.Close() }
+func (u *ssUDP) SetReadDeadline(t time.Time) error { return u.pkt.setReadDeadline(t) }
+func (u *ssUDP) Close() error                      { return u.pkt.close() }

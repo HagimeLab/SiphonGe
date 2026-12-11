@@ -44,6 +44,10 @@ func (v *VMess) OpenUDP(ctx context.Context) (UDPSession, error) {
 	}, nil
 }
 
+// UDPOverStream 满足 StreamUDPOutbound：UDP 帧走自己到服务器的连接（MUX.Cool 子连接
+// 或独立流），那条连接由注入的拨号建立，所以 UDP 也跟着前置节点走。
+func (v *VMess) UDPOverStream() {}
+
 type vmessUDPSession struct {
 	v *VMess
 

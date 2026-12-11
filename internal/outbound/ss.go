@@ -64,7 +64,14 @@ type SS struct {
 
 	dialer net.Dialer
 	dialOverride
+
+	// udpDial 是 dialer-proxy 注入的 UDP 通道：ss 的 UDP 套不了 TCP 跳板，
+	// 但可以整包交给下一跳的 UDPSession，把真实出口留在下一跳那侧。
+	udpDial UDPDialFunc
 }
+
+// SetUDPDialer 满足 UDPOutbound 的 UDP 通道替换（dialer-proxy）。
+func (s *SS) SetUDPDialer(f UDPDialFunc) { s.udpDial = f }
 
 func NewSS(tag, server, cipherName, password string) (Outbound, error) {
 	return NewSSPlugin(tag, server, cipherName, password, "", nil, nil)
