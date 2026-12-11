@@ -24,6 +24,13 @@ const (
 	// quicReasmSweepEvery 是惰性回收的最小间隔。Sniff 在生产路径上，
 	// 每个包都遍历 256 项没必要；500ms 一次足够跟上 3s 的空闲窗口。
 	quicReasmSweepEvery = 500 * time.Millisecond
+	// quicReasmMaxRanges 是单个上下文的区间数上限。64 KiB 只挡住总字节，
+	// 挡不住"1 字节一段"：每次 insert 都要全量排序 + 重建切片，段数一多就是
+	// 平方级 CPU。超过上限直接作废该上下文。
+	quicReasmMaxRanges = 256
+	// quicReasmMaxFrames 是单个 datagram 允许并入的 CRYPTO 帧数上限。
+	// 正常 ClientHello 最多拆几段，几十段必然是畸形或恶意输入。
+	quicReasmMaxFrames = 32
 )
 
 // QUICConnKey 是调用方能提供的连接维度：四元组，方向由 Src/Dst 的顺序表达
@@ -103,8 +110,7 @@ func (r *QUICReassembler) Sniff(key QUICConnKey, b []byte) (Result, bool) {
 	r.sweep(now)
 
 	chunks := make([]cryptoChunk, 0, 4)
-	var id quicReasmID
-	id.conn = key
+	var id quicReasmID // 首个带 CRYPTO 的 Initial 的密钥上下文
 	haveID := false
 
 	for off := 0; off < len(b); {
@@ -129,20 +135,26 @@ func (r *QUICReassembler) Sniff(key QUICConnKey, b []byte) (Result, bool) {
 				fr = nil
 			}
 			if body, ok := assembleHandshake(fr); ok {
-				// 单包就完整：直接命中，顺手丢掉这条连接的旧状态。
-				r.dropConn(key)
+				// 单包就完整：直接命中。只清当前密钥上下文——同四元组上
+				// 并行 DCID 的未完成上下文不能被连带删掉。
+				r.dropID(quicCtxOf(key, q))
 				if sni, ok := clientHelloServerName(body); ok {
 					return Result{Host: sni, Proto: "quic"}, true
 				}
 			}
 			if len(fr) > 0 {
 				if !haveID {
-					id.version = q.version
-					id.dcidLen = uint8(len(q.dcid))
-					copy(id.dcid[:], q.dcid)
+					id = quicCtxOf(key, q)
 					haveID = true
+				} else if !sameKeyCtx(id, q) {
+					// 同一 datagram 里混了别的 Initial 密钥上下文：跳过这一包。
+					off += q.end
+					continue
 				}
 				chunks = append(chunks, fr...)
+				if len(chunks) > quicReasmMaxFrames {
+					return Result{}, false // 帧数超限：畸形或恶意输入，放弃
+				}
 			}
 		}
 		off += q.end
@@ -210,15 +222,33 @@ func (r *QUICReassembler) sweepLocked(now time.Time) {
 	}
 }
 
-// dropConn 删掉同一连接的所有上下文（已经命中，旧状态没有价值了）。
-func (r *QUICReassembler) dropConn(key QUICConnKey) {
+// dropID 删掉一个密钥上下文的重组状态（已经命中，旧状态没有价值了）。
+//
+// 只删当前 (四元组, Version, DCID)：同一四元组上可能同时有另一条连接的
+// 未完成上下文，按四元组整体清理会把它的片段一起带走，白白丢一次嗅探。
+func (r *QUICReassembler) dropID(id quicReasmID) {
 	r.mu.Lock()
-	for id := range r.states {
-		if id.conn == key {
-			delete(r.states, id)
-		}
-	}
+	delete(r.states, id)
 	r.mu.Unlock()
+}
+
+// quicCtxOf 从一个 Initial 提取重组键。
+func quicCtxOf(key QUICConnKey, q *quicInitial) quicReasmID {
+	id := quicReasmID{conn: key, version: q.version, dcidLen: uint8(len(q.dcid))}
+	copy(id.dcid[:], q.dcid)
+	return id
+}
+
+// sameKeyCtx 判断一个 Initial 与本重组上下文是否属于同一套 Initial 密钥。
+//
+// coalescing 只保证"同一个 UDP datagram 里可以放多个 Long Header Packet"，
+// 不保证它们共用密钥。不同 DCID / 版本必须分开，否则两套密钥的明文会被
+// 拼进同一条流，解出来的 SNI 是错的。
+func sameKeyCtx(id quicReasmID, q *quicInitial) bool {
+	if id.version != q.version || int(id.dcidLen) != len(q.dcid) {
+		return false
+	}
+	return bytes.Equal(id.dcid[:id.dcidLen], q.dcid)
 }
 
 // insert 把一个 CRYPTO 片段并入状态。
@@ -251,13 +281,18 @@ func (s *quicReasmState) insert(c cryptoChunk) bool {
 		}
 	}
 	s.merge(c)
+	if len(s.ranges) > quicReasmMaxRanges {
+		return false // 段数超限：64 KiB 挡不住"1 字节一段"的 CPU 放大
+	}
 	return s.total <= quicReasmMaxBytes
 }
 
 // merge 插入片段并做区间合并：相接或重叠的段合成一段，total 按合并后重算。
 //
-// 用"有序、互不重叠的区间集合"而不是 map[offset][]byte：重复片段和大量小片段
-// 在 map 里会不断累积，合并后只保留尚未拼上的部分，内存与段数都可控。
+// 实现是"append + 按 offset 排序 + 一趟线性合并"，每次插入 O(n log n)。
+// 段数由 quicReasmMaxRanges 挡住，因此不需要更复杂的结构：正常 ClientHello
+// 只会拆出个位数片段。用有序区间而不是 map[offset][]byte，是为了让"已连续
+// 的部分"始终只有一个元素，重复片段不会在表里堆键。
 func (s *quicReasmState) merge(c cryptoChunk) {
 	s.ranges = append(s.ranges, cryptoChunk{off: c.off, data: append([]byte(nil), c.data...)})
 	sort.Slice(s.ranges, func(i, j int) bool { return s.ranges[i].off < s.ranges[j].off })

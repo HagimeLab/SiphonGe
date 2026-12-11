@@ -4480,7 +4480,9 @@ Retry 前后的 Initial 用不同 DCID（客户端按服务端给的 new DCID �
 
 状态是 `[]cryptoChunk{off, data}`，按 `off` 排序并按"首尾相接或重叠"合并：
 
-- 插入新片段时先二分定位，再和所有相交区间逐字节比对；**相同内容允许重复**（UDP 重传很常见），**内容不同就判断这条上下文不可信，整条丢弃**——宁可漏一次嗅探，也不能把两条连接的数据拼成一条。
+- 插入新片段时遍历已有区间逐字节比对（正常 ClientHello 只拆出个位数片段，不值得为此上树结构）；**相同内容允许重复**（UDP 重传很常见），**内容不同就判断这条上下文不可信，整条丢弃**——宁可漏一次嗅探，也不能把两条连接的数据拼成一条。
+- 合并是"append + 按 offset 排序 + 一趟线性合并"，每次插入 O(n log n)。段数由上限挡住，不做更复杂的结构：这个规模的 n 是几，不是几千。
+- 段数上限单独封顶（256 段）：64 KiB 只挡总字节，挡不住"1 字节一段"——段数一多，每次插入的全量排序与重建就是平方级 CPU。
 - 合并后重算总字节数，超过 64 KiB 直接拒绝。
 - 只有 `ranges[0].off == 0` 且区间**首尾完全连续**才尝试拼装；有任何空洞就不输出（半截 ClientHello 解析出来的 SNI 是垃圾）。
 
@@ -4495,6 +4497,8 @@ Retry 前后的 Initial 用不同 DCID（客户端按服务端给的 new DCID �
 | 空闲回收 | 3 s | QUIC 握手毫秒级完成，3 秒没有新片段就没意义了 |
 | 总生命周期 | 10 s | 挡住"持续有片段但永远拼不完整"的畸形流 |
 | 回收扫描间隔 | 500 ms | Sniff 在生产路径上，不能每包遍历整张表 |
+| 单上下文区间数 | 256 | 挡住"1 字节一段"的 CPU 放大，与字节上限互补 |
+| 单 datagram CRYPTO 帧数 | 32 | 正常 ClientHello 最多拆几段，几十段必然是畸形输入 |
 
 回收是**惰性的**：在 `Sniff` 入口顺带扫描，不额外开 goroutine。因此"完全没流量时过期状态会留在表里"——这是有意的，它们不占 CPU，且下一个包进来就会清掉；上限 256 保证内存有界。
 
@@ -4513,7 +4517,7 @@ Retry 前后的 Initial 用不同 DCID（客户端按服务端给的 new DCID �
 
 ### 51.6 测试
 
-`internal/sniff/quic_reasm_test.go` 14 个用例，对应评审列出的 12 项并多补两项（单包直通、并发）：
+`internal/sniff/quic_reasm_test.go` 18 个用例，对应评审列出的 12 项，并在两轮评审后补了 6 项边界：
 
 | 用例 | 覆盖点 |
 | --- | --- |
@@ -4531,6 +4535,10 @@ Retry 前后的 Initial 用不同 DCID（客户端按服务端给的 new DCID �
 | `ByteLimit` | 单连接 64 KiB 上限 |
 | `SinglePacketFastPath` | 单包完整时不建状态 |
 | `Concurrent` | 64 并发 Sniff + 8 并发 Close（配合 `-race`） |
+| `CoalescedMixedDCIDNotMerged` | 同一 datagram 里两个不同 DCID 的 Initial 不合并 |
+| `HitKeepsOtherCtx` | 单包命中只清当前 (Version, DCID)，另一条并行上下文保留 |
+| `RangeLimit` | 段数超过 256 时拒绝 |
+| `FrameLimit` | 单 datagram 的 CRYPTO 帧数超过 32 时放弃 |
 
 `internal/tun/udp_nat_test.go` 补一个 `BogusLongHeaderForwarded`：首字节碰巧带长头位的非 QUIC 载荷必须原样转发、不建状态、不改目标、不重复开会话。拆包行为本身在 sniff 层测（TUN 层要造真加密 QUIC 包得复制整套 HKDF/AES-GCM 构造，重复实现没有价值）。
 
@@ -4538,16 +4546,16 @@ Retry 前后的 Initial 用不同 DCID（客户端按服务端给的 new DCID �
 
 单元测试（Windows，`GOPROXY=off`，go1.27.5）：
 
-- `go test ./internal/sniff`：ok，0.715 s。
-- `go test -race ./internal/sniff ./internal/tun`：ok，1.764 s / 5.367 s，**无 data race 报告**。
-- 19 包全量：全绿，`internal/tun` 4.287 s。
+- `go test ./internal/sniff`：ok，0.811 s。
+- `go test -race ./internal/sniff ./internal/tun`：ok，1.791 s / 5.338 s，**无 data race 报告**。
+- 19 包全量：全绿，`internal/tun` 4.073 s。
 - `go vet ./internal/sniff ./internal/tun`：干净。
 - `gofmt -l`：新增/修改文件无输出（`internal/tun/fakeip_test.go`、`tun_windows.go` 早就缺文件末尾换行，属历史遗留，本轮没有顺手改）。
 
 构建：
 
-- `bin/siphonge-core.exe`：18,331,648 → **18,346,496**（+14,848）。
-- `bin/siphonge-core-android-arm64.exe`：18,415,910 → **18,546,982**（+131,072，按 64 KiB 页对齐）。
+- `bin/siphonge-core.exe`：18,331,648 → **18,347,008**（+15,360，含 §51 与收尾修复）。
+- `bin/siphonge-core-android-arm64.exe`：18,415,910 → **18,546,982**（+131,072，按 64 KiB 页对齐；收尾修复未推动页边界）。
 - 符号检查（Latin1 检索）：`QUICReassembler`、`(*QUICReassembler).Sniff`、`quicSniffer`、`sniffQUIC` 在 Windows 与 Android 产物内均存在。
 
 **Windows TUN 实机本轮未跑**：改动只涉及嗅探路径与一个生命周期钩子，不影响转发主路径；但"真机拆包 ClientHello 能否识别"这一条没有实测数据，记为待验证项（见 51.8）。
@@ -4559,3 +4567,17 @@ Retry 前后的 Initial 用不同 DCID（客户端按服务端给的 new DCID �
 - **Windows TUN 实机拆包场景未验证**：需要真实客户端（Chrome / quic-go）在同一网络下产生拆包 ClientHello，本轮没有构造该场景。
 - **还没做的方向**：跨 datagram 的 Handshake 层重组（把 SERVER HELLO 也拼起来，用于按 SNI 反查连接）、QUIC 连接迁移跟踪。前者是"嗅探更多"，后者是"跟踪更准"，都不影响当前转发。
 - `internal/tun` 那次偶发 FAIL（19 包并行时出现过一次，堆栈指向 `TestUDPNatNoReplyShortIdle`）仍未定位，本轮单跑与全量复跑均通过，保留为独立待办。
+
+### 51.9 外部复评后的三处收尾
+
+§51 推上去后外部复评提了三条，逐条核实都成立，已修：
+
+1. **coalesced Datagram 里可能混入别的 Initial 密钥上下文**（数据正确性，最重）。`Sniff` 原先只用第一个成功解密的 Initial 填 `id.version` / `id.dcid`，后续包的 CRYPTO 片段无条件并入同一个 `chunks`。coalescing 只保证"一个 datagram 可以带多个 Long Header Packet"，不保证共用密钥——两个不同 DCID 的 Initial 拼在一起，解出来的 SNI 是错的。修法：新增 `sameKeyCtx`，每个包解出 `(version, dcid)` 与首个比对，不一致就跳过该包（不并入、不影响其它包）。单包直通路径也改用它自己的上下文键。
+
+2. **区间数量没有上限，且文档里的"二分定位"与实现不符**。原实现是遍历已有区间比对、每次插入 `sort.Slice` 全量排序再重建切片。64 KiB 只挡总字节，挡不住"1 字节一段"：段数一多，每次插入就是平方级 CPU。修法：加 `quicReasmMaxRanges = 256`（超限作废上下文）与 `quicReasmMaxFrames = 32`（单 datagram CRYPTO 帧数上限）；同时把 §51.3 的错误措辞改成实际实现与复杂度，不为了好看留一句假描述。
+
+3. **单包命中时清理范围过大**。原 `dropConn(key)` 按四元组删掉所有 DCID 的状态，同四元组上另一条连接的未完成上下文会被连带清掉——不污染数据，但白丢一次嗅探。改为 `dropID(id)`，只删当前 `(四元组, Version, DCID)`。
+
+新增 4 个用例：`CoalescedMixedDCIDNotMerged`、`HitKeepsOtherCtx`、`RangeLimit`、`FrameLimit`。数字见 §51.7（该节已按修复后结果更新）。
+
+仍然没做的与 §51.8 一致：Windows 实机真实拆包 ClientHello 验证、Handshake 层重组、连接迁移跟踪。三条修复都属于"嗅探侧边界"，不改变转发路径。

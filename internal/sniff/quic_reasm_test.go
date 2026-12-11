@@ -356,3 +356,96 @@ func TestQUICReasmConcurrent(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// coalesced Datagram 里混了另一个 DCID 的 Initial：两套密钥的片段不能拼在一起。
+// 同一 datagram 只说明"可以合并传输"，不说明"共用 Initial 密钥"。
+func TestQUICReasmCoalescedMixedDCIDNotMerged(t *testing.T) {
+	r := NewQUICReassembler()
+	key := testConnKey(50010)
+	dcidA := []byte{1, 1, 1, 1, 1, 1, 1, 1}
+	dcidB := []byte{2, 2, 2, 2, 2, 2, 2, 2}
+	msg := handshakeMsg(clientHelloBody(t, "mixed.quic.example"))
+	half := len(msg) / 2
+
+	pktA := buildQUICSegment(t, dcidA, msg, 0, half)
+	pktB := buildQUICSegment(t, dcidB, msg, half, len(msg))
+	dg := append(append([]byte(nil), pktA...), pktB...)
+
+	if res, ok := r.Sniff(key, dg); ok {
+		t.Fatalf("不同 DCID 的片段不该拼在一起: %+v", res)
+	}
+	if n := r.Len(); n != 1 {
+		t.Fatalf("应只保留首个上下文，得到 %d", n)
+	}
+	// A 的后半段仍能拼完：说明 B 的片段确实没被写进 A 的状态
+	res, ok := r.Sniff(key, buildQUICSegment(t, dcidA, msg, half, len(msg)))
+	if !ok || res.Host != "mixed.quic.example" {
+		t.Fatalf("同 DCID 的后半段应命中: %+v ok=%v", res, ok)
+	}
+}
+
+// 单包命中时只清当前密钥上下文：同四元组上另一条连接的未完成状态要留下。
+func TestQUICReasmHitKeepsOtherCtx(t *testing.T) {
+	r := NewQUICReassembler()
+	key := testConnKey(50011)
+	dcidA := []byte{9, 9, 9, 9, 9, 9, 9, 9}
+	dcidB := []byte{7, 7, 7, 7, 7, 7, 7, 7}
+
+	msgB := handshakeMsg(clientHelloBody(t, "other.quic.example"))
+	if _, ok := r.Sniff(key, buildQUICSegment(t, dcidB, msgB, 0, len(msgB)/2)); ok {
+		t.Fatal("半截 ClientHello 不该命中")
+	}
+	if n := r.Len(); n != 1 {
+		t.Fatalf("应建起 1 个上下文，得到 %d", n)
+	}
+
+	msgA := handshakeMsg(clientHelloBody(t, "hit.quic.example"))
+	res, ok := r.Sniff(key, buildQUICSegment(t, dcidA, msgA, 0, len(msgA)))
+	if !ok || res.Host != "hit.quic.example" {
+		t.Fatalf("完整单包应命中: %+v ok=%v", res, ok)
+	}
+	if n := r.Len(); n != 1 {
+		t.Fatalf("命中只该清当前上下文，另一个应保留，实际剩 %d", n)
+	}
+}
+
+// 区间数上限：64 KiB 挡不住"1 字节一段"的 CPU 放大，段数必须单独封顶。
+func TestQUICReasmRangeLimit(t *testing.T) {
+	st := &quicReasmState{created: time.Now(), last: time.Now()}
+	for i := 0; i <= quicReasmMaxRanges; i++ {
+		// 奇数 offset、1 字节内容：互不相邻，合并后段数逐条增长
+		c := cryptoChunk{off: uint64(i*2 + 1), data: []byte{byte(i)}}
+		ok := st.insert(c)
+		if !ok {
+			if i < quicReasmMaxRanges {
+				t.Fatalf("第 %d 段不该被拒（上限 %d）", i, quicReasmMaxRanges)
+			}
+			return
+		}
+	}
+	t.Fatalf("段数超过 %d 应被拒绝", quicReasmMaxRanges)
+}
+
+// 单个 datagram 的 CRYPTO 帧数上限：几十个碎帧必然是畸形或恶意输入。
+func TestQUICReasmFrameLimit(t *testing.T) {
+	r := NewQUICReassembler()
+	key := testConnKey(50012)
+	dcid := []byte{3, 3, 3, 3, 3, 3, 3, 3}
+
+	frames := make([]byte, 0, (quicReasmMaxFrames+8)*4)
+	for i := 0; i < quicReasmMaxFrames+8; i++ {
+		frames = append(frames, frameCrypto)
+		frames = appendQUICVarint(frames, uint64(i))
+		frames = appendQUICVarint(frames, 1)
+		frames = append(frames, byte(i))
+	}
+	payload := append(frames, make([]byte, 40)...)
+	pkt := buildQUICInitialRaw(t, dcid, payload)
+
+	if _, ok := r.Sniff(key, pkt); ok {
+		t.Fatal("帧数超限应放弃嗅探")
+	}
+	if n := r.Len(); n != 0 {
+		t.Fatalf("超限后不该留下状态，实际 %d", n)
+	}
+}
