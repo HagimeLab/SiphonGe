@@ -3154,3 +3154,103 @@ WinTun 起来后，同一域名在两处拿到两个完全不同的答案，而�
 - 代理出站的 domain 透传是有意保留的；如果某个节点后面需要"由落地机看到域名"以外的东西（比如服务端按 IP 分流），
   没有例外机制——按 Gemini 的判断不需要。
 - `dns:` 段依旧不支持热重载，换上游要重启内核。
+
+## 31. 配置兼容面三件套（2026-12-11）：`geosite:` policy / `dns:` 热重载 / `sniffer:` 配置化
+
+用户拿现成 mihomo YAML 来跑，最容易撞的三处：`nameserver-policy` 写了 `geosite:cn`
+却完全不生效、改 `dns:` 段必须重启内核、`sniffer:` 段整段被忽略（嗅探行为写死在代码里）。
+本节按 Gemini 排的顺序一次收掉。
+
+### 31.1 `nameserver-policy` 的 `geosite:` 真正生效
+
+`dnsx` 内部其实早就写好了 `Deps.GeoSiteMatch func(site, domain string) bool` 与 policy 的
+geosite 分支（`engine.go:84,409`），缺的只是"谁把匹配器递进去"：
+
+- `internal/rule/geosite.go`：`GeoSite` 增加 `matchCache map[string]*setMatcher`，
+  新增 `Match(code, host string) bool`。分类名大小写不敏感，正则只编译一次；
+  分类不存在或没加载 `geosite.dat` 时返回 false（不 panic）。原来的懒加载拆成 `geoSiteLocked()` 防自锁。
+- `internal/provider/sources.go`：新增 `GeoSiteIndex() *rule.GeoSite`，懒加载并把索引本体暴露出来。
+- `cmd/siphonge-core/main.go`：`GeoSiteMatch = gs.Match`，启动打一行
+  `[DNS] nameserver-policy 的 geosite: 已接上 geosite.dat`。
+
+验证（非 TUN）：手写 33 字节的最小 `geosite.dat`（`test` = RootDomain `qq.com`），
+配置 `nameserver-policy: {"geosite:test": [udp://127.0.0.1:15353]}` 配一个"全答 127.0.0.1"的假 DNS，
+默认上游给 `udp://223.5.5.5`。`host.policy-test.invalid`（后缀命中）→ `127.0.0.1`，
+`www.qq.com`（不命中）→ `120.233.254.239`（默认上游），残留 0。
+
+### 31.2 `dns:` 段热重载
+
+热重载不是"改一个指针"：引擎有 4 个持有者（`netx.SetLookup`、`api` 的 `/dns/query` 与
+`/cache/dns/flush`、`tun.Config.Engine` 与 `FakeIPFilter`、`router.Reload` 的通知链）。
+做法是 `main.go` 一个轻量代理对象，一次换上全部：
+
+- `cmd/siphonge-core/dnsc.go`（新）：`dnsReloader{deps, legacy, cur atomic.Pointer[dnsx.Engine], filter atomic.Pointer[[]string], mu}`。
+  `Rebuild(*config.Config)` 串行化、建好新引擎再 `Swap`，同时覆盖 `fake-ip-filter`；
+  旧引擎不显式关闭（在途查询继续跑完，交 GC）。空引擎时八种调用统一返回
+  `errNoDNS` / `dnsx.SourceFail`，不 panic。
+- `internal/tun/tun.go`：`Engine *dnsx.Engine` → 接口 `Engine`（`HostsAnswer` + `Resolve`），
+  编译期断言 `*dnsx.Engine` 满足它；`FakeIPFilterFn func() []string` 让名单每次现取。
+- `cmd/siphonge-core/watch.go`：watcher 新增 `onReload func(*config.Config)`，内容变化自动重载后回调。
+- 三条重载路径（面板 `PUT /configs`、订阅/规则集刷新、文件监听）都走同一个 `applySide(c)`：
+  DNS 引擎 + sniffer 策略一起同步。
+
+验证：两台假上游 15353→`127.0.0.1`、15354→`8.8.8.8`，重载前 `reload.example → 127.0.0.1`，
+`PUT /configs`（**JSON body `{"path": "..."}`，query 参数无效**）返回 204，重载后同域名 → `8.8.8.8`，
+日志成对出现 `[热重载] 完成` + `[DNS 热重载] 已切换到新引擎（… nameserver 1 / policy N / hosts N / fake-ip-filter N）`。
+
+### 31.3 `sniffer:` 段配置化
+
+mihomo 的字段：`enable`、`override-destination`、`sniff.TLS.ports`、`sniff.HTTP.ports`、
+`skip-domain`、`force-domain`。之前我们的行为固定等于"override=true + 80/443/8080/8443"。
+
+- `internal/config/sniffer.go`（新）：`SniffConfig` + `parseSniffer`。`enable` 缺省 true、
+  `override-destination` 原样、端口支持 `[443, "8443-8445"]`（int / float64 / 字符串范围，
+  去重排序，坏项进 `st.Warnings` 且不覆盖默认值）、`skip-domain` / `force-domain` 走 `strList`（支持单值）。
+  `sniff:` 的键名大小写不敏感。
+- `internal/tun/sniff.go`（新）：`wantSniff(host, port)`（enable && 没有域名上下文 && 端口在列表里）、
+  `Skipped/Forced/Override`（`skip` 优先于 `force`）、`DefaultSniffConfig()`。
+- `internal/tun/tun_stack.go`：`handleTCP` 先按 `wantSniff` 决定要不要读首包，`skip-domain` 命中就把
+  域名丢掉（只用于日志，不参与分流）；`handleUDP` 与 TCP 共用 `targetOf(dst, host, byHost)`。
+- **`byHost` 由 TUN 侧判定后传给握手层**：`Handler.DialTCP/OpenUDP` 多一个 `byHost bool` 参数，
+  `TUNBridge` 只照办，不再自己读配置。`fake-ip` 反查出来的域名**恒为真**——假 IP 根本拨不出去；
+  只有首包嗅探出来的域名才受 `override-destination` 支配。这条是实测踩出来的：
+  先按"配置说什么就拨什么"实现，`override-destination: false` + fake-ip 时日志里出现
+  `[TUN] tcp 198.19.0.16:443`（往合成地址拨），语义和可用性都不对。
+- 热重载：`sniffCfgFrom(c, fallbackOn)` 把配置翻成 `tun.SniffConfig`，用 `atomic.Pointer` 存，
+  `tun.Config.SnifferFn` 每次现取；没写 `sniffer:` 段时沿用 `-tun-sniff`（默认开）+ 内置端口。
+
+### 31.4 实机验证（TUN，两种 fake-ip 状态）
+
+配置：`sniffer: {enable: true, override-destination: false, sniff: {TLS: {ports: [443, 9443]}, HTTP: {ports: [80]}},
+skip-domain: ["+.baidu.com"], force-domain: ["+.qq.com"]}`，`MATCH,DIRECT`。
+
+| 场景 | 观察到的日志 | 含义 |
+| --- | --- | --- |
+| `-tun-fakeip=false` + `www.bing.com`（不在任何列表） | `[TUN] tcp 202.89.233.101:443（域名 www.bing.com 仅用于分流）` | override=false 真的按原 IP 拨 |
+| 同上 + `www.baidu.com`（`skip-domain`） | `嗅探 tls → www.baidu.com` 后只出现 `tcp <IP>:443`，无域名 | 域名被丢掉，不参与分流 |
+| 同上 + `www.qq.com`（`force-domain`） | `[TUN] tcp www.qq.com:443` | override=false 下 force 仍然按域名拨 |
+| fake-ip 开 + `override-destination: false` + `www.bing.com` | `[TUN] tcp www.bing.com:443`（不是 `198.19.x.x`） | fake-ip 反查的域名恒按域名拨（守卫生效） |
+| `PUT /configs` 换 `override-destination: true` | 204 + `[sniffer] 已同步（enable=true override-destination=true）` | 改 `sniffer:` 段不用重启网卡 |
+| 收尾 | 进程 0、适配器 0、`0.0.0.0/1` 路由 0、系统代理 0、直连 baidu 200 | 零残留 |
+
+三个域名都拿到了预期的 HTTP（bing 302 / baidu 200 / qq 501——qq 对 curl 的 UA 就这么回），
+说明"少读一次首包"和"按 IP 拨"都没有把连接弄坏。
+
+### 31.5 测试与产物
+
+- `internal/rule/geosite_match_test.go`：手写 protobuf 造最小 `geosite.dat`，覆盖后缀/自身/精确不吃子域/
+  关键词/正则/分类名大小写/不存在分类/空 host/`Release` 后仍可用/nil 安全。
+- `cmd/siphonge-core/dnsc_test.go`：假 UDP DNS，`Rebuild` 换上游、`fake-ip-filter` 现取、空引擎八种调用不 panic。
+- `internal/config/sniffer_test.go`：缺省值、端口范围展开、坏端口只告警不覆盖、`enable: false`、完整 YAML 链路。
+- `internal/tun/sniff_test.go`：端口门控（含自定义端口、已有域名不嗅探、`enable: false`）、
+  `Override` 三分支（默认 / `override-destination: false` / `skip` / `force`，`skip` 优先）。
+- `internal/router/tunbridge_target_test.go`：`targetOf` 按 `byHost` 走域名或原 IP。
+
+19 包全绿（`go vet ./internal/tun` 仍会卡死，不要跑）。产物：core 17,555,456 / android-arm64 17,760,550。
+
+### 31.6 仍未做 / 已知限制
+
+- `sniff.QUIC` 不做：UDP 侧靠 fake-ip 反查域名，QUIC 的 Initial 里没有明文 SNI。
+- `dns:` 热重载时 `fallback-filter.geoip` 的 CN 前缀集合不会重取（`geoip.dat` 启动后已释放），
+  改它需要重启内核；`fake-ip-range` 同理（网卡参数）。
+- `sniffer.enable: false` 时不嗅探，但 fake-ip 反查仍然把域名交给规则（这是 fake-ip 的职责，不是嗅探）。

@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/HagimeLab/SiphonGe/internal/config"
 	"github.com/HagimeLab/SiphonGe/internal/router"
 )
 
@@ -30,6 +31,9 @@ type watcher struct {
 	path     string
 	r        *router.Router
 	interval time.Duration
+
+	// onReload 在每次成功重载后回调（用于重建 dns: 引擎——它不在路由快照里）。
+	onReload func(*config.Config)
 
 	mu     sync.Mutex
 	sum    uint32
@@ -123,6 +127,11 @@ func (w *watcher) reload(path string, force bool) error {
 		time.Since(t0).Milliseconds(), len(cfg.Proxies), len(cfg.Rules), w.r.Retained())
 	for _, warn := range cfg.Stats.Warnings {
 		log.Printf("  [告警] %s", warn)
+	}
+
+	// DNS 引擎不在路由快照里，必须显式通知重建（dns: 段改了要立刻生效）。
+	if w.onReload != nil {
+		w.onReload(cfg)
 	}
 
 	// 重载刚结束时旧快照可能还被在途连接占着，此时回收不到；等几秒让它们收尾，

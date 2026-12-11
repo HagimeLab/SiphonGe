@@ -61,6 +61,31 @@ func (s *Sources) RuleSet(tag string) *rule.Set {
 	return s.Rules.RuleSet(tag)
 }
 
+// GeoSiteIndex 返回懒加载的 geosite 索引本身（可能触发一次读盘）。
+//
+// 给 dnsx 的 `nameserver-policy: geosite:xxx` 用：那边要的是"某个域名属不属于
+// 这个分类"的布尔判定，不需要展开成规则。没有 geosite.dat 时返回 nil，
+// 调用方就把这条 policy 当跳过处理。
+func (s *Sources) GeoSiteIndex() *rule.GeoSite {
+	if s == nil || s.GeoPath == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.geo == nil {
+		loaded, err := rule.LoadGeoSite(s.GeoPath)
+		if err != nil {
+			if s.Logf != nil {
+				s.Logf("geosite.dat 加载失败（nameserver-policy 的 geosite: 将跳过）: %v", err)
+			}
+			s.GeoPath = ""
+			return nil
+		}
+		s.geo = loaded
+	}
+	return s.geo
+}
+
 // Ready 表示至少有一个数据源可用（否则引擎可以直接跳过集合类规则）。
 func (s *Sources) Ready() bool {
 	return s != nil && (s.GeoPath != "" || s.Rules != nil)

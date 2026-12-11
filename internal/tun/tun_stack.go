@@ -436,6 +436,17 @@ func (t *Tun) addrOf(dst netip.AddrPort, host string) string {
 	return dst.String()
 }
 
+// targetOf 是实际要发给下层的目标。
+// byHost 由调用方判定：嗅探/反查得到的域名受 sniffer.override-destination
+// （叠加 skip-domain / force-domain）支配，为假时仍拨原始 dst IP，域名只用于规则分流；
+// fake-ip 反查出来的域名必须为真（假 IP 根本拨不出去）。
+func (t *Tun) targetOf(dst netip.AddrPort, host string, byHost bool) string {
+	if byHost && host != "" {
+		return net.JoinHostPort(host, strconv.Itoa(int(dst.Port())))
+	}
+	return dst.String()
+}
+
 // acquireTCP 在起协程之前占一个并发名额；超限直接返回 false（调用方回 RST）。
 func (t *Tun) acquireTCP() bool {
 	if n := atomic.AddInt64(&t.tcpLive, 1); n > int64(t.cfg.MaxTCP) {
@@ -493,24 +504,37 @@ func (t *Tun) handleTCP(r *tcp.ForwarderRequest, dst netip.AddrPort) {
 
 	// 嗅探：只有"没有域名上下文"才值得读首包。
 	// 走 fake-ip 时 hostOf 已经反查出了域名，再读一遍纯属浪费 200ms。
+	// fromFake 的域名必须按域名拨（dst 是合成地址，拨不出去）；
+	// 只有嗅探出来的域名才受 override-destination / force-domain / skip-domain 支配。
 	var prefix []byte
-	if t.cfg.Sniff && host == "" && sniffPort(dst.Port()) {
+	sn := t.sniffer()
+	fromFake := host != ""
+	if sn.wantSniff(host, dst.Port()) {
 		host, prefix = t.sniffHost(local)
+		// skip-domain：读都读了，但域名不参与选路与拨号（这类服务通常靠 IP 更准）
+		if sn.Skipped(host) {
+			host = ""
+		}
 	}
+	byHost := host != "" && (fromFake || sn.Override(host))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 
-	conn, release, err := t.h.DialTCP(ctx, src, dst, host)
+	conn, release, err := t.h.DialTCP(ctx, src, dst, host, byHost)
 	if err != nil {
 		// 明确拒绝：本地直接关掉，别让应用傻等
-		t.logf("[TUN] tcp %s 拨号失败: %v", t.addrOf(dst, host), err)
+		t.logf("[TUN] tcp %s 拨号失败: %v", t.targetOf(dst, host, byHost), err)
 		local.Close()
 		return
 	}
 	defer release()
 
-	t.logf("[TUN] tcp %s", t.addrOf(dst, host))
+	if host != "" && !byHost {
+		t.logf("[TUN] tcp %s（域名 %s 仅用于分流）", t.targetOf(dst, host, byHost), host)
+	} else {
+		t.logf("[TUN] tcp %s", t.targetOf(dst, host, byHost))
+	}
 	// 嗅探读掉的字节必须原样送往下游，否则 TLS 握手会从半截开始。
 	var upSrc net.Conn = local
 	if len(prefix) > 0 {
@@ -519,16 +543,6 @@ func (t *Tun) handleTCP(r *tcp.ForwarderRequest, dst netip.AddrPort) {
 	up, down := netx.Bidirectional(netx.WithIdle(upSrc, t.tcpIdle()), conn)
 	atomic.AddInt64(&t.up, up)
 	atomic.AddInt64(&t.down, down)
-}
-
-// sniffPort 只在明文/标准 TLS 端口上嗅探。
-// 其它端口（SSH、SMTP 这类服务端先说话的协议）读首包只会白等一个超时。
-func sniffPort(p uint16) bool {
-	switch p {
-	case 80, 443, 8080, 8443:
-		return true
-	}
-	return false
 }
 
 // sniffHost 从客户端首包里嗅探域名，返回（域名, 已读字节）。
@@ -621,10 +635,12 @@ func (t *Tun) handleUDP(r *udp.ForwarderRequest, dst netip.AddrPort) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-
-	sess, release, err := t.h.OpenUDP(ctx, t.srcOf(r.ID()), dst, host)
+ 
+	// UDP 侧没有嗅探，host 只可能来自 fake-ip 反查 —— 那种域名必须按域名拨。
+	byHost := host != ""
+	sess, release, err := t.h.OpenUDP(ctx, t.srcOf(r.ID()), dst, host, byHost)
 	if err != nil {
-		t.logf("[TUN] udp %s 打开失败: %v", t.addrOf(dst, host), err)
+		t.logf("[TUN] udp %s 打开失败: %v", t.targetOf(dst, host, byHost), err)
 		return
 	}
 	var wq waiter.Queue
@@ -638,7 +654,7 @@ func (t *Tun) handleUDP(r *udp.ForwarderRequest, dst netip.AddrPort) {
 	defer local.Close()
 	defer sess.Close()
 
-	addrStr := t.addrOf(dst, host)
+	addrStr := t.targetOf(dst, host, byHost)
 
 	// UDP 会话空转代价高，空闲超时用比 TCP 更短的独立值
 	idle := t.cfg.Timeout

@@ -37,6 +37,17 @@ const (
 	dnsMaxLive = 256 // DNS 自己的并发上限，与数据面 UDP 完全隔离
 )
 
+// Engine 是 TUN 侧对解析引擎的最小需求，*dnsx.Engine 与 cmd 里的热重载代理都满足它。
+//
+// 定义成接口的原因：`dns:` 段热重载时要换引擎实例，但网卡（和它上面所有在途连接）
+// 不应该跟着重建，所以这里只要求"能问一条"。
+type Engine interface {
+	// HostsAnswer 命中 hosts 静态映射时直接给应答；未命中返回 nil。
+	HostsAnswer(q []byte) []byte
+	// Resolve 走完整解析链（缓存 / policy / 上游 / fallback），返回应答报文与来源。
+	Resolve(ctx context.Context, q []byte, dst netip.AddrPort) ([]byte, dnsx.Source)
+}
+
 const (
 	// DNS over TCP：单次读的超时、单条连接处理的查询数上限、单条报文长度上限。
 	// 查询数上限是为了让客户端复用连接时不会把 goroutine 长期占住；到上限就主动关，
@@ -61,7 +72,11 @@ func (t *Tun) fakeFiltered(domain string) bool {
 	if fakeBuiltinFiltered(domain) {
 		return true
 	}
-	for _, pat := range t.cfg.FakeIPFilter {
+	filter := t.cfg.FakeIPFilter
+	if t.cfg.FakeIPFilterFn != nil {
+		filter = t.cfg.FakeIPFilterFn()
+	}
+	for _, pat := range filter {
 		if dnsx.MatchDomain(pat, domain) {
 			return true
 		}

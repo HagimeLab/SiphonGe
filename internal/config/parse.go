@@ -42,6 +42,8 @@ func Parse(b []byte) (*Config, error) {
 		ProxyProviders map[string]map[string]any `yaml:"proxy-providers"`
 
 		DNS map[string]any `yaml:"dns"`
+
+		Sniffer map[string]any `yaml:"sniffer"`
 	}
 	if err := yaml.Unmarshal(b, &raw); err != nil {
 		return nil, fmt.Errorf("yaml 解析失败: %w", err)
@@ -60,8 +62,13 @@ func Parse(b []byte) (*Config, error) {
 		Secret:             raw.Secret,
 		IPv6:               raw.IPv6,
 		DNS:                raw.DNS,
+		SnifferRaw:         raw.Sniffer,
 	}
 	c.DNSOpts = parseDNSConfig(c.DNS, &c.Stats)
+	if len(raw.Sniffer) > 0 {
+		c.Sniffer = parseSniffer(raw.Sniffer, &c.Stats)
+		c.HasSniffer = true
+	}
 	if c.Mode == "" {
 		c.Mode = "rule"
 	}

@@ -26,6 +26,9 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
+// 编译期断言：*dnsx.Engine 必须满足 TUN 侧的 Engine 接口（热重载代理同理）。
+var _ Engine = (*dnsx.Engine)(nil)
+
 // device 是 TUN 设备的最小抽象。Windows 侧由 golang.zx2c4.com/wireguard/tun.Device
 // （WinTun 适配器）满足；Android 侧由 VpnService 给的 fd 包装满足——单包读写，
 // 用 1 个元素的 buf 切片调用同一套接口。
@@ -38,11 +41,14 @@ type device interface {
 // Handler 是 TUN 与内核路由之间的唯一接口。tun 包不认代理协议，只认它。
 type Handler interface {
 	// DialTCP 按目的地址（以及可选的原始域名）选路并拨一个 TCP 连接。
-	// host 非空表示这条连接来自 fake-ip 反查，规则要按域名匹配、拨号也要用域名。
+	// host 供规则匹配用（fake-ip 反查或首包嗅探得到，可空）。
+	// byHost 表示实际拨号目标用 host:port 还是 dst：由 TUN 侧按
+	// sniffer.override-destination / skip-domain / force-domain 判定后传下来，
+	// 握手层不需要也不应该再猜一次。
 	// src 是应用侧地址（只给连接追踪展示用，选路不依赖它）。
-	DialTCP(ctx context.Context, src, dst netip.AddrPort, host string) (conn net.Conn, release func(), err error)
-	// OpenUDP 同上；host 非空时每个报文的目标都用 host:port。
-	OpenUDP(ctx context.Context, src, dst netip.AddrPort, host string) (sess UDPSession, release func(), err error)
+	DialTCP(ctx context.Context, src, dst netip.AddrPort, host string, byHost bool) (conn net.Conn, release func(), err error)
+	// OpenUDP 同上；byHost 为真时每个报文的目标都用 host:port。
+	OpenUDP(ctx context.Context, src, dst netip.AddrPort, host string, byHost bool) (sess UDPSession, release func(), err error)
 }
 
 // UDPSession 是"目标地址随包携带"的 UDP 通道，和 outbound.UDPSession 同形。
@@ -73,11 +79,18 @@ type Config struct {
 	// FakeIPFilter 是用户配置的 fake-ip-filter（+ 后缀 / 通配），命中的域名不做假 IP。
 	// 内置的本地域名、连通性检查域名、内核自己的域名不受它影响，永远绕过。
 	FakeIPFilter []string
+	// FakeIPFilterFn 非空时优先于 FakeIPFilter：每次判定现取一次名单。
+	// 这是给 `dns:` 热重载用的——改了 fake-ip-filter 不该重建网卡。
+	FakeIPFilterFn func() []string
 	// Engine 是 DNS 解析引擎（dnsx）。非 nil 时 :53 的真实解析走它；
 	// nil 时退回"隧道 + 直连兜底"之外什么都不做——只剩 fake-ip 与 SERVFAIL。
-	Engine *dnsx.Engine
-	Steal       bool          // 已有其它 TUN 在接管时仍然强制接管（默认拒绝，防止整机断网）
-	Sniff       bool          // 从首包嗅探 TLS SNI / HTTP Host，让域名规则在 IP 直连场景也生效
+	// 用接口而不是 *dnsx.Engine：热重载时换引擎，网卡不用重建。
+	Engine Engine
+	// Sniffer 是 sniffer: 段在 TUN 侧的落地形态；SnifferFn 非空时每次现取（热重载）。
+	Sniffer   SniffConfig
+	SnifferFn func() SniffConfig
+	// Steal 已有其它 TUN 在接管时仍然强制接管（默认拒绝，防止整机断网）。
+	Steal bool
 	// DNSHijackOff 关掉 :53 劫持（UDP 与 TCP 都关）。
 	// 默认开：应用硬编码 223.5.5.5 / 8.8.8.8 时也能拿到 fake-ip 与域名规则；
 	// 关掉后 :53 只当普通流量，fake-ip 路径随之失效，一般只在排障时关。

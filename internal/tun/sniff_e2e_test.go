@@ -98,7 +98,7 @@ func startPeerStack(t *testing.T, dev *fakeDevice) *stack.Stack {
 // 首包逐个字节回放到下游 → 下游回包能原路回到对端（证明双向通路 + 半关闭都没丢）。
 func TestStackSniffEndToEndWithPeerStack(t *testing.T) {
 	h := &fakeHandler{peer: make(chan net.Conn, 1)}
-	_, dev := startFakeTunWith(t, h, Config{Sniff: true, Logf: t.Logf})
+	_, dev := startFakeTunWith(t, h, Config{Sniffer: DefaultSniffConfig(), Logf: t.Logf})
 	clientStack := startPeerStack(t, dev)
 
 	type dialResult struct {

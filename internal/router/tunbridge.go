@@ -99,10 +99,11 @@ func (b *TUNBridge) resolve(host string) netip.Addr {
 	return ip
 }
 
-
-// target 生成真正要拨的目标：有域名就拨域名（DNS 由出站或直连自己解析）。
-func target(dst netip.AddrPort, host string) string {
-	if host != "" {
+// target 生成真正要拨的目标：byHost 为真时拨域名（由出站或直连自己解析），
+// 否则拨原始 IP —— 域名只用于规则分流（sniffer.override-destination: false）。
+// 是否 byHost 由 TUN 侧判定后传下来，这里不再重复读配置。
+func targetOf(dst netip.AddrPort, host string, byHost bool) string {
+	if byHost && host != "" {
 		return net.JoinHostPort(host, strconv.Itoa(int(dst.Port())))
 	}
 	return dst.String()
@@ -170,12 +171,12 @@ func addrString(a netip.Addr) string {
 	return a.Unmap().String()
 }
 
-func (b *TUNBridge) DialTCP(ctx context.Context, src, dst netip.AddrPort, host string) (net.Conn, func(), error) {
+func (b *TUNBridge) DialTCP(ctx context.Context, src, dst netip.AddrPort, host string, byHost bool) (net.Conn, func(), error) {
 	ls, d := b.route(src, dst, host, "tcp")
 	if ls == nil {
 		return nil, nil, fmt.Errorf("没有可用出站")
 	}
-	conn, err := ls.OB.Dial(ctx, "tcp", target(dst, host))
+	conn, err := ls.OB.Dial(ctx, "tcp", targetOf(dst, host, byHost))
 	if err != nil {
 		ls.Release()
 		return nil, nil, fmt.Errorf("%s: %w", ls.OB.Tag(), err)
@@ -199,7 +200,7 @@ func (b *TUNBridge) DialTCP(ctx context.Context, src, dst netip.AddrPort, host s
 	return wrapped, release, nil
 }
 
-func (b *TUNBridge) OpenUDP(ctx context.Context, src, dst netip.AddrPort, host string) (tun.UDPSession, func(), error) {
+func (b *TUNBridge) OpenUDP(ctx context.Context, src, dst netip.AddrPort, host string, byHost bool) (tun.UDPSession, func(), error) {
 	ls, d := b.route(src, dst, host, "udp")
 	if ls == nil {
 		return nil, nil, fmt.Errorf("没有可用出站")

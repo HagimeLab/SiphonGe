@@ -223,6 +223,12 @@ type Config struct {
 	// DNSOpts 是 DNS 段的强类型视图（原始 DNS 保留给 /configs 原样回显）。
 	DNSOpts DNSConfig `yaml:"-"`
 
+	// Sniffer 是 sniffer: 段的强类型视图。HasSniffer 区分"没写"与"写了但字段全默认"：
+	// 没写时 TUN 侧沿用 -tun-sniff 开关，写了就按配置来。
+	SnifferRaw map[string]any  `yaml:"sniffer"`
+	Sniffer    SnifferConfig   `yaml:"-"`
+	HasSniffer bool            `yaml:"-"`
+
 	// 解析统计，用于诊断
 	Stats ParseStats `yaml:"-"`
 }

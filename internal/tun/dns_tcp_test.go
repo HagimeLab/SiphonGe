@@ -18,11 +18,11 @@ type cannedDNSHandler struct {
 	last []byte
 }
 
-func (h *cannedDNSHandler) DialTCP(ctx context.Context, src, dst netip.AddrPort, host string) (net.Conn, func(), error) {
+func (h *cannedDNSHandler) DialTCP(ctx context.Context, src, dst netip.AddrPort, host string, byHost bool) (net.Conn, func(), error) {
 	return nil, func() {}, io.ErrUnexpectedEOF
 }
 
-func (h *cannedDNSHandler) OpenUDP(ctx context.Context, src, dst netip.AddrPort, host string) (UDPSession, func(), error) {
+func (h *cannedDNSHandler) OpenUDP(ctx context.Context, src, dst netip.AddrPort, host string, byHost bool) (UDPSession, func(), error) {
 	return &cannedSession{h: h}, func() {}, nil
 }
 

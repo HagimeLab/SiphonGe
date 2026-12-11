@@ -79,7 +79,7 @@ type fakeHandler struct {
 	peer     chan net.Conn // 非 nil 时把下游那一端交出去，给端到端用例读写
 }
 
-func (h *fakeHandler) DialTCP(ctx context.Context, src, dst netip.AddrPort, host string) (net.Conn, func(), error) {
+func (h *fakeHandler) DialTCP(ctx context.Context, src, dst netip.AddrPort, host string, byHost bool) (net.Conn, func(), error) {
 	h.dialed.Add(1)
 	h.lastDst.Store(dst)
 	h.lastHost.Store(host)
@@ -92,7 +92,7 @@ func (h *fakeHandler) DialTCP(ctx context.Context, src, dst netip.AddrPort, host
 	return c, func() {}, nil
 }
 
-func (h *fakeHandler) OpenUDP(ctx context.Context, src, dst netip.AddrPort, host string) (UDPSession, func(), error) {
+func (h *fakeHandler) OpenUDP(ctx context.Context, src, dst netip.AddrPort, host string, byHost bool) (UDPSession, func(), error) {
 	h.opened.Add(1)
 	h.lastDst.Store(dst)
 	return &fakeUDPSession{}, func() {}, nil
@@ -214,7 +214,8 @@ func startFakeTunWith(t *testing.T, h Handler, base Config) (*Tun, *fakeDevice) 
 		MTU:       1500,
 		Addr:      "198.18.0.1",
 		PrefixLen: 16,
-		Sniff:     base.Sniff,
+		Sniffer:   base.Sniffer,
+		SnifferFn: base.SnifferFn,
 		Verbose:   base.Verbose,
 		Logf:      base.Logf,
 		// 需要验 :53 开关的用例靠这个字段
@@ -411,7 +412,7 @@ func sniffClientHello(sni string) []byte {
 func TestSniffHostReadsSNIAndKeepsBytes(t *testing.T) {
 	client, server := net.Pipe()
 	defer client.Close()
-	tn := &Tun{cfg: Config{Sniff: true, Verbose: true, Logf: t.Logf}}
+	tn := &Tun{cfg: Config{Sniffer: DefaultSniffConfig(), Verbose: true, Logf: t.Logf}}
 
 	hello := sniffClientHello("sniff.example.com")
 	go func() {
@@ -442,7 +443,7 @@ func TestSniffHostTimesOutQuietly(t *testing.T) {
 	client, server := net.Pipe()
 	defer client.Close()
 	defer server.Close()
-	tn := &Tun{cfg: Config{Sniff: true, Logf: t.Logf}}
+	tn := &Tun{cfg: Config{Sniffer: DefaultSniffConfig(), Logf: t.Logf}}
 
 	start := time.Now()
 	host, prefix := tn.sniffHost(client)
@@ -454,13 +455,7 @@ func TestSniffHostTimesOutQuietly(t *testing.T) {
 	}
 }
 
-func TestSniffPort(t *testing.T) {
-	for port, want := range map[uint16]bool{80: true, 443: true, 8080: true, 8443: true, 22: false, 25: false, 993: false} {
-		if got := sniffPort(port); got != want {
-			t.Fatalf("sniffPort(%d) = %v，想要 %v", port, got, want)
-		}
-	}
-}
+// 端口门控与 override 语义见 sniff_test.go（TestSniffWantSniff / TestSniffOverride）。
 
 // fakeCloseWriter 记录 CloseWrite 是否被透传到底层连接。
 type fakeCloseWriter struct {

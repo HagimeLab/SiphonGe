@@ -24,6 +24,11 @@ type GeoSite struct {
 
 	mu    sync.Mutex
 	cache map[string]*Set // 解码结果缓存：一次编译里多个规则引用同一分类只解码一次
+
+	// matchCache 是 geosite:<code> 的"按域名匹配"预编译形态（dnsx 的
+	// nameserver-policy 用）。和 cache 分开：那边要的是可展开进索引的原始条目，
+	// 这边要的是能 O(1)/O(log) 判定的 matcher。
+	matchCache map[string]*setMatcher
 }
 
 type siteSpan struct {
@@ -129,6 +134,7 @@ func (g *GeoSite) Release() {
 	g.data = nil
 	g.parts = nil
 	g.cache = nil
+	g.matchCache = nil
 	g.mu.Unlock()
 }
 
@@ -178,9 +184,13 @@ func (g *GeoSite) GeoSite(code string) *Set {
 	if g == nil {
 		return nil
 	}
-	key := strings.ToUpper(code)
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	return g.geoSiteLocked(code)
+}
+
+func (g *GeoSite) geoSiteLocked(code string) *Set {
+	key := strings.ToUpper(code)
 	if s, ok := g.cache[key]; ok {
 		return s
 	}
@@ -195,6 +205,31 @@ func (g *GeoSite) GeoSite(code string) *Set {
 	s := &Set{Domains: list}
 	g.cache[key] = s
 	return s
+}
+
+// Match 判断域名是否落在某个 geosite 分类里（geosite:<code> 的语义）。
+//
+// 这是给 dnsx 的 nameserver-policy 用的：那边只要一个布尔值，不需要展开成规则。
+// 分类的预编译形态会缓存，正则只编译一次；分类不存在（或没有 geosite.dat）返回 false，
+// 调用方据此跳过这条 policy，而不是把整条规则当"命中"。
+func (g *GeoSite) Match(code, host string) bool {
+	if g == nil || host == "" {
+		return false
+	}
+	key := strings.ToUpper(code)
+	g.mu.Lock()
+	m, ok := g.matchCache[key]
+	if !ok {
+		if s := g.geoSiteLocked(code); s != nil {
+			m = newSetMatcher(&Set{Domains: s.Domains})
+		}
+		if g.matchCache == nil {
+			g.matchCache = make(map[string]*setMatcher, 8)
+		}
+		g.matchCache[key] = m
+	}
+	g.mu.Unlock()
+	return m.match(&Ctx{Host: host})
 }
 
 // Codes 返回文件里出现的分类（调试用）。

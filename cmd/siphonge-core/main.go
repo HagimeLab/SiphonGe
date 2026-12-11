@@ -217,9 +217,21 @@ func main() {
 	// DNS 引擎：没配 dns: 时走 legacy（隧道问应用原本的 DNS + 直连兜底），配了就走配置上游。
 	// fake-ip 池仍留在 tun（反查在 handleTCP 热路径、flush API 也在那），这里只做真实解析。
 	dnsBridge := &router.TUNBridge{R: r}
+
+	// sniffer 段：写了就按配置，没写沿用 -tun-sniff（默认开）与内置端口。
+	// 用 atomic + 函数取值，热重载改了 sniffer 不用重建网卡。
+	sniffInit := sniffCfgFrom(cfg, *tunSniff)
+	var sniffCur atomic.Pointer[tun.SniffConfig]
+	sniffCur.Store(&sniffInit)
+	sniffFn := func() tun.SniffConfig { return *sniffCur.Load() }
+	if cfg.HasSniffer {
+		log.Printf("[sniffer] 已启用 sniffer: 段（enable=%v override-destination=%v TLS %d 端口 / HTTP %d 端口 / skip %d / force %d）",
+			sniffInit.Enable, sniffInit.OverrideDestination, len(sniffInit.TLSPorts), len(sniffInit.HTTPPorts),
+			len(sniffInit.SkipDomain), len(sniffInit.ForceDomain))
+	}
 	dnsDeps := dnsx.Deps{
 		Tunnel: func(ctx context.Context, dst netip.AddrPort) (dnsx.Session, func(), error) {
-			s, rel, err := dnsBridge.OpenUDP(ctx, netip.AddrPort{}, dst, "")
+			s, rel, err := dnsBridge.OpenUDP(ctx, netip.AddrPort{}, dst, "", false)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -236,28 +248,39 @@ func main() {
 			return nil
 		}
 	}
-	var dnsEngine *dnsx.Engine
+	// nameserver-policy 里的 geosite: 前缀：复用已加载的 geosite.dat，不另读一份。
+	// 没有 geosite.dat 时不注入，引擎会把这类 policy 当"跳过"处理并打日志。
+	if ps, ok := src.(*provider.Sources); ok {
+		if gs := ps.GeoSiteIndex(); gs != nil {
+			dnsDeps.GeoSiteMatch = gs.Match
+			log.Printf("[DNS] nameserver-policy 的 geosite: 已接上 geosite.dat")
+		}
+	}
+
+	// 外面套一层 dnsc.go 的 dnsReloader：`dns:` 段可以热重载，
+	// netx 钩子 / TUN :53 / API / fake-ip-filter 四处引用者共用同一个代理。
+	dnsEng := &dnsReloader{deps: dnsDeps, legacy: dnsx.Config{Nameservers: []string{"tunnel://"}, DirectFallback: true}}
 	if cfg.DNSOpts.Enabled() {
 		dc, warns := dnsx.FromConfig(cfg.DNSOpts, dnsDeps)
 		cfg.Stats.Warnings = append(cfg.Stats.Warnings, warns...)
-		dnsEngine = dnsx.New(dc, dnsDeps)
+		dnsEng.set(dnsx.New(dc, dnsDeps), cfg.DNSOpts.FakeIPFilter)
 		log.Printf("[DNS] 已启用 dns: 段（nameserver %d / fallback %d / policy %d / hosts %d）",
 			len(cfg.DNSOpts.Nameserver), len(cfg.DNSOpts.Fallback), len(cfg.DNSOpts.NameserverPolicy), len(cfg.DNSOpts.Hosts))
 	} else {
-		dnsEngine = dnsx.New(dnsx.Config{Nameservers: []string{"tunnel://"}, DirectFallback: true}, dnsDeps)
+		dnsEng.set(dnsx.New(dnsx.Config{Nameservers: []string{"tunnel://"}, DirectFallback: true}, dnsDeps), nil)
 		log.Printf("[DNS] 未配置 dns: 段，使用内置路径（隧道 → 直连兜底）")
 	}
 
 	// 直连流量（Direct 出站 + TUNBridge 反查）的域名解析交给 DNS 引擎：
 	// DoH/DoT/fallback-filter/nameserver-policy 对真实建连生效。
 	// 代理出站仍然传 host:port 给落地机解析（见 netx.Lookup 的注释）。
-	netx.SetLookup(dnsEngine.LookupIP)
+	netx.SetLookup(dnsEng.LookupIP)
 
 	tunCfg := tun.Config{
-		Engine: dnsEngine, FakeIPFilter: cfg.DNSOpts.FakeIPFilter,
+		Engine: dnsEng, FakeIPFilter: cfg.DNSOpts.FakeIPFilter, FakeIPFilterFn: dnsEng.FakeIPFilter,
 		Name: *tunName, MTU: *tunMTU, Addr: *tunAddr, DNS: *tunDNS,
 		IPv6: *tunV6, Timeout: 5 * time.Minute, Verbose: *tunVerbose,
-		MaxUDP: *tunMaxUDP, MaxUDPPer: *tunMaxUDPPer, MaxTCP: *tunMaxTCP, DNSBypass: *tunDNSBypass, FakeIP: *tunFakeIP, FakeIPRange: *tunFakeRange, Steal: *tunSteal, Sniff: *tunSniff, DNSHijackOff: !*tunDNSHijack,
+		MaxUDP: *tunMaxUDP, MaxUDPPer: *tunMaxUDPPer, MaxTCP: *tunMaxTCP, DNSBypass: *tunDNSBypass, FakeIP: *tunFakeIP, FakeIPRange: *tunFakeRange, Steal: *tunSteal, Sniffer: sniffInit, SnifferFn: sniffFn, DNSHijackOff: !*tunDNSHijack,
 	}
 	// TUN 网卡被系统删掉（睡眠唤醒/驱动重置）时，内核已经救不回来：
 	// 退出进程让守护进程重建，而不是留一个"路由指向不存在的隧道"的假分流在跑。
@@ -347,10 +370,19 @@ func main() {
 	if rm != nil {
 		as.SetRuleProviders(rm) // 暴露 /providers/rules 与手动刷新
 	}
+	// 热重载的共用侧路：DNS 引擎与 sniffer 策略都不在路由快照里，必须显式同步。
+	applySide := func(c *config.Config) {
+		dnsEng.Rebuild(c)
+		s := sniffCfgFrom(c, *tunSniff)
+		sniffCur.Store(&s)
+		log.Printf("[sniffer] 已同步（enable=%v override-destination=%v）", s.Enable, s.OverrideDestination)
+	}
 	// 面板或脚本调 PUT /configs 时，走同一条热重载路径（读盘 → 编译 → 原子切换）。
 	var wt *watcher
 	if *watch {
 		wt = newWatcher(*cfgPath, r)
+		// 内容变化的自动重载也要重建 DNS 引擎：dns: 段改上游/策略/policy 不该重启内核。
+		wt.onReload = applySide
 	}
 	as.SetReloader(func(p string, force bool) error {
 		if p == "" {
@@ -360,7 +392,10 @@ func main() {
 			}
 		}
 		if wt == nil {
-			_, err := r.ReloadFromFile(p, force)
+			c, err := r.ReloadFromFile(p, force)
+			if err == nil {
+				applySide(c) // 路由换了，dns/sniffer 一起换
+			}
 			return err
 		}
 		return wt.reload(p, force)
@@ -388,10 +423,12 @@ func main() {
 			if wt != nil {
 				p = wt.current()
 			}
-			if _, err := r.ReloadFromFile(p, false); err != nil {
+			c, err := r.ReloadFromFile(p, false)
+			if err != nil {
 				log.Printf("[%s] 刷新后重载失败，继续用旧配置: %v", why, err)
 				return
 			}
+			applySide(c) // 订阅刷新也顺手同步 dns: 段与 sniffer 策略
 			log.Printf("[%s] 已刷新并热重载（节点 %d，规则 %d）", why, len(r.Nodes())-2, r.Engine().Len())
 		}
 		if pm != nil {
@@ -406,7 +443,7 @@ func main() {
 	// 运行期由 tunCtl 管：-tun 决定启动时是否直接接管，PATCH /configs 可以随时起停。
 	tc := &tunCtl{cfg: tunCfg, r: r, tm: tm, statePath: *tunState}
 	as.SetTUN(tc)
-	as.SetDNS(dnsEngine)
+	as.SetDNS(dnsEng)
 	as.SetFakeIP(tc)
 	defer tc.Close()
 	if *tunOn {
