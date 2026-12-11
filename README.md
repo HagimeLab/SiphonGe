@@ -4604,6 +4604,17 @@ Retry 前后的 Initial 用不同 DCID（客户端按服务端给的 new DCID �
 
 **清理**：进程 kill、默认路由回到 `10.10.128.1`、无 `pv-tun` 适配器与 `198.18.*` 地址残留，`https://www.baidu.com` 返回 200。
 
+### 51.11 阶段关闭（2026-12-12）
+
+QUIC Initial SNI **跨 Datagram CRYPTO 重组**阶段完成。验收范围只覆盖：
+
+- 协议结构层：Frame Parser（PADDING / PING / ACK / ACK_ECN / CRYPTO）、Packet Iterator（Coalesced Initial、v1/v2 类型位、短头即停、不越界）、CRYPTO Reassembler（乱序、重叠、冲突、上下文上限、空闲/寿命回收）。
+- 构造样本层：单/双 Initial、Initial + 其它长头、首包无 ClientHello、首包/次包畸形、Length 超 Datagram、首包为短头、边界外多余数据。
+- 真实样本层：Chrome 158 在实机 TUN 数据路径上访问 `cloudflare-quic.com` 的拆包 ClientHello（§54）。
+
+**支持范围**：QUIC v1 / v2 的 Initial 包中 ClientHello 的 SNI 提取。**不覆盖**：Retry 包跟踪、连接迁移、0-RTT、Handshake 阶段重组、v2 真实数据面样本（v2 目前只有结构用例）、非 Initial 的 SNI。
+
+**明确不据此推断**：Chrome 158 这一条路径的命中，不等于所有浏览器 / CDN / 网络条件都可靠；`/connections` 的 NAT UDP `upload` 语义仍未定位（§51.10）。
 ## 52. TUN 适配器改名：pv-tun → siphonmi
 
 ### 52.1 改了什么
