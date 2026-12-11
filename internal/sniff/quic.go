@@ -17,8 +17,8 @@ import (
 //
 // 只处理 v1 / v2 的 Initial（长头 type=0/1）。0-RTT、Handshake 包没有可用的固定密钥，跳过。
 func HostQUIC(b []byte) (Result, bool) {
-	if h, ok := quicServerName(b); ok {
-		return Result{Host: h, Proto: "quic"}, true
+	if h, ver, ok := quicServerName(b); ok {
+		return Result{Host: h, Proto: "quic", QUICVersion: ver}, true
 	}
 	return Result{}, false
 }
@@ -138,9 +138,16 @@ func parseQUICInitial(b []byte) (*quicInitial, bool) {
 func (q *quicInitial) decrypt() ([]byte, bool) {
 	initialSecret := hkdfExtract(q.salt, q.dcid)
 	clientSecret := hkdfExpandLabel(initialSecret, "client in", 32)
-	key := hkdfExpandLabel(clientSecret, "quic key", 16)
-	iv := hkdfExpandLabel(clientSecret, "quic iv", 12)
-	hpKey := hkdfExpandLabel(clientSecret, "quic hp", 16)
+	// RFC 9369 §3.3.3：v2 只把 HKDF 标签加了 "quicv2" 前缀，salt 之外这是
+	// 唯一区别。用 v1 标签去解 v2 包会"解出"随机明文，AEAD 校验直接失败——
+	// 表现就是真实 v2 流量永远不命中。
+	keyLabel, ivLabel, hpLabel := "quic key", "quic iv", "quic hp"
+	if q.version == quicVersion2 {
+		keyLabel, ivLabel, hpLabel = "quicv2 key", "quicv2 iv", "quicv2 hp"
+	}
+	key := hkdfExpandLabel(clientSecret, keyLabel, 16)
+	iv := hkdfExpandLabel(clientSecret, ivLabel, 12)
+	hpKey := hkdfExpandLabel(clientSecret, hpLabel, 16)
 
 	hp, err := aes.NewCipher(hpKey)
 	if err != nil {

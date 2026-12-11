@@ -139,7 +139,7 @@ func (r *QUICReassembler) Sniff(key QUICConnKey, b []byte) (Result, bool) {
 				// 并行 DCID 的未完成上下文不能被连带删掉。
 				r.dropID(quicCtxOf(key, q))
 				if sni, ok := clientHelloServerName(body); ok {
-					return Result{Host: sni, Proto: "quic"}, true
+					return Result{Host: sni, Proto: "quic", QUICVersion: q.version}, true
 				}
 			}
 			if len(fr) > 0 {
@@ -199,7 +199,7 @@ func (r *QUICReassembler) Sniff(key QUICConnKey, b []byte) (Result, bool) {
 	if !ok {
 		return Result{}, false
 	}
-	return Result{Host: sni, Proto: "quic"}, true
+	return Result{Host: sni, Proto: "quic", QUICVersion: id.version, Reassembled: true}, true
 }
 
 // sweep 惰性回收过期上下文，最多每 quicReasmSweepEvery 跑一次：

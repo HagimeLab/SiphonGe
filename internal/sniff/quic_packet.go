@@ -2,7 +2,8 @@ package sniff
 
 import "encoding/binary"
 
-// quicServerName 遍历一个 UDP datagram 里的所有长头包，返回第一个可解出的 SNI。
+// quicServerName 遍历一个 UDP datagram 里的所有长头包，返回第一个可解出的 SNI
+// 及它的 QUIC 版本（0x00000001 / 0x6b3343cf）。
 //
 // 为什么需要遍历：QUIC 客户端会把 Initial + Handshake（甚至 0-RTT）coalesce 进
 // 同一个 datagram，而"首包不带 ClientHello、后续 Initial 带"是真实存在的形态
@@ -14,17 +15,17 @@ import "encoding/binary"
 //   - 短头包（首字节 0x80 位为 0）没有 Length 字段，长度不可推断，停止；
 //   - Retry / 版本协商包同样没有可用的 Length，停止；
 //   - 任何一次解析失败都不影响调用方继续转发 —— 本函数只返回"未命中"。
-func quicServerName(b []byte) (string, bool) {
+func quicServerName(b []byte) (string, uint32, bool) {
 	for off := 0; off < len(b); {
 		rest := b[off:]
 		if rest[0]&0x80 == 0 {
-			return "", false // 短头：没有通用长度，后面的内容无法定位
+			return "", 0, false // 短头：没有通用长度，后面的内容无法定位
 		}
 		if q, ok := parseQUICInitial(rest); ok {
 			if plain, ok := q.decrypt(); ok {
 				if hs, ok := cryptoTLSHandshake(plain); ok {
 					if sni, ok := clientHelloServerName(hs); ok {
-						return sni, true
+						return sni, q.version, true
 					}
 				}
 			}
@@ -35,11 +36,11 @@ func quicServerName(b []byte) (string, bool) {
 		// 能算出边界就跳过去，算不出就停 —— 不猜。
 		end, ok := quicPacketSpan(rest)
 		if !ok {
-			return "", false
+			return "", 0, false
 		}
 		off += end
 	}
-	return "", false
+	return "", 0, false
 }
 
 // quicPacketSpan 计算 b 开头那个长头包的结束偏移，用于跳过不需要解密的包。

@@ -126,17 +126,46 @@ func buildQUICInitialFrames(t *testing.T, dcid, frames []byte) []byte {
 // 把截断填成合法值（测试就成了假的）。
 func buildQUICInitialRaw(t *testing.T, dcid, payload []byte) []byte {
 	t.Helper()
+	return buildQUICInitialRawVer(t, quicVersion1, dcid, payload)
+}
 
-	initial := hkdfExtract(quicSaltV1, dcid)
+// buildQUICInitialRawVer 用指定版本造 Initial。
+// v2（RFC 9369）与 v1 的差别：initial salt 换成 quicSaltV2、Initial 的类型位
+// 从 0x00 挪到 0x01（首字节 0xC0 → 0xD0），HKDF 标签加 "quicv2" 前缀。
+func buildQUICInitialRawVer(t *testing.T, version uint32, dcid, payload []byte) []byte {
+	t.Helper()
+	return buildQUICInitialVer(t, version, dcid, payload, false)
+}
+
+// buildQUICInitialVer 的 legacyLabels 只给负向用例用：用 v1 的标签造 v2 包，
+// 必须解不出来（防止哪天又退回去而不自知）。
+func buildQUICInitialVer(t *testing.T, version uint32, dcid, payload []byte, legacyLabels bool) []byte {
+	t.Helper()
+
+	salt := quicSaltV1
+	firstByte := byte(0xC0) // 长头 + 固定位 + type=0(Initial) + pnLen=1
+	keyLabel, ivLabel, hpLabel := "quic key", "quic iv", "quic hp"
+	switch version {
+	case quicVersion1:
+	case quicVersion2:
+		salt, firstByte = quicSaltV2, 0xD0
+		if !legacyLabels {
+			keyLabel, ivLabel, hpLabel = "quicv2 key", "quicv2 iv", "quicv2 hp"
+		}
+	default:
+		t.Fatalf("不支持的版本 0x%08x", version)
+	}
+
+	initial := hkdfExtract(salt, dcid)
 	secret := hkdfExpandLabel(initial, "client in", 32)
-	key := hkdfExpandLabel(secret, "quic key", 16)
-	iv := hkdfExpandLabel(secret, "quic iv", 12)
-	hpKey := hkdfExpandLabel(secret, "quic hp", 16)
+	key := hkdfExpandLabel(secret, keyLabel, 16)
+	iv := hkdfExpandLabel(secret, ivLabel, 12)
+	hpKey := hkdfExpandLabel(secret, hpLabel, 16)
 
 	// 头部（pn 明文，稍后做头部保护）
 	pn := uint64(1)
-	hdr := []byte{0xC0} // 长头 + 固定位 + type=0(Initial) + pnLen=1
-	hdr = append(hdr, 0, 0, 0, 1)
+	hdr := []byte{firstByte}
+	hdr = append(hdr, byte(version>>24), byte(version>>16), byte(version>>8), byte(version))
 	hdr = append(hdr, byte(len(dcid)))
 	hdr = append(hdr, dcid...)
 	hdr = append(hdr, 0) // SCID 长度 0

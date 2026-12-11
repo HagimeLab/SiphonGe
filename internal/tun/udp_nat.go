@@ -20,6 +20,7 @@ package tun
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"net"
 	"net/netip"
 	"strconv"
@@ -466,8 +467,26 @@ func (s *natSess) sniffQUIC(dst netip.AddrPort, nt *natTarget, payload []byte, f
 	nt.host = r.Host
 	nt.byHost = fakeHost != "" || sn.Override("quic", r.Host)
 	if t.cfg.Verbose {
-		t.logf("[TUN] udp 嗅探 quic → %s", r.Host)
+		tag := quicVersionLabel(r.QUICVersion)
+		if r.Reassembled {
+			tag += "(reasm)"
+		}
+		t.logf("[TUN] udp 嗅探 quic %s → %s", tag, r.Host)
 	}
+}
+
+// quicVersionLabel 把 Initial 的版本号写成日志里能一眼看懂的短标签。
+// 只用于诊断：命中日志带版本是"确实解了 v2 包"的唯一直接证据。
+func quicVersionLabel(v uint32) string {
+	switch v {
+	case 0x00000001:
+		return "v1"
+	case 0x6b3343cf:
+		return "v2"
+	case 0:
+		return "v?"
+	}
+	return fmt.Sprintf("0x%08x", v)
 }
 
 func (s *natSess) run() {

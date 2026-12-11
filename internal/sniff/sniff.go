@@ -18,7 +18,16 @@ import (
 // Result 是一次成功嗅探的结果。
 type Result struct {
 	Host  string // 域名，不含端口
-	Proto string // "tls" / "http"
+	Proto string // "tls" / "http" / "quic"
+
+	// QUICVersion 仅在 Proto=="quic" 时有意义：实际读到并解密成功的
+	// Initial 的版本号（0x00000001 / 0x6b3343cf）。只用于诊断日志，
+	// 数据面决策不依赖它。
+	QUICVersion uint32
+
+	// Reassembled 表示 SNI 不是从单个 datagram 解出来的，而是跨 datagram
+	// 拼完 CRYPTO 流之后才拿到。只用于诊断。
+	Reassembled bool
 }
 
 // Host 尝试从首包还原域名；认不出就返回 ok=false，调用方按原计划（IP）走。
