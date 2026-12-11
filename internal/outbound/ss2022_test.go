@@ -654,3 +654,51 @@ func TestSS2022UDPRejectsWrongClientSession(t *testing.T) {
 		t.Fatalf("收包侧缓存没更新: %x", u.rSid)
 	}
 }
+
+// nullConn 只用于压测写路径：Write 直接丢弃，Read 阻塞到 Close。
+type nullConn struct{ closed chan struct{} }
+
+func (c *nullConn) Read(p []byte) (int, error)  { <-c.closed; return 0, io.EOF }
+func (c *nullConn) Write(p []byte) (int, error) { return len(p), nil }
+func (c *nullConn) Close() error {
+	select {
+	case <-c.closed:
+	default:
+		close(c.closed)
+	}
+	return nil
+}
+func (c *nullConn) LocalAddr() net.Addr              { return &net.TCPAddr{} }
+func (c *nullConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
+func (c *nullConn) SetDeadline(time.Time) error      { return nil }
+func (c *nullConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *nullConn) SetWriteDeadline(time.Time) error { return nil }
+
+// BenchmarkSS2022ConnWrite 测小包写的分配：缓冲复用后应做到 0 allocs/op。
+func BenchmarkSS2022ConnWrite(b *testing.B) {
+	psk := make([]byte, 16)
+	_, _ = io.ReadFull(rand.Reader, psk)
+	m, err := newSS2022("2022-blake3-aes-128-gcm", base64.StdEncoding.EncodeToString(psk))
+	if err != nil {
+		b.Fatal(err)
+	}
+	conn := &nullConn{closed: make(chan struct{})}
+	defer conn.Close()
+	c, _, err := newSS2022Conn(conn, m, "www.example.com:443")
+	if err != nil {
+		b.Fatal(err)
+	}
+	payload := make([]byte, 300)
+	// 先写一次把 salt / 首段缓冲这些一次性分配挪出计时区间，测到的是稳态。
+	if _, err := c.Write(payload); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.SetBytes(int64(len(payload)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := c.Write(payload); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

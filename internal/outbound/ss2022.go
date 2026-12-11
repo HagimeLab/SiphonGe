@@ -155,7 +155,9 @@ type ss2022Conn struct {
 	wAEAD  cipher.AEAD
 	wNonce []byte
 	wInit  bool
-	reqHex []byte // 本端 salt，用于校验响应
+	reqHex []byte  // 本端 salt，用于校验响应
+	wbuf   []byte  // 写侧复用缓冲（只在 wMu 内使用）
+	wLen   [2]byte // 分片长度前缀，挂字段上避免经接口 Seal 逃逸
 
 	rMu    sync.Mutex
 	rAEAD  cipher.AEAD
@@ -189,18 +191,20 @@ func (c *ss2022Conn) Write(p []byte) (int, error) {
 		total += room
 		p = p[room:]
 	}
-	var lenBuf [2]byte
 	// 一个分片的「加密长度 + 加密载荷」攒进同一块缓冲，一次 writeFull 发出：
-	// 少一半系统调用，也避免 Seal(nil) 逐次逃逸。
-	out := make([]byte, 0, 2+c.wAEAD.Overhead()*2+ss2022MaxChunk)
+	// 少一半系统调用，也避免 Seal(nil) 逐次逃逸。缓冲挂在 conn 上复用（wMu 保证串行），
+	// 容量按本次数据量算，小包（TLS 记录、HTTP 头）不再每次申请 16KB。
 	for len(p) > 0 {
 		n := len(p)
 		if n > ss2022MaxChunk {
 			n = ss2022MaxChunk
 		}
-		binary.BigEndian.PutUint16(lenBuf[:], uint16(n))
-		buf := out[:0]
-		buf = c.wAEAD.Seal(buf, c.wNonce, lenBuf[:], nil)
+		if need := 2 + c.wAEAD.Overhead()*2 + n; cap(c.wbuf) < need {
+			c.wbuf = make([]byte, 0, need)
+		}
+		binary.BigEndian.PutUint16(c.wLen[:], uint16(n))
+		buf := c.wbuf[:0]
+		buf = c.wAEAD.Seal(buf, c.wNonce, c.wLen[:], nil)
 		increment(c.wNonce)
 		buf = c.wAEAD.Seal(buf, c.wNonce, p[:n], nil)
 		increment(c.wNonce)
@@ -477,8 +481,9 @@ func (u *ss2022UDP) WriteTo(p []byte, addr string) error {
 
 	plain := make([]byte, 0, 16+1+8+2+pad+len(hdr)+len(p))
 	if u.m.udpX {
-		nonce := make([]byte, ss2022UDPNonce24)
-		if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		// 24 字节 nonce 前缀直接写进目标缓冲，Seal 往后接，省掉中间的 sealed 切片。
+		out := make([]byte, ss2022UDPNonce24, ss2022UDPNonce24+cap(plain)+u.udpAEAD.Overhead())
+		if _, err := io.ReadFull(rand.Reader, out); err != nil {
 			return err
 		}
 		plain = binary.BigEndian.AppendUint64(plain, sid)
@@ -489,10 +494,7 @@ func (u *ss2022UDP) WriteTo(p []byte, addr string) error {
 		plain = append(plain, make([]byte, pad)...)
 		plain = append(plain, hdr...)
 		plain = append(plain, p...)
-		sealed := u.udpAEAD.Seal(nil, nonce, plain, nil)
-		out := make([]byte, 0, len(nonce)+len(sealed))
-		out = append(out, nonce...)
-		out = append(out, sealed...)
+		out = u.udpAEAD.Seal(out, out[:ss2022UDPNonce24], plain, nil)
 		_, err = u.c.WriteToUDP(out, u.server)
 		return err
 	}
@@ -514,11 +516,10 @@ func (u *ss2022UDP) WriteTo(p []byte, addr string) error {
 	plain = append(plain, make([]byte, pad)...)
 	plain = append(plain, hdr...)
 	plain = append(plain, p...)
-	sealed := u.wAEAD.Seal(nil, nonce[:], plain, nil)
-
-	out := make([]byte, 0, len(head)+len(sealed))
-	out = append(out, head[:]...)
-	out = append(out, sealed...)
+	// 已加密的 16 字节头放进目标缓冲，密文直接接在它后面。
+	out := make([]byte, ss2022UDPHead16, ss2022UDPHead16+cap(plain)+u.wAEAD.Overhead())
+	copy(out, head[:])
+	out = u.wAEAD.Seal(out, nonce[:], plain, nil)
 	_, err = u.c.WriteToUDP(out, u.server)
 	return err
 }

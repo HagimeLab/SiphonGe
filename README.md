@@ -2488,3 +2488,28 @@ proxies:
   且内部收包缓冲是 65507 字节（IPv4 载荷上限），实际路径不会截断。
 - 超长 PSK 用 `sha256(psk)[:keyLen]` 折算而不是报错：参考实现的 `Key()` 就是这么做的，
   与 mihomo 行为一致，改成报错会把"面板里密码填长了"的用户挡在门外。
+
+### 22.7 写路径的分配再收一轮
+
+上一轮把「两次 Seal 两次 write」合成了一次，但缓冲本身还是每次 `Write` 现申请，
+容量按最大分片 16.4KB 预留。真实流量里 `Write` 绝大多数是几百字节（TLS ClientHello、
+HTTP 头、小 RPC 帧），等于每写一次丢一块 16KB。
+
+- **写侧缓冲挂到 conn 上复用**：`ss2022Conn.wbuf`，容量按本次数据量
+  `2 + Overhead*2 + min(len(p), ss2022MaxChunk)` 定，不够才扩容一次；缓冲只在 `wMu`
+  内使用，写侧本来就串行，不需要额外锁。
+- **分片长度前缀也挪成字段**（`wLen [2]byte`）：`Seal` 是接口方法，参数一律逃逸，
+  局部 `[2]byte` 每片都会变成一次 2 字节堆分配。
+- **UDP `WriteTo` 去掉中间切片**：原来 `Seal(nil, ...)` 出密文再 `make`+两次 `append`
+  拼前缀（每包 2 次分配）。现在先按「前缀 + 密文」长度建目标缓冲（chacha 的 24 字节
+  nonce 直接写进头部，AES 的 16 字节加密头直接 `copy`），再一次性 `Seal(out, ...)`。
+
+`BenchmarkSS2022ConnWrite`（300 字节写，预热一次后计时）：
+
+```text
+BenchmarkSS2022ConnWrite-16    5000    176.0 ns/op    1704 MB/s    0 B/op    0 allocs/op
+```
+
+改之前是每写一次 16.4KB 分配，这一步把稳态写路径压到零分配（属主在写侧串行，
+复用不存在数据竞争）。UDP 侧没有等价的离线基准（`WriteTo` 要真 `*net.UDPConn`），
+收益按分配次数算：每包从 3 次降到 2 次（`plain` + 输出缓冲）。
