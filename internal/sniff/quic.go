@@ -192,17 +192,21 @@ func (q *quicInitial) decrypt() ([]byte, bool) {
 	return plain, true
 }
 
-// cryptoTLSHandshake 从明文帧里取出 CRYPTO 数据，拼成完整的 TLS ClientHello 消息体。
+// cryptoChunk 是一段 CRYPTO 流数据（offset 来自 CRYPTO 帧头）。
+type cryptoChunk struct {
+	off  uint64
+	data []byte
+}
+
+// cryptoFrames 解析明文帧里的 CRYPTO 片段：一个包里可能有多段、offset 也可能非 0。
 //
 // 帧顺序不固定：客户端重传时 ACK 常排在 CRYPTO 前面，所以 ACK / ACK_ECN 必须按
 // 结构真解并跳过（见 quic_frame.go），不能像以前那样"遇到未知帧就放弃整包"。
-// CRYPTO 可能被拆成多段（按 offset），先收集再按 offset 排序拼接。
-func cryptoTLSHandshake(b []byte) ([]byte, bool) {
-	type chunk struct {
-		off uint64
-		b   []byte
-	}
-	var chunks []chunk
+//
+// 返回的片段不保证连续、有序，交给 assembleHandshake 拼。
+// 只有结构被破坏（位置不可信）才返回 ok=false；"本包没有 CRYPTO"是 (nil, true)。
+func cryptoFrames(b []byte) ([]cryptoChunk, bool) {
+	var chunks []cryptoChunk
 	for len(b) > 0 {
 		typ, n := quicVarint(b)
 		if n == 0 {
@@ -234,7 +238,7 @@ func cryptoTLSHandshake(b []byte) ([]byte, bool) {
 			if int(ln) > len(b) {
 				return nil, false
 			}
-			chunks = append(chunks, chunk{off: off, b: b[:ln]})
+			chunks = append(chunks, cryptoChunk{off: off, data: b[:ln]})
 			b = b[ln:]
 		default:
 			// 其它帧（STREAM / CONNECTION_CLOSE 等）在 Initial 里不该出现：
@@ -242,6 +246,16 @@ func cryptoTLSHandshake(b []byte) ([]byte, bool) {
 			b = nil
 		}
 	}
+	return chunks, true
+}
+
+// assembleHandshake 把 CRYPTO 片段按 offset 拼成 TLS ClientHello 消息体。
+//
+// offset 0 必须存在且连续：中间有空洞时不能把后面的数据当作 ClientHello 的开头，
+// 否则会把半截内容当成完整的握手消息（解出错误 SNI 比不嗅探更糟）。
+// 重叠部分保留已有的前缀（单包路径里同一 offset 只出现一次；跨包路径由
+// QUICReassembler 在插入前验证重叠内容一致）。
+func assembleHandshake(chunks []cryptoChunk) ([]byte, bool) {
 	if len(chunks) == 0 {
 		return nil, false
 	}
@@ -249,18 +263,16 @@ func cryptoTLSHandshake(b []byte) ([]byte, bool) {
 	var raw []byte
 	for _, c := range chunks {
 		if int(c.off) > len(raw) {
-			// 中间有空洞：只能拼到这儿，能解多少算多少
-			break
+			break // 空洞：只能拼到这儿
 		}
 		if int(c.off) < len(raw) {
-			// 重叠：保留已有的前缀，跳过重复部分
 			skip := len(raw) - int(c.off)
-			if skip >= len(c.b) {
+			if skip >= len(c.data) {
 				continue
 			}
-			c.b = c.b[skip:]
+			c.data = c.data[skip:]
 		}
-		raw = append(raw, c.b...)
+		raw = append(raw, c.data...)
 	}
 	// raw 是 TLS handshake：type(1) + length(3) + body。
 	if len(raw) < 4 || raw[0] != handshakeClientHello {
@@ -275,6 +287,15 @@ func cryptoTLSHandshake(b []byte) ([]byte, bool) {
 		return nil, false
 	}
 	return body, true
+}
+
+// cryptoTLSHandshake 从单个包的明文帧里取出完整的 ClientHello 消息体。
+func cryptoTLSHandshake(b []byte) ([]byte, bool) {
+	chunks, ok := cryptoFrames(b)
+	if !ok {
+		return nil, false
+	}
+	return assembleHandshake(chunks)
 }
 
 // quicVarint 解 QUIC 变长整数（RFC 9000 §16）。
