@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -197,6 +198,9 @@ func main() {
 		r.SetProviders(pm) // 之后每次热重载都会先注入 provider 节点
 	}
 
+	// 主端口（给系统代理、面板与日志用）：mixed-port 优先，其次 port，最后默认 7890。
+	// mihomo 里 port: 是"只接 HTTP"、socks-port: 是"只接 SOCKS5"、mixed-port: 两者都接，
+	// 三个可以同时存在；只写 port 的老配置因此不会再顺带接受 SOCKS5（与 mihomo 一致）。
 	port := cfg.MixedPort
 	if port == 0 {
 		port = cfg.Port
@@ -330,25 +334,73 @@ func main() {
 		return
 	}
 
-	listenOn := fmt.Sprintf("127.0.0.1:%d", port)
+	bindHost := "127.0.0.1"
 	if cfg.AllowLan {
 		// 只有显式 allow-lan 才可能监听 0.0.0.0，默认绝不把代理暴露到局域网
-		host := cfg.BindAddress
-		if host == "" || host == "*" {
-			host = "0.0.0.0"
+		bindHost = cfg.BindAddress
+		if bindHost == "" || bindHost == "*" {
+			bindHost = "0.0.0.0"
 		}
-		listenOn = net.JoinHostPort(host, fmt.Sprint(port))
 	}
-	ln, err := net.Listen("tcp", listenOn)
-	if err != nil {
-		log.Fatalf("监听 %s 失败: %v", listenOn, err)
+	// 入站鉴权：写了 authentication 就按它开；格式非法直接退出，
+	// 绝不静默退化成"任何人都能用的开放代理"。
+	authList := cfg.Authentication
+
+	startInbound := func(proto inbound.Proto, p int) *inbound.Mixed {
+		listenOn := net.JoinHostPort(bindHost, strconv.Itoa(p))
+		ln, err := net.Listen("tcp", listenOn)
+		if err != nil {
+			log.Fatalf("监听 %s（%s）失败: %v", listenOn, proto, err)
+		}
+		m := inbound.NewMixed(ln, r.Decide)
+		m.SetProto(proto)
+		if err := m.SetAuth(authList); err != nil {
+			log.Fatalf("入站 authentication 配置非法: %v", err)
+		}
+		go func() {
+			// Serve 只在 Accept 失败且不是"换端口"时返回，所以不用再判空。
+			log.Printf("%s 入站停止: %v", proto, m.Serve())
+		}()
+		if m.AuthEnabled() {
+			log.Printf("%s 入站已监听 %s（鉴权开启，用户 %v）", proto, listenOn, m.Users())
+		} else {
+			log.Printf("%s 入站已监听 %s", proto, listenOn)
+		}
+		return m
 	}
-	mx := inbound.NewMixed(ln, r.Decide)
-	go func() {
-		// Serve 只在 Accept 失败且不是"换端口"时返回，所以不用再判空。
-		log.Printf("入站停止: %v", mx.Serve())
-	}()
-	log.Printf("混合入站已监听 %s", listenOn)
+
+	var mx *inbound.Mixed
+	// 与 mihomo 同构：三个端口彼此独立，谁配了就起谁。
+	if cfg.MixedPort > 0 || *mixedPort != 0 {
+		p := cfg.MixedPort
+		if *mixedPort != 0 {
+			p = *mixedPort
+		}
+		mx = startInbound(inbound.ProtoMixed, p)
+	}
+	if cfg.Port > 0 {
+		proto := inbound.ProtoHTTP
+		if cfg.SocksPort <= 0 && cfg.MixedPort <= 0 && *mixedPort == 0 {
+			// 兼容旧配置：本项目的 port 历史上就是 mixed（同一口既接 HTTP 又接 SOCKS5）。
+			// 只写 port 的老配置不该因为对齐 mihomo 语义而突然丢掉 SOCKS5；
+			// 一旦用户显式写了 socks-port 或 mixed-port，port 就退回纯 HTTP。
+			proto = inbound.ProtoMixed
+			log.Printf("只配置了 port: %d，未配置 socks-port/mixed-port，按旧行为在该口同时接 HTTP 与 SOCKS5", cfg.Port)
+		}
+		m := startInbound(proto, cfg.Port)
+		if mx == nil {
+			mx = m
+		}
+	}
+	if cfg.SocksPort > 0 {
+		m := startInbound(inbound.ProtoSOCKS5, cfg.SocksPort)
+		if mx == nil {
+			mx = m
+		}
+	}
+	if mx == nil {
+		mx = startInbound(inbound.ProtoMixed, port)
+	}
 
 	addr := cfg.ExternalController
 	if addr == "" {

@@ -261,6 +261,10 @@ type Config struct {
 	Sniffer    SnifferConfig   `yaml:"-"`
 	HasSniffer bool            `yaml:"-"`
 
+	// Authentication 是入站的 "user:pass" 列表（mihomo 同名字段）。
+	// 非空时 SOCKS5 走 RFC 1929 用户名/密码，HTTP 走 Proxy-Authorization: Basic。
+	Authentication []string `yaml:"authentication"`
+
 	// 解析统计，用于诊断
 	Stats ParseStats `yaml:"-"`
 }

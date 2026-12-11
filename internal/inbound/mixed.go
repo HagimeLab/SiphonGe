@@ -42,6 +42,13 @@ type Mixed struct {
 	route   RouteFunc
 	timeout time.Duration
 
+	// proto 限制这个端口只接某一种协议（mihomo 的 port: / socks-port: 分离监听）。
+	// 默认 ProtoMixed：首字节 0x05 走 SOCKS5，其余走 HTTP。
+	proto Proto
+
+	// users 非空时开启入站鉴权：SOCKS5 走 RFC 1929，HTTP 走 Proxy-Authorization。
+	users map[string]string
+
 	// sem 是并发连接名额：在起协程之前扣，满了就不 Accept（backlog 顶住爆发）。
 	// 没有它的话，混合端口被打满时协程和 FD 会一路吃到底，最后连面板/出站都开不出来。
 	sem chan struct{}
@@ -190,7 +197,19 @@ func (m *Mixed) handle(c net.Conn) {
 	}
 
 	var up, down int64
-	if head[0] == 0x05 {
+	isSOCKS := head[0] == 0x05
+	switch m.proto {
+	case ProtoHTTP:
+		if isSOCKS {
+			// port: 是 HTTP 专用端口：收到 SOCKS5 首字节直接断开，不浪费一次握手往返。
+			return
+		}
+	case ProtoSOCKS5:
+		if !isSOCKS {
+			return
+		}
+	}
+	if isSOCKS {
 		up, down, _ = m.serveSOCKS5(c, br)
 	} else {
 		up, down, _ = m.serveHTTP(c, br)
@@ -256,8 +275,22 @@ func (m *Mixed) serveSOCKS5(c net.Conn, br *bufio.Reader) (int64, int64, error) 
 	if _, err := io.ReadFull(br, methods); err != nil {
 		return 0, 0, err
 	}
-	if _, err := c.Write([]byte{0x05, 0x00}); err != nil {
-		return 0, 0, err
+	// 开鉴权时只接受"用户名/密码"（0x02），不允许客户端退化成无鉴权（0x00）。
+	if len(m.users) > 0 {
+		if !hasMethod(methods, 0x02) {
+			_, _ = c.Write([]byte{0x05, 0xff}) // 0xff = 没有可接受的方法
+			return 0, 0, fmt.Errorf("socks5 客户端未提供用户名/密码鉴权方法")
+		}
+		if _, err := c.Write([]byte{0x05, 0x02}); err != nil {
+			return 0, 0, err
+		}
+		if err := m.checkSOCKS5User(br, c); err != nil {
+			return 0, 0, err
+		}
+	} else {
+		if _, err := c.Write([]byte{0x05, 0x00}); err != nil {
+			return 0, 0, err
+		}
 	}
 
 	req := make([]byte, 4)
@@ -337,6 +370,16 @@ func (m *Mixed) serveHTTP(c net.Conn, br *bufio.Reader) (int64, int64, error) {
 	req, err := http.ReadRequest(br)
 	if err != nil {
 		return 0, 0, err
+	}
+	if len(m.users) > 0 && !m.checkHTTPAuth(req) {
+		// 407 让客户端带 Proxy-Authorization 重试；不带 body 太大，只给小提示。
+		body := "proxy authentication required\n"
+		head := "HTTP/1.1 407 Proxy Authentication Required\r\n" +
+			"Proxy-Authenticate: Basic realm=\"SiphonGe\"\r\n" +
+			"Content-Length: " + strconv.Itoa(len(body)) + "\r\n" +
+			"Connection: close\r\n\r\n"
+		_, _ = c.Write([]byte(head + body))
+		return 0, 0, fmt.Errorf("http 鉴权失败")
 	}
 
 	if req.Method == http.MethodConnect {

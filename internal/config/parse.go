@@ -34,6 +34,11 @@ func Parse(b []byte) (*Config, error) {
 		Secret             string `yaml:"secret"`
 		IPv6               bool   `yaml:"ipv6"`
 
+		// authentication 是入站的 "user:pass" 列表（mihomo 同名字段）。
+		// 支持 SOCKS5 用户名/密码（RFC 1929）与 HTTP Basic（Proxy-Authorization）。
+		// 用 []any 收：YAML 里写 `- alice:`（没引号、密码为空）会被解析成 map，不能因此整份配置失败。
+		Authentication []any `yaml:"authentication"`
+
 		Proxies        []map[string]any `yaml:"proxies"`
 		ProxyGroups    []map[string]any `yaml:"proxy-groups"`
 		Rules          []any            `yaml:"rules"`
@@ -64,6 +69,9 @@ func Parse(b []byte) (*Config, error) {
 		DNS:                raw.DNS,
 		SnifferRaw:         raw.Sniffer,
 	}
+	// authentication: "user:pass"；格式不对的项只记告警并跳过（不拖垮整份配置），
+	// 但只要有格式错误就说明用户在配鉴权、别静默变成"无鉴权开放代理"，所以整体置空由调用方决定是否放行。
+	c.Authentication = parseAuthentication(raw.Authentication, &c.Stats)
 	c.DNSOpts = parseDNSConfig(c.DNS, &c.Stats)
 	if len(raw.Sniffer) > 0 {
 		c.Sniffer = parseSniffer(raw.Sniffer, &c.Stats)

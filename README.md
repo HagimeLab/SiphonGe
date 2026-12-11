@@ -3616,3 +3616,49 @@ WireGuard 选择"退回未启动"而不是"重开 bind"：换网后 `server` 是
 体积：core 18,183,680 → **18,192,384**；android-arm64 18,284,838 → **18,350,374**。
 
 收尾：进程 0 / 适配器 0 / `0.0.0.0/1` 路由 0 / 系统代理 `ProxyEnable=0`。
+## 38. 入站三端口分离 + `authentication` 鉴权（2026-12-11）
+
+对齐 Gemini 挑刺清单里"撞上概率 × 修复成本"最高的一项。此前有三个真差距：`socks-port` 解析了却没人监听（`main.go` 只用 `MixedPort → Port → 7890` 起一个口）、`authentication` 根本没解析、`port` 一个口同时吞 HTTP 与 SOCKS5（mihomo 里 `port` 只接 HTTP）。
+
+**三个独立监听**
+
+`port` / `socks-port` / `mixed-port` 谁配了就起谁，各自一个 `net.Listen` + 一个 `inbound.Mixed`，用 `Proto` 枚举（`mixed` / `http` / `socks5`）闸住协议：
+
+| Proto | 行为 |
+| --- | --- |
+| `ProtoMixed` | 首字节 `0x05` → SOCKS5，否则 → HTTP（老行为） |
+| `ProtoHTTP` | 首字节是 `0x05` 直接关连接，只认 HTTP 请求行 |
+| `ProtoSOCKS5` | 首字节不是 `0x05` 直接关连接，只认 SOCKS5 握手 |
+
+**兼容旧配置**：只写了 `port:`、没写 `socks-port` / `mixed-port` 时，`port` 仍按旧的 mixed 语义（同一口 HTTP + SOCKS5），并打一行日志说明；一旦显式写了 `socks-port` 或 `mixed-port`，`port` 就退回纯 HTTP。这样对齐 mihomo 不会让老配置突然丢掉 SOCKS5。
+
+**`authentication: ["user:pass", ...]`**
+
+- SOCKS5：RFC 1929 子协商。客户端没提供 `0x02` 方法 → 回 `{0x05,0xff}` 并断开；提供则选 `0x02`、读 `VER ULEN UNAME PLEN PASSWD` 校验。读取走 `bufio.Reader` 而不是裸 `Read`，避免把后续 SOCKS5 请求的头几个字节吞进缓冲丢掉。
+- HTTP：`Proxy-Authorization: Basic base64(user:pass)`。失败回 `407` + `Proxy-Authenticate: Basic realm="SiphonGe"`。
+- 凭据比对用常量时间比较，防时序侧信道。
+- 解析层用 `[]any` 收（YAML 里 `- alice:` 没加引号会被解析成 map，不能因此让整份配置失败），逐项归一成 `user:pass`；用户名空或没冒号只记告警跳过，同一用户名后者覆盖前者。
+- **启动闸**：`SetAuth` 只要有一条非法就 `log.Fatalf`，绝不静默退化成"任何人都能连的开放代理"。日志只打用户名列表，不打密码。
+- 鉴权与端口都只在**启动时**生效：`PUT /configs` 热重载不重建监听器，改了要重启内核（与 mihomo 一致）。
+
+**验证**（Windows 实机，`port: 17971` / `socks-port: 17972` / `mixed-port: 17973`，凭据 `fan:secret`，`MATCH,DIRECT` 打到本地 18090）
+
+| # | 场景 | 期望 | 实测 |
+| --- | --- | --- | --- |
+| 1 | HTTP 专口无凭据 | 407 | 407 |
+| 2 | HTTP 专口带凭据 | 200 | 200 + 正文 |
+| 3 | SOCKS5 专口带凭据 | 200 | 200 + 正文 |
+| 4 | SOCKS5 专口错密码 | 失败 | curl exit 97 |
+| 5 | 把 HTTP 专口当 SOCKS5 用 | 失败 | curl exit 97 |
+| 6 | mixed 口 HTTP 带凭据 | 200 | 200 |
+| 7 | mixed 口 SOCKS5 带凭据 | 200 | 200 |
+| 8 | mixed 口 HTTP 无凭据 | 407 | 407 |
+| 9 | mixed 口 SOCKS5 无凭据 | 失败 | curl exit 97 |
+| 10 | 旧配置只写 `port: 17974`，走 SOCKS5 | 200（兼容） | 200 |
+| 11 | 同上，走 HTTP | 200 | 200 |
+
+单测：`internal/inbound` 6 个（SOCKS5 收/拒、无 `0x02` 时回 `0xff`、HTTP 407 后通过、HTTP 专口拒 SOCKS5、SOCKS5 专口拒 HTTP、`ParseAuth` 非法即错）+ `internal/config` 3 个（正常解析含空密码与非法项告警、重复用户后者覆盖、未配置为空）全 PASS。
+
+19 包 `go test` 全绿。体积：core 18,192,384 → **18,205,184**；android-arm64 18,350,374 → **18,415,910**。
+
+收尾：进程 0 / 适配器 0 / 系统代理 `ProxyEnable=0`。
