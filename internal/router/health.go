@@ -433,7 +433,7 @@ func (s *Snapshot) leaseOf(name string) (outbound.Outbound, func()) {
 		s.refs.Add(-1)
 		return nil, func() {}
 	}
-	return s.resolve(name, 0), func() { s.Release() }
+	return s.resolve(name, 0, ""), func() { s.Release() }
 }
 
 // applyHealth 把探测结果落成分组选择。每组只看自己规格下的那份统计。

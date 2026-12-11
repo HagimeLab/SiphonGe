@@ -15,11 +15,11 @@ type Proxy struct {
 	Username string // socks5 / http 出站的用户名（链式代理常用）
 
 	// 传输层
-	Network   string // tcp | ws | grpc | h2
-	TLS       bool
-	SNI       string
-	Flow      string
-	Fingerprint string // client-fingerprint
+	Network        string // tcp | ws | grpc | h2
+	TLS            bool
+	SNI            string
+	Flow           string
+	Fingerprint    string // client-fingerprint
 	SkipCertVerify bool
 	// ALPN 是节点级 ALPN（tls / ws / grpc / h2 用）。xhttp 的 ALPN 归 XHTTP.ALPN，
 	// 因为 XHTTP 要按 ALPN 决定 HTTP 版本甚至是否走 QUIC，必须和传输参数放一起。
@@ -80,9 +80,9 @@ type WSOpts struct {
 
 // TUICOpts 是 tuic v5 专属参数。
 type TUICOpts struct {
-	UDPRelayMode          string   // quic（每包一条单向流）| native（数据报，默认）
-	HeartbeatInterval     int      // 毫秒
-	MaxUDPRelayPacketSize int      // 超过就分片；实现里会再按 QUIC MTU 收口
+	UDPRelayMode          string // quic（每包一条单向流）| native（数据报，默认）
+	HeartbeatInterval     int    // 毫秒
+	MaxUDPRelayPacketSize int    // 超过就分片；实现里会再按 QUIC MTU 收口
 	DisableSNI            bool
 	ALPN                  []string // 默认 h3
 	ReduceRTT             bool     // QUIC 0-RTT 拨号（mihomo 的 reduce-rtt）
@@ -179,6 +179,12 @@ type ProxyGroup struct {
 	Filter              string   // 正则：成员名必须匹配
 	ExcludeFilter       string   // 正则：成员名命中则剔除
 	ExcludeType         string   // 按协议类型剔除，如 "ss|http"，用 | 分隔，大小写不敏感
+
+	// Strategy 只对 load-balance 有意义：
+	//	""（默认）/ round-robin        轮询
+	//	consistent-hashing           按目标 host 一致性哈希，同一域名固定落到同一节点
+	//	sticky-sessions              同 consistent-hashing（本实现按目标 host 作 key）
+	Strategy string
 }
 
 type RuleProvider struct {
@@ -244,9 +250,9 @@ type Config struct {
 	Secret             string `yaml:"secret"`
 	IPv6               bool   `yaml:"ipv6"`
 
-	Proxies     []Proxy                  `yaml:"proxies"`
-	ProxyGroups []ProxyGroup             `yaml:"proxy-groups"`
-	Rules       []string                 `yaml:"rules"`
+	Proxies     []Proxy      `yaml:"proxies"`
+	ProxyGroups []ProxyGroup `yaml:"proxy-groups"`
+	Rules       []string     `yaml:"rules"`
 
 	RuleProviders  map[string]RuleProvider  `yaml:"rule-providers"`
 	ProxyProviders map[string]ProxyProvider `yaml:"proxy-providers"`
@@ -257,9 +263,9 @@ type Config struct {
 
 	// Sniffer 是 sniffer: 段的强类型视图。HasSniffer 区分"没写"与"写了但字段全默认"：
 	// 没写时 TUN 侧沿用 -tun-sniff 开关，写了就按配置来。
-	SnifferRaw map[string]any  `yaml:"sniffer"`
-	Sniffer    SnifferConfig   `yaml:"-"`
-	HasSniffer bool            `yaml:"-"`
+	SnifferRaw map[string]any `yaml:"sniffer"`
+	Sniffer    SnifferConfig  `yaml:"-"`
+	HasSniffer bool           `yaml:"-"`
 
 	// Authentication 是入站的 "user:pass" 列表（mihomo 同名字段）。
 	// 非空时 SOCKS5 走 RFC 1929 用户名/密码，HTTP 走 Proxy-Authorization: Basic。

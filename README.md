@@ -3788,3 +3788,68 @@ Windows 实机（两个假 DNS 上游：默认 `1.1.1.1`、policy `2.2.2.2`；ru
 顺带发现（未改）：`PUT /providers/rules/{name}` 刷新成功后会尝试重载整份配置，测试配置里没有节点时被"新配置不含任何节点，拒绝替换"挡下（400）——行为本身是既有保护，但这条接口"刷新成功 / 重载失败"的混合结果值得后续拆开。
 
 体积：core 18,213,888 → **18,225,664**（+11.8 KB）；android-arm64 18,415,910（重建后逐字节同尺寸）。
+
+## 41. 补差距（四）：`load-balance` 的一致性哈希（2026-12-11）
+
+`load-balance` 以前只有轮询：同一域名每次请求换节点，会话、缓存、风控全部打散。现在按 mihomo 的 `strategy` 字段支持三档。
+
+**配置**
+
+```yaml
+proxy-groups:
+  - name: LB
+    type: load-balance
+    strategy: consistent-hashing   # 或 sticky-sessions；不写 = round-robin
+    proxies: [P1, P2, P3]
+```
+
+`config.ProxyGroup` 加 `Strategy`（小写归一），`parse.go` 读 `strategy`。
+
+**选路**
+
+`Group.Pick()` 拆成 `Pick() = PickKey("")` 与 `PickKey(key)`：
+
+| strategy | 行为 |
+| --- | --- |
+| `""` / `round-robin` | 轮询（原行为，`rr` 自增取模） |
+| `consistent-hashing` | 按目标 host 在哈希环上取顺时针第一个成员 |
+| `sticky-sessions` | 同 `consistent-hashing`（本实现用目标 host 作 key） |
+
+一致性由 `lbRing`（ketama 风格）提供：每个成员 64 个虚拟节点，FNV-1a 32 位哈希，环按成员列表缓存（指纹变才重建）。用环而不是 `hash(key)%len`，是为了成员增减时只重映射相邻一段。
+
+key 为空（不按目标分流、或没有 host）时退回轮询——否则所有空 key 会全压到环上的同一个节点。
+
+**把目标 host 送到选路处**
+
+`Snapshot.resolve` / `resolveChain` 增加 `key` 参数，`decideOn` 用 `rule.Ctx.Host` 传入；`ResolveLease` / 健康检查 / dialer-proxy 的下一跳解析没有目标语义，传 `""`（保持原行为）。`Group` 构造时从配置带上 `Strategy`，热重载后策略跟着配置走。
+
+**验证**
+
+单测（`internal/router/loadbalance_test.go`，8 个）：
+
+| 用例 | 断言 |
+| --- | --- |
+| `...IsSticky` | 同一域名 100 次全落同一节点 |
+| `...Spreads` | 1000 个域名各节点至少 150 个 |
+| `...RemapsFewOnMemberChange` | 4 → 5 个成员，迁移比例 < 40% 且 > 0 |
+| `...SingleMember` | 单成员恒返回它 |
+| `...EmptyKeyFallsBackToRoundRobin` | 空 key 6 次覆盖全部 3 个成员 |
+| `...RoundRobinIgnoresKey` | 默认策略严格 A,B,A,B |
+| `...PinWins` | 手动钉住后不受哈希影响 |
+| `...RingRebuildsOnAliveChange` | 存活列表摘掉 C 后 200 个域名里 C 出现 0 次 |
+
+`TestParseGroupStrategy`（config）：`strategy: consistent-hashing` 读入、不写为空。
+
+Windows 实机（两个假 HTTP 代理分别回 `via-18081` / `via-18082`，`MATCH,LB`）：
+
+| 配置 | 请求 | 落点 |
+| --- | --- | --- |
+| `strategy: consistent-hashing` | `a.example.com` × 8 | 8 次全在 `P2`（18082） |
+| 同上 | `b/c/d/e.example.com` 各 × 3 | `b,e → P1`；`c,d → P2`（同域名 3 次稳定） |
+| 不写 strategy（轮询） | `a.example.com` × 4 | `P1` 2 次 + `P2` 2 次（交替） |
+
+对照最能说明问题：同一域名在轮询下 2+2 交替，在一致性哈希下 8 次全落同一节点。
+
+**差异说明**：mihomo 的 `sticky-sessions` 用源 IP/端口 + 目标 IP/端口做 key 并保持一段 TTL；本项目按目标 host 落环，没有独立 TTL（环本身就是持久的）。对"同一站点的会话别乱跳"这个实际目的等价，但不是逐字节兼容。
+
+体积：core 18,225,664 → **18231296**；android-arm64 18,415,910 → **18415910**。

@@ -108,7 +108,7 @@ func TestRelayChainsTwoHops(t *testing.T) {
 		t.Fatalf("不该有告警: %v", c.Stats.Warnings)
 	}
 
-	ob := s.resolve("R", 0)
+	ob := s.resolve("R", 0, "")
 	if ob.Kind() != "relay" {
 		t.Fatalf("relay 组解析出的不是链，而是 %T/%s", ob, ob.Kind())
 	}
@@ -167,7 +167,7 @@ func TestRelayAsDialerProxyHop(t *testing.T) {
 func TestRelayRejectsUDP(t *testing.T) {
 	h1, h2 := startRelayHop(t), startRelayHop(t)
 	s := testSnapshot(t, relayConfig(h1, h2))
-	ob := s.resolve("R", 0)
+	ob := s.resolve("R", 0, "")
 	if _, err := ob.Dial(context.Background(), "udp", "8.8.8.8:53"); err == nil {
 		t.Fatal("relay 的 UDP 应该直接报错，不能静默放行")
 	} else if !strings.Contains(err.Error(), "只接受 tcp") {
@@ -211,7 +211,7 @@ func TestRelayBadMembersDegrade(t *testing.T) {
 			if !strings.Contains(ob.Reason(), tc.want) {
 				t.Fatalf("原因应含 %q，得到 %q", tc.want, ob.Reason())
 			}
-			if _, err := s.resolve("R", 0).Dial(context.Background(), "tcp", "x:1"); err == nil {
+			if _, err := s.resolve("R", 0, "").Dial(context.Background(), "tcp", "x:1"); err == nil {
 				t.Fatal("降级后拨号必须报错")
 			}
 		})

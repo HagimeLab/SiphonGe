@@ -14,9 +14,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
-	"runtime"
 	"sync/atomic"
 
 	"github.com/HagimeLab/SiphonGe/internal/config"
@@ -33,13 +33,17 @@ import (
 //   - auto 健康检查选出来的成员（url-test 取最低延迟、fallback 取第一个活的）
 //   - alive/轮询  load-balance 专用
 type Group struct {
-	Name     string
-	Type     string
-	Members  []string
+	Name      string
+	Type      string
+	Members   []string
 	URL       string
 	Interval  int // 秒
 	Timeout   int // 毫秒
 	Tolerance int // 毫秒
+
+	// Strategy 只对 load-balance 有意义：""/"round-robin" 轮询、
+	// "consistent-hashing" / "sticky-sessions" 按目标 host 落环。
+	Strategy string
 
 	// probeKey 是分组专用探测规格的键（"" 表示默认规格，统计走全局 stats）。
 	probeKey string
@@ -48,10 +52,15 @@ type Group struct {
 	auto  atomic.Value // string：健康检查结果
 	alive atomic.Value // []string：存活成员（按 Members 顺序）
 	rr    atomic.Uint32
+	// ring 是一致性哈希环（*lbRing），成员变化时整体替换。
+	ring atomic.Value
 }
 
-// Pick 返回当前要用的成员名。
-func (g *Group) Pick() string {
+// Pick 返回当前要用的成员名（不带目标信息，load-balance 走轮询或空 key）。
+func (g *Group) Pick() string { return g.PickKey("") }
+
+// PickKey 按目标 host 选成员。一致性哈希类策略靠这个 key 把同一域名钉在同一节点上。
+func (g *Group) PickKey(key string) string {
 	if len(g.Members) == 0 {
 		return "DIRECT"
 	}
@@ -69,14 +78,47 @@ func (g *Group) Pick() string {
 			}
 		}
 	case "load-balance":
+		list := g.Members
 		if v := g.alive.Load(); v != nil {
-			if list, ok := v.([]string); ok && len(list) > 0 {
-				i := g.rr.Add(1) - 1
-				return list[int(i)%len(list)]
+			if l, ok := v.([]string); ok && len(l) > 0 {
+				list = l
 			}
 		}
+		if g.hashStrategy() {
+			if len(list) == 1 {
+				return list[0]
+			}
+			// 一致性哈希：key 为空时退回轮询，避免所有空 key 全压到同一个节点。
+			if key != "" {
+				return g.pickHash(list, key)
+			}
+		}
+		i := g.rr.Add(1) - 1
+		return list[int(i)%len(list)]
 	}
 	return g.Members[0]
+}
+
+func (g *Group) hashStrategy() bool {
+	switch strings.ToLower(g.Strategy) {
+	case "consistent-hashing", "sticky-sessions":
+		return true
+	}
+	return false
+}
+
+// pickHash 在一致性哈希环上找 key 顺时针方向的第一个成员。
+//
+// 环按成员列表缓存：成员不变就复用，变了整环重建（成员只有几十个，
+// 每个 64 个虚拟节点，重建是一次排序，不发生在热路径上）。
+func (g *Group) pickHash(list []string, key string) string {
+	fp := strings.Join(list, "\x00")
+	r, _ := g.ring.Load().(*lbRing)
+	if r == nil || r.fp != fp {
+		r = newLBRing(list, fp)
+		g.ring.Store(r)
+	}
+	return r.pick(key)
 }
 
 func (g *Group) Current() string { return g.Pick() }
@@ -94,9 +136,9 @@ func (g *Group) set(name string) { g.cur.Store(name) }
 
 // 健康检查写入用的三个 setter。它们不碰 cur：用户钉住的优先级高于自动选择，
 // 只有"重新跟随自动选择"（clearPin）才会清掉 cur。
-func (g *Group) setAuto(name string)         { g.auto.Store(name) }
-func (g *Group) setAlive(list []string)      { g.alive.Store(list) }
-func (g *Group) clearPin()                   { g.cur.Store("") }
+func (g *Group) setAuto(name string)    { g.auto.Store(name) }
+func (g *Group) setAlive(list []string) { g.alive.Store(list) }
+func (g *Group) clearPin()              { g.cur.Store("") }
 
 // Snapshot 是一份配置编译出来的不可变运行时视图。
 // 字段只读；可变的只有引用计数与退休标记。
@@ -129,7 +171,7 @@ type Snapshot struct {
 	// inherited 记录本快照从上一代继承来的出站（出站 → 上一代快照）。
 	// 构建完却没能上膛时靠它把所有权还回去，否则上一代永远不关这些会话。
 	inherited map[outbound.Outbound]*Snapshot
-	promoted atomic.Bool // 冷启动后第一轮里是否已经有过"首个探活节点即上位"
+	promoted  atomic.Bool // 冷启动后第一轮里是否已经有过"首个探活节点即上位"
 
 	// 指向 Router 的退休计数，用来观察"重载后旧快照是否迟迟没释放"。
 	reg *retiredReg
@@ -217,7 +259,7 @@ func (s *Snapshot) retire() {
 	}
 }
 
-func (s *Snapshot) resolve(name string, depth int) outbound.Outbound {
+func (s *Snapshot) resolve(name string, depth int, key string) outbound.Outbound {
 	if depth > 32 {
 		return s.nodes["DIRECT"]
 	}
@@ -235,7 +277,7 @@ func (s *Snapshot) resolve(name string, depth int) outbound.Outbound {
 			}
 			return s.nodes["DIRECT"]
 		}
-		return s.resolve(g.Pick(), depth+1)
+		return s.resolve(g.PickKey(key), depth+1, key)
 	}
 	if ob, ok := s.nodes[name]; ok {
 		return ob
@@ -246,7 +288,7 @@ func (s *Snapshot) resolve(name string, depth int) outbound.Outbound {
 // resolveChain 同 resolve，另外把经过的分组名和最终节点名按顺序收进 chain（最外层 → 最终节点）。
 //
 // 只给连接追踪与排障用；热路径不需要链路时走 resolve，省掉这几次 append。
-func (s *Snapshot) resolveChain(name string, depth int, chain []string) (outbound.Outbound, []string) {
+func (s *Snapshot) resolveChain(name string, depth int, chain []string, key string) (outbound.Outbound, []string) {
 	if depth > 32 {
 		return s.nodes["DIRECT"], append(chain, "DIRECT")
 	}
@@ -261,7 +303,7 @@ func (s *Snapshot) resolveChain(name string, depth int, chain []string) (outboun
 			}
 			return s.nodes["DIRECT"], append(chain, "DIRECT")
 		}
-		return s.resolveChain(g.Pick(), depth+1, append(chain, name))
+		return s.resolveChain(g.PickKey(key), depth+1, append(chain, name), key)
 	}
 	if ob, ok := s.nodes[name]; ok {
 		return ob, append(chain, name)
@@ -291,12 +333,13 @@ func (s *Snapshot) fallbackName() string {
 	}
 	return "DIRECT"
 }
+
 // Router 是运行时路由器：持有当前快照，并负责重载与选择状态。
 type Router struct {
 	cur atomic.Pointer[Snapshot]
 
-	mode      atomic.Value // string: rule | global | direct
-	modePin   atomic.Bool  // 用户通过 API 显式改过模式后，重载不再覆盖
+	mode    atomic.Value // string: rule | global | direct
+	modePin atomic.Bool  // 用户通过 API 显式改过模式后，重载不再覆盖
 
 	selMu sync.Mutex
 	sel   map[string]string // 分组名 → 成员名，跨重载保留
@@ -312,13 +355,13 @@ type Router struct {
 	// src 提供 GEOSITE / RULE-SET 的集合数据（geosite.dat + rule-providers）。
 	src rule.Sources
 
-	ret     *retiredReg
-	stats   sync.Map // 节点名 → *nodeStat，跨重载保留（节点名是最稳定的键）
+	ret   *retiredReg
+	stats sync.Map // 节点名 → *nodeStat，跨重载保留（节点名是最稳定的键）
 	// specStats：分组专用探测规格（自己配了 url / timeout）的结果，键是 "规格\x00节点名"。
 	// 和 stats 分开，是为了"某组测自己的 URL，不把别的组的排序带歪"。
 	specStats sync.Map
-	healthOn atomic.Bool
-	applyMu sync.Mutex // 串行化 applyHealth：探测中途就提选择，和轮末那次不能并发改组状态
+	healthOn  atomic.Bool
+	applyMu   sync.Mutex // 串行化 applyHealth：探测中途就提选择，和轮末那次不能并发改组状态
 
 	direct *outbound.Direct
 	reject *outbound.Reject
@@ -407,6 +450,7 @@ func (r *Router) build(c *config.Config, eng *rule.Engine) (*Snapshot, error) {
 			Interval:  g.Interval,
 			Timeout:   g.Timeout,
 			Tolerance: g.Tolerance,
+			Strategy:  g.Strategy,
 		}
 		// 探测规格在编译期定死（url / timeout 不支持运行期热改），
 		// 空串表示用默认规格、统计走全局那份。
@@ -523,7 +567,8 @@ func reuseTarget(prev *Snapshot, p config.Proxy, fp string) (outbound.Outbound, 
 	return nil, false
 }
 
-func normalizeMode(m string) string {	switch m {
+func normalizeMode(m string) string {
+	switch m {
 	case "global", "direct", "rule":
 		return m
 	default:
@@ -584,6 +629,7 @@ func (r *Router) DecideIdx(c *rule.Ctx) (*outbound.Lease, int, *track.Decision) 
 	ob, idx, d := r.decideOn(s, c)
 	return outbound.NewLease(ob, s), idx, d
 }
+
 // NeedsIPBefore 返回到 idx 这条规则为止，前面是否存在依赖 DstIP 的规则。
 // 结果基于快照，不会因为热重载而错位。
 func (r *Router) NeedsIPBefore(idx int) bool {
@@ -610,17 +656,17 @@ func (r *Router) decideOn(s *Snapshot, c *rule.Ctx) (outbound.Outbound, int, *tr
 		// 有显式 GLOBAL 组就听它；否则走主选择器（名字含"选择"的 selector），
 		// 而不是 order[0]（通常是 url-test，可能自动挑到不可用节点）。
 		if g, ok := s.groups["GLOBAL"]; ok {
-			ob, chain := s.resolveChain(g.Pick(), 0, []string{"GLOBAL"})
+			ob, chain := s.resolveChain(g.PickKey(c.Host), 0, []string{"GLOBAL"}, c.Host)
 			return ob, -1, s.decisionOf("GLOBAL", chain)
 		}
 		name := s.fallbackName()
-		ob, chain := s.resolveChain(name, 0, nil)
+		ob, chain := s.resolveChain(name, 0, nil, c.Host)
 		return ob, -1, s.decisionOf("GLOBAL", chain)
 	}
 
 	if s.engine != nil {
 		if res := s.engine.Match(c); res.Matched {
-			ob, chain := s.resolveChain(res.Target, 0, nil)
+			ob, chain := s.resolveChain(res.Target, 0, nil, c.Host)
 			d := s.decisionOf(res.Target, chain)
 			// Rule/RulePayload 直接用编译期就有的类型与载荷，不再回解析原始行。
 			d.Rule = string(res.Kind)
@@ -629,7 +675,7 @@ func (r *Router) decideOn(s *Snapshot, c *rule.Ctx) (outbound.Outbound, int, *tr
 		}
 	}
 	name := s.fallbackName()
-	ob, chain := s.resolveChain(name, 0, nil)
+	ob, chain := s.resolveChain(name, 0, nil, c.Host)
 	return ob, -1, s.decisionOf(name, chain)
 }
 
@@ -641,13 +687,14 @@ func (s *Snapshot) decisionOf(target string, chain []string) *track.Decision {
 	}
 	return d
 }
+
 // ResolveLease 按名字取节点租约（供延迟测试、探测等使用），调用方负责 Release。
 func (r *Router) ResolveLease(name string) *outbound.Lease {
 	s := r.acquire()
 	if s == nil {
 		return outbound.NewLease(r.direct, nil)
 	}
-	return outbound.NewLease(s.resolve(name, 0), s)
+	return outbound.NewLease(s.resolve(name, 0, ""), s)
 }
 
 // Resolve 只取节点本身，不持有引用。仅用于进程退出前的诊断路径，业务代码用 ResolveLease。
@@ -656,7 +703,7 @@ func (r *Router) Resolve(name string) (outbound.Outbound, bool) {
 	if s == nil {
 		return nil, false
 	}
-	ob := s.resolve(name, 0)
+	ob := s.resolve(name, 0, "")
 	return ob, ob != nil
 }
 

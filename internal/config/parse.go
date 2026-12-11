@@ -111,6 +111,7 @@ func Parse(b []byte) (*Config, error) {
 			Filter:              str(m, "filter"),
 			ExcludeFilter:       str(m, "exclude-filter"),
 			ExcludeType:         str(m, "exclude-type"),
+			Strategy:            strings.ToLower(str(m, "strategy")),
 		}
 		g.Proxies = append(g.Proxies, strList(m["proxies"])...)
 		c.ProxyGroups = append(c.ProxyGroups, g)
