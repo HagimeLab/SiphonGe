@@ -4598,7 +4598,7 @@ Retry 前后的 Initial 用不同 DCID（客户端按服务端给的 new DCID �
 - 200 轮压测（每轮一个垃圾长头包 + 一个 900 字节普通载荷，各用独立源端口，共 400 包）：QUIC 命中数保持 0 增，无 panic，进程存活、内存无异常增长。解不开的长头包不会占重组状态。
 - 同目标（`93.184.216.34:443`）后续的普通载荷（75 字节）继续被转发，`/connections` 有对应 UDP 条目。
 
-**没拿到的样本**：真实浏览器/客户端的拆包 ClientHello。本机 `curl 8.22` 未编入 HTTP/3；headless Chrome 加 `--enable-quic --origin-to-force-quic-on=cloudflare-quic.com:443` 也没发出可观测的 QUIC 握手（推测是 TUN 接管后 Chrome 的 QUIC 探测走了回落路径）。所以"真实客户端产生拆包 ClientHello"这一条仍然缺样本，结论只覆盖"构造的 Initial 在真实数据面上被正确重组"。
+**当时没拿到的样本**：真实浏览器/客户端的拆包 ClientHello。本机 `curl 8.22` 未编入 HTTP/3；headless Chrome 加 `--enable-quic --origin-to-force-quic-on=cloudflare-quic.com:443` 也没发出可观测的 QUIC 握手（推测是 TUN 接管后 Chrome 的 QUIC 探测走了回落路径）。**这一条已在 §54 补上**：有头 Chrome 158 + 独立 profile + `--no-proxy-server` 拿到了真实拆包 ClientHello 的命中。
 
 **顺手记一个未定论的观察**：`/connections` 里那条 NAT UDP 会话的 `upload` 只显示 75（最后一次载荷大小），而这轮实际发上去的是 1235 + 1235 + 1200 + 75。`natSess.up` 在代码里是累加的（`s.up.Add`），所以更像是 `/connections` 的 UDP 条目上报语义问题，而不是丢包——两包都命中、出站也成功。此处不下结论，记为待核。
 
@@ -4785,3 +4785,42 @@ Windows 回归与 CI 分层（`-p 1` 限制的是同时构建/测试的包数，
 工具链来源：`go1.27.4.windows-amd64.zip` 从 `mirrors.aliyun.com/golang` 取，SHA256 与 `go.dev/dl/?mode=json` 官方值一致（`178ab98950ac69ab25069307dc6ade79f3816e414cce95b4da166a115cde1e7e`），解压到独立目录，`GOTOOLCHAIN=local` + 绝对路径调用，不覆盖系统 1.27.5。
 
 处置不变：Windows 回归用 `-p 1`，不改测试断言、不改调度逻辑；`GOMAXPROCS=4` 只作诊断规避。下一层调查（如果做）应该是句柄表采样，而不是继续加测试轮数。
+
+## 54. 真实浏览器拆包 ClientHello 验证（Chrome 158，实际 TUN 数据路径）
+
+§51.10 用的是构造样本（976 字节 ClientHello 拆两半）。本轮把这块换成真实浏览器。
+
+### 54.1 环境与做法
+
+- Windows x64，`Chrome 158.0.8127.108`
+- `siphonge-core.exe -f cfg.yaml -tun -tun-log -api 127.0.0.1:19190`，配置含 `sniffer.enable=true`、`sniffer.override-destination=true`、`MATCH,DIRECT`
+- 独立 profile，系统代理关闭（`ProxyEnable=0`），启动参数 `--no-proxy-server --no-first-run --origin-to-force-quic-on=cloudflare-quic.com:443`
+- 不带 `-tun-steal`，走正常的"是否已有 TUN 在接管"检查
+
+### 54.2 结果
+
+```
+2026/12/12 00:20:54 [TUN] udp 嗅探 quic → cloudflare-quic.com
+2026/12/12 00:21:03 [TUN] udp 嗅探 quic → update.googleapis.com
+```
+
+`/connections` 里对应会话：`id 000003f2`，`TUN-UDP 198.18.0.1:60324 → 104.18.26.14:443`，`upload=5012`、`download=20518`、`start=00:20:54`。
+
+### 54.3 为什么这算跨 Datagram 重组成功
+
+QUIC Initial 的单包上限按 1200 字节 MTU 定；Chrome 这条 ClientHello 带 PQ 混合密钥共享，远超 1200，装不进一个 Initial。该会话上行 5012 字节，对应多个 Initial 包。
+
+sniffer 只在会话建立后打印了一次命中，没有在第一个包上命中——SNI 是在后续 datagram 到齐、CRYPTO 片段拼完整之后才拿到的。如果只做单包解析，这条会话永远不会命中。
+
+### 54.4 边界
+
+- 只证明 Chrome 158 → cloudflare-quic.com 这一条路径，没有覆盖其它浏览器、其它 CDN、IPv6 和连接迁移。
+- `update.googleapis.com` 是 Chrome 更新组件的流量，不是页面导航，但它同样走了 QUIC。
+- 会话里 `upload=5012` 是 UDP 会话的累计值。§51.10 记过的"只显示最后一次载荷 75"这次没有复现，仍按"未定位"记，不要拿这一轮的数值去反推 `/connections` 的上报语义。
+
+### 54.5 复现步骤
+
+1. 把 `bin\siphonge-core.exe` 和 `bin\wintun.dll` 复制到无中文的路径（cmd 在 GBK 代码页下解析中文路径会报"找不到路径"）
+2. `siphonge-core.exe -f cfg.yaml -tun -tun-log -api 127.0.0.1:19190`
+3. `chrome.exe --user-data-dir=<tmp>\chrome3 --no-proxy-server --no-first-run --origin-to-force-quic-on=cloudflare-quic.com:443 https://cloudflare-quic.com/`
+4. 等 10 秒，`Select-String core.err '嗅探 quic'`
