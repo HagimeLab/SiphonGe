@@ -4115,3 +4115,100 @@ sniffer:
 第三行是关键：一条会话里两个假 IP 目标时"单目标兜底"是禁用的，只有 `realIP` 匹配能让两个回包各归各位——这就是修复前必然失败、修复后通过的场景。
 
 体积：core 18,300,416 → **18303488**；android-arm64 18,415,910 → **18415910**（已用函数名 `resolveTargetHost` 检索确认新代码在两份二进制里，尺寸被链接填充吸收）。
+
+## 47. UDP Full-Cone 稳定性收口：活动时间判活、统计与生命周期
+
+§46 的两段式空闲（"没收到回包只给 20s"）治好了 QUIC 重试风暴占额度，但把另一头治坏了：**持续上行、从不对端回的 UDP 会在第 20 秒被整条拆掉**。这一节把判活基准改成"最近活动时间"，同时把统计、协程生命周期、fake-ip 解析资源一次收口。
+
+**一、判活：按最近活动时间，不按"有没有回过包"**
+
+`s.last` 本来就是一条完整的时间戳（建会话、上行写成功、下行读成功都在刷新），问题只是 `readLoop` 从来不看它。现在每次读超时都重算：
+
+```go
+limit := idle - time.Since(last)      // 任意方向的最近活动
+if !gotReply { limit = min(limit, udpNoReplyCap - since) }
+if limit <= 0 { stop(); return }      // 真到期才收
+```
+
+- `idle` 默认 5 分钟，上行还在发包就永远碰不到它；
+- `udpNoReplyCap = 90s` 只对"一个回包都没收到过"的会话生效，且同样从最近活动算——所以它回收的只是"发完就静默"的重试风暴会话，不是单向流；
+- 收到任意回包后不再套这个上限。
+
+这里没有采纳"回收阈值统一改成 `idle`"的方案：那样 QUIC 风暴的死会话会按 5 分钟占 `perDst` 额度，等于把 §46 修的问题还回去一半。
+
+**二、顺带修掉的两个真 bug**
+
+1. **`down` 数据竞争**：`readLoop` 写 `*down`，`run` 里 `atomic.AddInt64(&t.down, down)` 读的是普通 int64——`atomic` 保护不了被读的那个值。现在 `up` / `down` 都是 `natSess` 上的 `atomic.Int64`，`-race` 复现与通过都有记录（见第五节）。
+2. **活跃会话数双计**：`send()` 里 `acquireUDP()` 已经给 `udpLive +1`，`run()` 开头又 `+1`、退出只 `-1`——每个会话净多算 1，真实上限只有 `tun-max-udp` 的一半。本轮补的"关闭后 active 归零"断言把它顶出来了，已删掉重复的 `+1`。
+
+**三、统计与退出生命周期**
+
+- 结算收口到**一个** `defer`：`sess.Close()` → `wg.Wait()`（等读循环真退出）→ `release()` → 把 `up/down` 一次性并入 `Tun`。旧实现有 4 处结算，其中"首包 `WriteTo` 失败"那条直接 `return`、字节直接丢。
+- 读循环退出前检查 `s.alive()`：会话已被判定回收时，手里这包不再写设备，消掉"会话已摘表、回包还在往设备灌"的僵尸窗口。
+- `udpNat.close()` 除了 `stop()`，还会等 `exited`（总预算 3s）：TUN 关停/热替换后不会留着协程继续写已经换掉的 device。
+- `stop()` 同时取消会话 ctx，fake-ip 解析的等待方立刻放手，不必等满 800ms。
+
+**四、fake-ip 异步解析：singleflight + 并发闸 + 有界缓存**
+
+同一域名被多个源端口（= 多条 NAT 会话）同时解析，冷启动时会真的并发出去。新增 `internal/tun/fakeip_resolve.go`：
+
+| 机制 | 取值 | 说明 |
+| --- | --- | --- |
+| singleflight | 每 host 一次在飞 | 自己实现（`map[string]*resolveFlight`）：仓库 `GOPROXY=off`、模块缓存里没有 `golang.org/x/sync`，加依赖等于让构建机联网 |
+| 并发闸 | 8 | 排不上就直接放弃，下次再来 |
+| 超时 | 800ms | 查询本身有硬上限，goroutine 不会吊住 |
+| 缓存 | 512 条 / 5 分钟 | 满了整表重建，不做精细 LRU |
+| 取消 | 只放弃等待 | 会话退出不掐别人的查询；结果照常写缓存，后来者命中 |
+| 写入门 | `setRealIP` 检查 `alive()` | 解析回来时会话可能已回收，不再往已摘表的目标里写 |
+
+**五、`-race` 可用性（纠正一条旧结论）**
+
+之前记的"`-race` 不可用（要 CGO=1）"只对了一半：本机 `C:\Strawberry\c\bin\gcc.exe` 现成，`$env:CGO_ENABLED='1'` 就能跑。用它直接复现了第二节那个竞争：
+
+```
+WARNING: DATA RACE
+Read  at udp_nat.go:449  by natSess.run
+Write at udp_nat.go:557  by natSess.readLoop
+```
+
+修完 `go test -race -count=1 ./internal/tun/` 全绿。
+
+**单测**（`internal/tun/udp_nat_test.go`、`fakeip_resolve_test.go`）
+
+| 用例 | 断言 |
+| --- | --- |
+| `TestUDPNatUniDirectionalSurvives` | 每 15ms 一包连续 450ms、从不回包，跨过 `noReplyCap` 后会话仍在；停发后按上限回收 |
+| `TestUDPNatIdleAfterReply` | 收到过回包后不再套 `noReplyCap`：`cap=50ms`、`idle=300ms` 时 150ms 仍活，之后按 idle 回收 |
+| `TestUDPNatTrafficCountedOnce` | 2 包上行 10B + 1 包下行 4B，关闭后 `up=10 down=4 active=0`；重复 Close 不重复计 |
+| `TestUDPNatManySessionsConcurrent` | 24 会话并发建立，`close()` 后表空、active 归零 |
+| `TestUDPNatConcurrentClose` | 8 个协程同时 close，不死锁、不重复收尾 |
+| `TestUDPNatNoReplyShortIdle`（改） | 首个读超时 ≈90s（`noReplyCap`）；收到回包后 ≈300s（完整 idle） |
+| `TestFakeResolveSingleflight` | 12 协程并发同一 host 只查 1 次；第二次走缓存不再查 |
+| `TestFakeResolveCtxCancelDoesNotKillQuery` | ctx 30ms 取消后立即返回；查询仍跑完并写缓存 |
+| `TestFakeResolveCacheBounded` | 灌 592 个 host，缓存不超过 512 且非空 |
+| `TestSetRealIPRequiresAliveSession` | 活会话写入；`stop()` 后拒绝写、原值不变 |
+
+**Windows 实机对照（同一探针、同一配置，管理员 + `-tun-steal` + `MATCH,DIRECT`）**
+
+探针：一个 UDP socket 每 2s 向 `192.0.2.1:9999`（TEST-NET-1 黑洞，永远没有回包）发一包，同时轮询 `GET /connections` 看这条 `TUN-UDP` 会话还在不在、`upload` 有没有继续涨。
+
+| 版本 | 采样 | 结果 |
+| --- | --- | --- |
+| 旧（`87c0ad4`） | 单向发包 50s，每 10s 采样 | `upload` 反复掉回个位数（36 → 7 → 42 → 7 → 35）＝会话每 ~20s 被拆掉重建，第 60s 整条消失 |
+| 新（本轮） | 单向发包 110s，每 15s 采样 | 会话全程 `alive=1`，`upload` 单调递增 48 → 102 → 151 → 207 → 256 → 312 → 361 → 375，`download=0`；停发后按 idle 继续存活 |
+
+旧版本那串"掉回 7"就是被误杀的直接证据：`upload` 归零说明是新会话在重新累计，而不是同一条会话在长跑。
+
+同一次实机里还回归了 §46 的 fake-ip 场景：`stun.cloudflare.com` → `198.19.0.7`、`stun.l.google.com` → `198.19.0.8`，同源端口（40224）两条回包各归各位，`per_target_rewrite=True`——P2 的解析改造没有破坏 `realIP` 认领。
+
+收尾：进程已停、默认路由只剩 `WLAN 10.10.128.1`、无 Wintun 适配器残留、`http://www.baidu.com` 200。
+
+**回归与体积**
+
+19 包全绿；`go test -race ./internal/tun/` 全绿。core 18,303,488 → **18,314,240**（+10,752）；android-arm64 18,415,910 未变（链接填充吸收，已用函数名 `resolveTargetHost` 检索确认新代码在包内）。
+
+**明确未做**
+
+- `relay` UDP 的真实节点穿透实测（仍只有单测与结构约束）；
+- 安卓壳（Kotlin 侧保活/换网回调）——本轮只动了内核侧可测部分；
+- `udpNoReplyCap` 没做成 YAML 项：90s 是按"常见 QUIC 重试放弃时间 + 游戏心跳间隔"取的，先按常量跑；要开放配置的话得先有真实误判样本。

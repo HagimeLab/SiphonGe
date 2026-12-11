@@ -378,7 +378,8 @@ func (s *deadlineSession) deadlines() []time.Duration {
 	return append([]time.Duration(nil), s.dl...)
 }
 
-// 没收到过回包的会话只给 20s；收到一个回包后升回 idle/2+1s。
+// 没收到过回包的会话按 udpNoReplyCap 兜底（默认 90s）；收到回包后按完整 idle（5min）。
+// 注意语义已不是"从首包起固定 20s"——那时单向 UDP 会被误杀。
 func TestUDPNatNoReplyShortIdle(t *testing.T) {
 	tn, _ := startFakeTunWith(t, &natFakeHandler{}, Config{})
 	sess := newDeadlineSession()
@@ -391,22 +392,22 @@ func TestUDPNatNoReplyShortIdle(t *testing.T) {
 		targets: map[netip.AddrPort]*natTarget{},
 		lastDst: dst,
 	}
-	var down int64
-	go s.readLoop(sess, &down)
+	s.touch()
+	go s.readLoop(sess)
 
 	waitUntil(t, 2*time.Second, func() bool { return len(sess.deadlines()) >= 1 })
-	if d := sess.deadlines()[0]; d < 19*time.Second || d > 21*time.Second {
-		t.Fatalf("无回包会话的首个读超时应约 20s，实际 %v", d)
+	if d := sess.deadlines()[0]; d < 88*time.Second || d > 91*time.Second {
+		t.Fatalf("无回包会话的首个读超时应约 90s（udpNoReplyCap），实际 %v", d)
 	}
 
 	sess.in <- natFakeReply{from: dst.String(), data: []byte("pong")}
 	waitUntil(t, 2*time.Second, func() bool { return len(sess.deadlines()) >= 2 })
-	// Config.Timeout 未设 → idle 5min，readIdle = 151s
-	if d := sess.deadlines()[1]; d < 150*time.Second || d > 152*time.Second {
-		t.Fatalf("收到回包后应升回 151s，实际 %v", d)
+	// 收到回包后不再套 noReplyCap，Config.Timeout 未设 → idle 5min
+	if d := sess.deadlines()[1]; d < 298*time.Second || d > 301*time.Second {
+		t.Fatalf("收到回包后应升回约 300s，实际 %v", d)
 	}
 	s.stop()
-	if got := atomic.LoadInt64(&down); got != 4 {
+	if got := s.down.Load(); got != 4 {
 		t.Fatalf("下行字节数应为 4，实际 %d", got)
 	}
 }
@@ -430,5 +431,145 @@ func TestParseUDPSource(t *testing.T) {
 		if _, _, ok := parseUDPSource(bad); ok {
 			t.Fatalf("%q 不该解析成功", bad)
 		}
+	}
+}
+
+// ---------- 活动时间判活 / 生命周期 ----------
+
+// 持续上行、从不收到回包的 UDP（语音、单向上传、游戏心跳）不能因为"对端不回"被回收。
+func TestUDPNatUniDirectionalSurvives(t *testing.T) {
+	old := udpNoReplyCap
+	udpNoReplyCap = 80 * time.Millisecond
+	defer func() { udpNoReplyCap = old }()
+
+	h := &natFakeHandler{}
+	tn, dev := startFakeTunWith(t, h, Config{Timeout: 400 * time.Millisecond})
+	app := netip.MustParseAddrPort("198.18.0.1:50100")
+	dst := netip.MustParseAddrPort("1.2.3.4:443")
+
+	// 每 15ms 一包，持续 450ms：跨过 noReplyCap 多次，但每次都在活动窗口内。
+	for i := 0; i < 30; i++ {
+		dev.in <- buildIPv4UDP(app, dst, []byte("beat"))
+		time.Sleep(15 * time.Millisecond)
+	}
+	if n := len(tn.nat.getAll()); n != 1 {
+		t.Fatalf("持续上行的单向会话不该被回收，会话数 %d", n)
+	}
+	// 停止上行后按 noReplyCap 回收：这条通道是给 QUIC 重试风暴留的，不是给单向流。
+	waitUntil(t, 2*time.Second, func() bool { return len(tn.nat.getAll()) == 0 })
+}
+
+// 收到过回包的会话不再套 noReplyCap，按完整 idle 回收。
+func TestUDPNatIdleAfterReply(t *testing.T) {
+	old := udpNoReplyCap
+	udpNoReplyCap = 50 * time.Millisecond
+	defer func() { udpNoReplyCap = old }()
+
+	h := &natFakeHandler{}
+	tn, dev := startFakeTunWith(t, h, Config{Timeout: 300 * time.Millisecond})
+	app := netip.MustParseAddrPort("198.18.0.1:50101")
+	dst := netip.MustParseAddrPort("1.2.3.4:443")
+
+	dev.in <- buildIPv4UDP(app, dst, []byte("ping"))
+	waitUntil(t, 2*time.Second, func() bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return h.sess != nil && len(h.sess.sentTo()) == 1
+	})
+	h.mu.Lock()
+	sess := h.sess
+	h.mu.Unlock()
+
+	sess.in <- natFakeReply{from: dst.String(), data: []byte("pong")}
+	if _, ok := parseUDPFrame(waitPkt(t, dev, 2*time.Second)); !ok {
+		t.Fatal("回包解析失败")
+	}
+
+	// 150ms 时：已过 noReplyCap(50ms)，但没到 idle(300ms)，必须还活着。
+	time.Sleep(150 * time.Millisecond)
+	if n := len(tn.nat.getAll()); n != 1 {
+		t.Fatalf("收到过回包的会话应按 idle 判活，150ms 时不该被回收（会话数 %d）", n)
+	}
+	waitUntil(t, 2*time.Second, func() bool { return len(tn.nat.getAll()) == 0 })
+}
+
+// 上下行统计在会话收尾时一次性并入，关闭多次不重复计。
+func TestUDPNatTrafficCountedOnce(t *testing.T) {
+	h := &natFakeHandler{}
+	tn, dev := startFakeTunWith(t, h, Config{Timeout: 400 * time.Millisecond})
+	app := netip.MustParseAddrPort("198.18.0.1:50102")
+	dst := netip.MustParseAddrPort("1.2.3.4:443")
+
+	dev.in <- buildIPv4UDP(app, dst, []byte("hello")) // 5B
+	waitUntil(t, 2*time.Second, func() bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return h.sess != nil && len(h.sess.sentTo()) == 1
+	})
+	h.mu.Lock()
+	sess := h.sess
+	h.mu.Unlock()
+
+	dev.in <- buildIPv4UDP(app, dst, []byte("world")) // 5B
+	waitUntil(t, 2*time.Second, func() bool { return len(sess.sentTo()) == 2 })
+	sess.in <- natFakeReply{from: dst.String(), data: []byte("pong")} // 4B
+	if _, ok := parseUDPFrame(waitPkt(t, dev, 2*time.Second)); !ok {
+		t.Fatal("回包解析失败")
+	}
+
+	if err := tn.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if up, down, active := tn.Traffic(); up != 10 || down != 4 || active != 0 {
+		t.Fatalf("关闭后统计应 up=10 down=4 active=0，实际 up=%d down=%d active=%d", up, down, active)
+	}
+	// 幂等：重复关闭不能把同一批字节再计一次
+	_ = tn.Close()
+	if up, down, _ := tn.Traffic(); up != 10 || down != 4 {
+		t.Fatalf("重复关闭后统计被重复计入：up=%d down=%d", up, down)
+	}
+}
+
+// 多会话并发建立与回收：会话表、活跃计数、perDst 额度都要归零。
+func TestUDPNatManySessionsConcurrent(t *testing.T) {
+	h := &natFakeHandler{}
+	tn, dev := startFakeTunWith(t, h, Config{Timeout: 500 * time.Millisecond})
+	const total = 24
+	for i := 0; i < total; i++ {
+		app := netip.AddrPortFrom(netip.MustParseAddr("198.18.0.1"), uint16(51000+i))
+		dev.in <- buildIPv4UDP(app, netip.MustParseAddrPort("1.2.3.4:443"), []byte("x"))
+	}
+	waitUntil(t, 3*time.Second, func() bool { return len(tn.nat.getAll()) == total })
+
+	tn.nat.close()
+	if n := len(tn.nat.getAll()); n != 0 {
+		t.Fatalf("close 后会话表应清空，实际 %d 条", n)
+	}
+	if _, _, active := tn.Traffic(); active != 0 {
+		t.Fatalf("close 后活跃会话应为 0，实际 %d", active)
+	}
+}
+
+// 并发 close（TUN 关闭 / 换网 / 空闲回收可能同时发生）不能死锁、不能重复收尾。
+func TestUDPNatConcurrentClose(t *testing.T) {
+	h := &natFakeHandler{}
+	tn, dev := startFakeTunWith(t, h, Config{Timeout: 500 * time.Millisecond})
+	for i := 0; i < 8; i++ {
+		app := netip.AddrPortFrom(netip.MustParseAddr("198.18.0.1"), uint16(52000+i))
+		dev.in <- buildIPv4UDP(app, netip.MustParseAddrPort("1.2.3.4:443"), []byte("x"))
+	}
+	waitUntil(t, 3*time.Second, func() bool { return len(tn.nat.getAll()) == 8 })
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			tn.nat.close()
+		}()
+	}
+	wg.Wait()
+	if n := len(tn.nat.getAll()); n != 0 {
+		t.Fatalf("并发 close 后会话表应清空，实际 %d 条", n)
 	}
 }

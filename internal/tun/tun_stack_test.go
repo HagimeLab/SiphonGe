@@ -216,6 +216,7 @@ func startFakeTunWith(t *testing.T, h Handler, base Config) (*Tun, *fakeDevice) 
 		MTU:       1500,
 		Addr:      "198.18.0.1",
 		PrefixLen: 16,
+		Timeout:   base.Timeout,
 		Sniffer:   base.Sniffer,
 		SnifferFn: base.SnifferFn,
 		Verbose:   base.Verbose,

@@ -27,7 +27,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/HagimeLab/SiphonGe/internal/netx"
 	"github.com/HagimeLab/SiphonGe/internal/sniff"
 )
 
@@ -47,6 +46,20 @@ const (
 	// 队列太短会在拨号还没完成时丢包，太长则单个卡住的会话吃掉内存。
 	udpNatQueue = 64
 )
+
+// udpNoReplyCap 是"一个回包都没收到过的会话"的回收上限，按**距最近活动**算，
+// 不是按会话存活时长算。
+//
+// 为什么要它：QUIC 重试风暴会对一个不可达目标连开几十个源端口，每个只发几包就
+// 静默；若按完整 idle（默认 5 分钟）回收，perDst 额度会被死会话占满。但也不能
+// 像最早的实现那样"从首包起固定 20s 就杀"——持续上行、从不收敛回包的 UDP
+// （语音、单向上传、游戏心跳、打点）会被误杀。
+//
+// 判据落在"最近活动时间"上就同时成立：还在发包的会话 last 一直在刷新，永远
+// 碰不到上限；发完就静默的风暴会话 90s 后自动释放。
+//
+// 是变量不是常量：测试要把它压到毫秒级。
+var udpNoReplyCap = 90 * time.Second
 
 // parseUDPFrame 解 IPv4/IPv6 的 UDP 报文。
 //
@@ -223,15 +236,19 @@ func (n *udpNat) send(src, dst netip.AddrPort, payload []byte, v6 bool) {
 			n.mu.Unlock()
 			return
 		}
+		ctx, cancel := context.WithCancel(context.Background())
 		s = &natSess{
 			n:       n,
 			src:     src,
 			v6:      v6,
 			ch:      make(chan natItem, udpNatQueue),
 			done:    make(chan struct{}),
+			exited:  make(chan struct{}),
+			ctx:     ctx,
+			cancel:  cancel,
 			targets: make(map[netip.AddrPort]*natTarget, 4),
 		}
-		s.last.Store(time.Now().UnixNano())
+		s.touch()
 		n.m[src] = s
 		n.n.Add(1)
 		n.mu.Unlock()
@@ -259,6 +276,9 @@ func (n *udpNat) remove(src netip.AddrPort, s *natSess) {
 }
 
 // close 关闭全部会话（TUN 关闭时调用）。
+//
+// 除了 stop，还要等 run 真正退出：TUN 关停/热替换后，残留的会话协程若还在
+// 往设备写回包，会踩到已经换掉的 device。等的是"协程退出"，不是"调用返回"。
 func (n *udpNat) close() {
 	n.mu.Lock()
 	list := make([]*natSess, 0, len(n.m))
@@ -268,6 +288,20 @@ func (n *udpNat) close() {
 	n.mu.Unlock()
 	for _, s := range list {
 		s.stop()
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for _, s := range list {
+		if s.exited == nil {
+			continue
+		}
+		wait := time.Until(deadline)
+		if wait <= 0 {
+			break
+		}
+		select {
+		case <-s.exited:
+		case <-time.After(wait):
+		}
 	}
 }
 
@@ -285,14 +319,22 @@ func (n *udpNat) getAll() map[netip.AddrPort]*natSess {
 // ---------- 会话 ----------
 
 type natSess struct {
-	n    *udpNat
-	src  netip.AddrPort
-	v6   bool
-	ch   chan natItem
-	done chan struct{}
+	n      *udpNat
+	src    netip.AddrPort
+	v6     bool
+	ch     chan natItem
+	done   chan struct{}
+	exited chan struct{} // run 退出信号：udpNat.close 靠它等协程收尾
+
+	// ctx 只用于"会话还活着时才有意义"的附属工作（fake-ip 域名解析）。
+	// stop 时取消，让解析的等待方立刻放手，不必等满 800ms。
+	ctx    context.Context
+	cancel context.CancelFunc
 
 	stopOnce sync.Once
-	last     atomic.Int64
+	last     atomic.Int64 // 最近一次"有效活动"的时间戳：上行写成功或下行读成功
+	up       atomic.Int64 // 本会话上行的载荷字节（结算时一次性并入 Tun.up）
+	down     atomic.Int64 // 本会话下行的载荷字节（结算时一次性并入 Tun.down）
 
 	mu      sync.Mutex
 	targets map[netip.AddrPort]*natTarget
@@ -300,7 +342,34 @@ type natSess struct {
 }
 
 func (s *natSess) stop() {
-	s.stopOnce.Do(func() { close(s.done) })
+	s.stopOnce.Do(func() {
+		close(s.done)
+		if s.cancel != nil {
+			s.cancel()
+		}
+	})
+}
+
+// touch 记录一次有效活动。上行写成功、下行读成功都要调。
+func (s *natSess) touch() { s.last.Store(time.Now().UnixNano()) }
+
+// idleFor 返回"这条会话还能再等多久"：以最近活动时间为起点减。
+//
+// 没收到过任何回包的会话额外套 udpNoReplyCap 上限——那是给 QUIC 重试风暴留的
+// 回收通道，不是给单向 UDP 设的死刑：单向流每次发包都会 touch，永远碰不到上限。
+func (s *natSess) idleFor(idle time.Duration, gotReply bool) time.Duration {
+	last := s.last.Load()
+	var since time.Duration
+	if last > 0 {
+		since = time.Since(time.Unix(0, last))
+	}
+	limit := idle - since
+	if !gotReply {
+		if c := udpNoReplyCap - since; c < limit {
+			limit = c
+		}
+	}
+	return limit
 }
 
 func (s *natSess) alive() bool {
@@ -340,10 +409,8 @@ func (s *natSess) targetOf(dst netip.AddrPort, first bool, payload []byte) *natT
 	// 异步解析，不阻塞首包——解析没回来时还有"单目标兜底"顶着。
 	if nt.fake.IsValid() && nt.host != "" && t.cfg.Engine != nil {
 		go func(host string, nt *natTarget) {
-			if addrs := resolveTargetHost(host); len(addrs) > 0 {
-				s.mu.Lock()
-				nt.realIP = addrs
-				s.mu.Unlock()
+			if addrs := resolveTargetHost(s.ctx, host); len(addrs) > 0 {
+				s.setRealIP(nt, addrs)
 			}
 		}(fakeHost, nt)
 	}
@@ -381,7 +448,10 @@ func (s *natSess) targetOf(dst netip.AddrPort, first bool, payload []byte) *natT
 
 func (s *natSess) run() {
 	t := s.n.t
-	atomic.AddInt64(&t.udpLive, 1)
+	// udpLive 的额度在 send() 里 acquireUDP 时就已经计入，这里不能再 +1：
+	// 旧实现两边各加一次、退出只减一次，活跃数永远少减 1，真实上限只有
+	// MaxUDP 的一半。本轮补的"关闭后 active 归零"断言把它顶出来了。
+	defer close(s.exited)
 	defer func() {
 		s.n.remove(s.src, s)
 		atomic.AddInt64(&t.udpLive, -1)
@@ -428,29 +498,38 @@ func (s *natSess) run() {
 		t.logf("[TUN] udp %s 打开失败: %v", addr, err)
 		return
 	}
-	defer release()
-	defer sess.Close()
 
-	var up, down int64
-	go s.readLoop(sess, &down)
+	// 一条 defer 收口：关会话 → 等读循环退出 → 退额度 → 结算字节。
+	// 顺序不能换：读循环卡在 ReadFrom 上，必须先 Close 才能让它退出；结算必须
+	// 等它退出之后做，否则 down 会只算到一半（旧实现正是这里在跟读循环抢）。
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		s.readLoop(sess)
+	}()
+	defer func() {
+		_ = sess.Close()
+		wg.Wait()
+		release()
+		atomic.AddInt64(&t.up, s.up.Load())
+		atomic.AddInt64(&t.down, s.down.Load())
+	}()
 
 	// 第一次发送在队列里已经拿到，先补上（省一次等待）
 	if err := sess.WriteTo(first.payload, addr); err != nil {
 		return
 	}
-	up += int64(len(first.payload))
+	s.up.Add(int64(len(first.payload)))
+	s.touch()
 
 	timer := time.NewTimer(idle)
 	defer timer.Stop()
 	for {
 		select {
 		case <-s.done:
-			atomic.AddInt64(&t.up, up)
-			atomic.AddInt64(&t.down, down)
 			return
 		case <-timer.C:
-			atomic.AddInt64(&t.up, up)
-			atomic.AddInt64(&t.down, down)
 			return
 		case it := <-s.ch:
 			s.mu.Lock()
@@ -462,12 +541,10 @@ func (s *natSess) run() {
 			}
 			a := t.targetOf(it.dst, tt.host, tt.byHost)
 			if err := sess.WriteTo(it.payload, a); err != nil {
-				atomic.AddInt64(&t.up, up)
-				atomic.AddInt64(&t.down, down)
 				return
 			}
-			up += int64(len(it.payload))
-			s.last.Store(time.Now().UnixNano())
+			s.up.Add(int64(len(it.payload)))
+			s.touch()
 			if !timer.Stop() {
 				select {
 				case <-timer.C:
@@ -483,7 +560,11 @@ func (s *natSess) run() {
 //
 // 这里不做"五元组匹配"：只要这条会话还活着，任何远端发来的包都交给应用——
 // 这就是全锥 NAT。回包源地址若是 fake-ip 映射过的真实地址，改写回假 IP。
-func (s *natSess) readLoop(sess UDPSession, down *int64) {
+//
+// 空闲判定不再只看"有没有回过包"：每次读超时都按最近活动时间重算，上行写成功
+// 同样算活动。持续上行的单向 UDP 因此不会因为"对端不回"被杀；真空闲的会话由
+// udpNoReplyCap / idle 控制回收。
+func (s *natSess) readLoop(sess UDPSession) {
 	t := s.n.t
 	buf := t.getBuf()
 	defer t.putBuf(buf)
@@ -492,29 +573,31 @@ func (s *natSess) readLoop(sess UDPSession, down *int64) {
 	if idle <= 0 {
 		idle = 5 * time.Minute
 	}
-	// 读超时比空闲超时略短：先让读循环发现"没人用了"，由它关门。
-	readIdle := idle/2 + time.Second
-	// 两段式空闲：一个回包都没收到过的会话（QUIC 重试风暴、单向打点）只给 20s，
-	// 收到过回包就升回完整 idle。否则死会话会按 readIdle 占着 perDst 额度不放，
-	// 被墙目标的浏览器重试几十个源端口就能把上限吃满。
-	noReplyIdle := 20 * time.Second
-	if readIdle < noReplyIdle {
-		noReplyIdle = readIdle
-	}
 	gotReply := false
 
 	for {
-		limit := readIdle
-		if !gotReply {
-			limit = noReplyIdle
+		limit := s.idleFor(idle, gotReply)
+		if limit <= 0 {
+			if s.alive() {
+				s.stop()
+			}
+			return
 		}
 		_ = sess.SetReadDeadline(time.Now().Add(limit))
 		n, from, err := sess.ReadFrom(buf)
 		if err != nil {
-			// 超时：直接结束整条会话（单 goroutine 持有出口，避免两条路互相等）
+			// 超时只说明"这段时间没包"，不代表会话该关：上行可能一直在发包。
+			// 重算一次还有剩余就继续等，真到期才收。
+			if ne, ok := err.(net.Error); ok && ne.Timeout() && s.idleFor(idle, gotReply) > 0 {
+				continue
+			}
 			if s.alive() {
 				s.stop()
 			}
+			return
+		}
+		// 会话已经结束（run 退出 / 空闲回收）：手里这包不再回写，避免"僵尸回包"。
+		if !s.alive() {
 			return
 		}
 		if n <= 0 {
@@ -554,9 +637,9 @@ func (s *natSess) readLoop(sess UDPSession, down *int64) {
 				return
 			}
 		}
-		*down += int64(n)
+		s.down.Add(int64(n))
 		gotReply = true
-		s.last.Store(time.Now().UnixNano())
+		s.touch()
 	}
 }
 
@@ -604,23 +687,18 @@ func (s *natSess) fakeFor(ip netip.Addr, port uint16) netip.Addr {
 	return netip.Addr{}
 }
 
-// resolveTargetHost 解析 fake-ip 目标背后的域名，用于回包源地址认领。
-// 超时短、失败就算了：宁可少一次还原，也不能让首包卡在解析上。
-func resolveTargetHost(host string) []netip.Addr {
-	ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
-	defer cancel()
-	addrs, err := netx.Lookup(ctx, host)
-	if err != nil || len(addrs) == 0 {
-		return nil
+// setRealIP 把解析结果记到目标上，前提是会话还活着。
+//
+// 解析是异步的（800ms 上限 + 并发闸），回来时会话可能已经被回收：写进一个
+// 已经从 NAT 表里摘掉的目标没有意义，反而让"谁在改这个结构"更难追。返回是否写入。
+func (s *natSess) setRealIP(nt *natTarget, addrs []netip.Addr) bool {
+	if len(addrs) == 0 || !s.alive() {
+		return false
 	}
-	if len(addrs) > 4 {
-		addrs = addrs[:4]
-	}
-	out := make([]netip.Addr, 0, len(addrs))
-	for _, a := range addrs {
-		out = append(out, a.Unmap())
-	}
-	return out
+	s.mu.Lock()
+	nt.realIP = addrs
+	s.mu.Unlock()
+	return true
 }
 
 // fastUDP 在读循环里分流一个包：返回 true 表示已处理（转走或按策略丢弃），
