@@ -634,7 +634,11 @@ func (s *wgUDPSession) readLoop(t *wgTarget, addr string) {
 }
 
 func (s *wgUDPSession) WriteTo(p []byte, addr string) error {
-	t, err := s.target(context.Background(), addr)
+	// 首包要解析目标域名（remote-dns-resolve 时还在隧道里问 DNS）。
+	// 这里必须给超时：隧道内 DNS 不可达时无超时的 Background 会让 WriteTo 永久卡住。
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	t, err := s.target(ctx, addr)
 	if err != nil {
 		return err
 	}
