@@ -23,6 +23,13 @@ func newFDDevice(fd int) (*fdDevice, error) {
 	if fd < 0 {
 		return nil, errors.New("TUN fd 非法")
 	}
+	// 关键：先把 fd 设成非阻塞，再包成 os.File。
+	//
+	// Go 的 os.NewFile 只对"已经非阻塞"的 fd 接入 runtime netpoller；阻塞 fd 会退化成
+	// "占一个 OS 线程死等"，而 Close() 也打不断正在阻塞的 Read（VpnService 停掉 VPN
+	// 后这个读协程会永远卡住，退出时泄漏）。Android 文档对默认模式的说法前后不一致
+	// （.NET 封装文档写的是"默认非阻塞"），所以这里无条件设一次：已经是非阻塞就无副作用。
+	_ = setNonblock(fd)
 	f := os.NewFile(uintptr(fd), "tun-fd")
 	if f == nil {
 		return nil, errors.New("TUN fd 包装失败")

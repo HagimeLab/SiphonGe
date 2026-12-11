@@ -69,6 +69,7 @@ type Config struct {
 	FakeIP      bool          // 域名 → 假 IP，让域名规则在 TUN 路径上生效
 	FakeIPRange string        // 假 IP 网段，默认 198.19.0.0/16（必须避开 TUN 自己的网段）
 	Steal       bool          // 已有其它 TUN 在接管时仍然强制接管（默认拒绝，防止整机断网）
+	Sniff       bool          // 从首包嗅探 TLS SNI / HTTP Host，让域名规则在 IP 直连场景也生效
 	Logf        func(format string, a ...any)
 	// OnFatal 在"内核自己已经救不回来"的情况下被调用（目前是 TUN 网卡被系统删掉）。
 	// 上层据此退出进程并让守护进程（siphonge-svc）重建内核，而不是留一个假分流在跑。

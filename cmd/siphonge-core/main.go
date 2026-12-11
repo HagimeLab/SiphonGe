@@ -51,6 +51,7 @@ func main() {
 	tunDNSBypass := flag.Bool("tun-dns-bypass", true, "把系统自带 DNS 走物理链路（不进隧道，防止 DNS 重试风暴）")
 	tunFakeIP := flag.Bool("tun-fakeip", true, "域名 → 假 IP，让 DOMAIN/DOMAIN-SUFFIX 规则在 TUN 路径上生效")
 	tunFakeRange := flag.String("tun-fakeip-range", "198.19.0.0/16", "fake-ip 网段（不能与 -tun-ip 重叠）")
+	tunSniff := flag.Bool("tun-sniff", true, "从首包嗅探 TLS SNI / HTTP Host（IP 直连时也能命中域名规则）")
 	mixedPort := flag.Int("mixed", 0, "覆盖混合入站端口")
 	apiAddr := flag.String("api", "", "覆盖 external-controller 监听地址")
 	secret := flag.String("secret", "", "覆盖 API secret")
@@ -201,7 +202,7 @@ func main() {
 	tunCfg := tun.Config{
 		Name: *tunName, MTU: *tunMTU, Addr: *tunAddr, DNS: *tunDNS,
 		IPv6: *tunV6, Timeout: 5 * time.Minute, Verbose: *tunVerbose,
-		MaxUDP: *tunMaxUDP, MaxUDPPer: *tunMaxUDPPer, MaxTCP: *tunMaxTCP, DNSBypass: *tunDNSBypass, FakeIP: *tunFakeIP, FakeIPRange: *tunFakeRange, Steal: *tunSteal,
+		MaxUDP: *tunMaxUDP, MaxUDPPer: *tunMaxUDPPer, MaxTCP: *tunMaxTCP, DNSBypass: *tunDNSBypass, FakeIP: *tunFakeIP, FakeIPRange: *tunFakeRange, Steal: *tunSteal, Sniff: *tunSniff,
 	}
 	// TUN 网卡被系统删掉（睡眠唤醒/驱动重置）时，内核已经救不回来：
 	// 退出进程让守护进程重建，而不是留一个"路由指向不存在的隧道"的假分流在跑。

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/HagimeLab/SiphonGe/internal/netx"
+	"github.com/HagimeLab/SiphonGe/internal/sniff"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
@@ -31,6 +32,13 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
+
+// sniffBufPool 给首包嗅探用的缓冲：每个被嗅探的连接取一次，2KB 够装下
+// 带 SNI 的 ClientHello 与常见 HTTP 请求头，避免每次连接都新分配。
+var sniffBufPool = sync.Pool{New: func() any {
+	b := make([]byte, 2048)
+	return &b
+}}
 
 // newTun 建好共享状态（含 fake-ip 池），不碰设备也不建栈 —— 两者留给平台各做各的：
 // Windows 要先配地址/路由，Android 只需 startNetstack。
@@ -442,36 +450,102 @@ func (t *Tun) handleTCP(r *tcp.ForwarderRequest, dst netip.AddrPort) {
 	t.noteDst(dst)
 	host := t.hostOf(dst)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-	defer cancel()
-
-	conn, release, err := t.h.DialTCP(ctx, t.srcOf(r.ID()), dst, host)
-	if err != nil {
-		// 明确拒绝：直接 RST，别让应用傻等
-		t.logf("[TUN] tcp %s 拨号失败: %v", t.addrOf(dst, host), err)
-		r.Complete(true)
-		return
-	}
+	// 顺序很重要：先建端点把连接接住，再嗅探、再拨号。
+	// 旧顺序是"先拨号再建端点"，那时客户端首包还没人读，嗅探无从下手。
+	//
+	// src 必须在 Complete 之前取：Complete 之后 ForwarderRequest 就被回收了，
+	// 再调 r.ID() 直接空指针 panic（契约测试踩出来的）。
+	src := t.srcOf(r.ID())
 	var wq waiter.Queue
 	ep, gerr := r.CreateEndpoint(&wq)
 	if gerr != nil {
 		r.Complete(true)
-		release()
-		conn.Close()
 		return
 	}
 	r.Complete(false)
 	local := gonet.NewTCPConn(&wq, ep)
+	_ = local.SetDeadline(time.Time{})
+
+	// 嗅探：只有"没有域名上下文"才值得读首包。
+	// 走 fake-ip 时 hostOf 已经反查出了域名，再读一遍纯属浪费 200ms。
+	var prefix []byte
+	if t.cfg.Sniff && host == "" && sniffPort(dst.Port()) {
+		host, prefix = t.sniffHost(local)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+
+	conn, release, err := t.h.DialTCP(ctx, src, dst, host)
+	if err != nil {
+		// 明确拒绝：本地直接关掉，别让应用傻等
+		t.logf("[TUN] tcp %s 拨号失败: %v", t.addrOf(dst, host), err)
+		local.Close()
+		return
+	}
 	defer release()
 
-	_ = local.SetDeadline(time.Time{})
 	t.logf("[TUN] tcp %s", t.addrOf(dst, host))
-	// TCP 侧原先没有空闲超时（cfg.Timeout 只给了 UDP）：客户端不再发数据也不发 FIN 的
-	// 连接会一直占着 MaxTCP 配额，僵尸连接把 2048 吃满后新连接直接被丢。
-	// 只包 TUN 侧：这里超时后 Bidirectional 返回，两边连接一起关。
-	up, down := netx.Bidirectional(netx.WithIdle(local, t.tcpIdle()), conn)
+	// 嗅探读掉的字节必须原样送往下游，否则 TLS 握手会从半截开始。
+	var upSrc net.Conn = local
+	if len(prefix) > 0 {
+		upSrc = &prefixConn{Conn: local, prefix: prefix}
+	}
+	up, down := netx.Bidirectional(netx.WithIdle(upSrc, t.tcpIdle()), conn)
 	atomic.AddInt64(&t.up, up)
 	atomic.AddInt64(&t.down, down)
+}
+
+// sniffPort 只在明文/标准 TLS 端口上嗅探。
+// 其它端口（SSH、SMTP 这类服务端先说话的协议）读首包只会白等一个超时。
+func sniffPort(p uint16) bool {
+	switch p {
+	case 80, 443, 8080, 8443:
+		return true
+	}
+	return false
+}
+
+// sniffHost 从客户端首包里嗅探域名，返回（域名, 已读字节）。
+// 认不出来时域名留空、字节照样返回，由调用方原样回放。
+func (t *Tun) sniffHost(c net.Conn) (string, []byte) {
+	buf := sniffBufPool.Get().(*[]byte)
+	defer sniffBufPool.Put(buf)
+
+	_ = c.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	n, err := c.Read(*buf)
+	_ = c.SetReadDeadline(time.Time{})
+	if err != nil || n <= 0 {
+		if t.cfg.Verbose {
+			t.logf("[TUN] 嗅探没读到首包: n=%d err=%v", n, err)
+		}
+		return "", nil
+	}
+	prefix := append([]byte(nil), (*buf)[:n]...)
+	res, ok := sniff.Host(prefix)
+	if !ok {
+		return "", prefix
+	}
+	if t.cfg.Verbose {
+		t.logf("[TUN] 嗅探 %s → %s", res.Proto, res.Host)
+	}
+	return res.Host, prefix
+}
+
+// prefixConn 让"已经被嗅探读掉的首包"先于后续字节被读到。
+// 写、超时、关闭全部直通底层连接，只有 Read 多了个前置缓冲。
+type prefixConn struct {
+	net.Conn
+	prefix []byte
+}
+
+func (c *prefixConn) Read(p []byte) (int, error) {
+	if len(c.prefix) > 0 {
+		n := copy(p, c.prefix)
+		c.prefix = c.prefix[n:]
+		return n, nil
+	}
+	return c.Conn.Read(p)
 }
 
 // tcpIdle 是 TCP 侧的空闲超时。UDP 那个值（默认 5 分钟）对 TCP 偏短，

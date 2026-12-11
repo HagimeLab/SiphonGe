@@ -6,7 +6,9 @@
 package tun
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"io"
 	"net"
 	"net/netip"
@@ -70,15 +72,18 @@ func (d *fakeDevice) Close() error {
 
 // fakeHandler 记录选路调用，并按需给出 net.Pipe / 假 UDP 会话。
 type fakeHandler struct {
-	dialed  atomic.Int32
-	opened  atomic.Int32
-	lastDst atomic.Value // netip.AddrPort
+	dialed   atomic.Int32
+	opened   atomic.Int32
+	lastDst  atomic.Value // netip.AddrPort
+	lastHost atomic.Value // string：嗅探出来的域名
 }
 
 func (h *fakeHandler) DialTCP(ctx context.Context, src, dst netip.AddrPort, host string) (net.Conn, func(), error) {
 	h.dialed.Add(1)
 	h.lastDst.Store(dst)
-	c, _ := net.Pipe() // 另一端不读不写：握手由 netstack 自己做，数据面这里不关心
+	h.lastHost.Store(host)
+	c, pc := net.Pipe()
+	pc.Close() // 另一端不读不写：握手由 netstack 自己做，数据面这里不关心
 	return c, func() {}, nil
 }
 
@@ -138,6 +143,34 @@ func buildIPv4TCP(src, dst netip.AddrPort, flags header.TCPFlags, seq uint32) []
 	return b
 }
 
+// buildIPv4TCPAck 造第三个握手包（纯 ACK）：CreateEndpoint 要等到它才返回。
+func buildIPv4TCPAck(src, dst netip.AddrPort, seq, ack uint32) []byte {
+	b := make([]byte, header.IPv4MinimumSize+header.TCPMinimumSize)
+	ip := header.IPv4(b)
+	ip.Encode(&header.IPv4Fields{
+		TotalLength: uint16(len(b)),
+		TTL:         64,
+		Protocol:    uint8(header.TCPProtocolNumber),
+		SrcAddr:     tcpip.AddrFrom4(src.Addr().As4()),
+		DstAddr:     tcpip.AddrFrom4(dst.Addr().As4()),
+	})
+	ip.SetChecksum(^ip.CalculateChecksum())
+	tcpH := header.TCP(ip.Payload())
+	tcpH.Encode(&header.TCPFields{
+		SrcPort:    src.Port(),
+		DstPort:    dst.Port(),
+		SeqNum:     seq,
+		AckNum:     ack,
+		DataOffset: header.TCPMinimumSize,
+		Flags:      header.TCPFlagAck,
+		WindowSize: 65535,
+	})
+	xsum := header.PseudoHeaderChecksum(header.TCPProtocolNumber, ip.SourceAddress(), ip.DestinationAddress(), uint16(len(tcpH)))
+	tcpH.SetChecksum(0)
+	tcpH.SetChecksum(^tcpH.CalculateChecksum(xsum))
+	return b
+}
+
 func buildIPv4UDP(src, dst netip.AddrPort, payload []byte) []byte {
 	b := make([]byte, header.IPv4MinimumSize+header.UDPMinimumSize+len(payload))
 	ip := header.IPv4(b)
@@ -165,6 +198,10 @@ func buildIPv4UDP(src, dst netip.AddrPort, payload []byte) []byte {
 // ---------- 用例 ----------
 
 func startFakeTun(t *testing.T, h Handler) (*Tun, *fakeDevice) {
+	return startFakeTunWith(t, h, Config{})
+}
+
+func startFakeTunWith(t *testing.T, h Handler, base Config) (*Tun, *fakeDevice) {
 	t.Helper()
 	dev := newFakeDevice()
 	cfg := Config{
@@ -172,6 +209,9 @@ func startFakeTun(t *testing.T, h Handler) (*Tun, *fakeDevice) {
 		MTU:       1500,
 		Addr:      "198.18.0.1",
 		PrefixLen: 16,
+		Sniff:     base.Sniff,
+		Verbose:   base.Verbose,
+		Logf:      base.Logf,
 	}
 	tun := newTun(cfg, h, dev)
 	if err := tun.startNetstack(); err != nil {
@@ -195,7 +235,7 @@ func waitPkt(t *testing.T, dev *fakeDevice, d time.Duration) []byte {
 // SYN 进 → SYN-ACK 出，且 ACK 号 = 客户端 seq+1（说明握手确实由 netstack 完成）。
 func TestStackTCPHandshakeFromDevice(t *testing.T) {
 	h := &fakeHandler{}
-	_, dev := startFakeTun(t, h)
+	_, dev := startFakeTunWith(t, h, Config{Verbose: true, Logf: t.Logf})
 
 	app := netip.MustParseAddrPort("198.18.0.1:41000")
 	dst := netip.MustParseAddrPort("93.184.216.34:80")
@@ -222,6 +262,14 @@ func TestStackTCPHandshakeFromDevice(t *testing.T) {
 	}
 	if got, want := tcpH.AckNumber(), uint32(seq)+1; got != want {
 		t.Fatalf("ACK = %#x，想要 %#x", got, want)
+	}
+
+	// 关键顺序：CreateEndpoint 自己完成三次握手（发 SYN-ACK 并等 ACK），
+	// 所以 DialTCP 现在发生在第三个包之后 —— 客户端补一个 ACK 才会拨号。
+	dev.in <- buildIPv4TCPAck(app, dst, seq+1, tcpH.SequenceNumber()+1)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && h.dialed.Load() == 0 {
+		time.Sleep(5 * time.Millisecond)
 	}
 	if h.dialed.Load() == 0 {
 		t.Fatal("Handler.DialTCP 没被调用：forwarder 没接上")
@@ -322,4 +370,87 @@ func TestFDDeviceSinglePacketSemantics(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 	_ = devW.Close()
+}
+
+// sniffClientHello 造一个带 SNI 的最小 TLS ClientHello（只用于验证嗅探解析）。
+func sniffClientHello(sni string) []byte {
+	name := []byte(sni)
+	sn := binary.BigEndian.AppendUint16([]byte{0x00}, uint16(len(name)))
+	sn = append(sn, name...)
+	list := binary.BigEndian.AppendUint16(nil, uint16(len(sn)))
+	list = append(list, sn...)
+	ext := binary.BigEndian.AppendUint16(nil, 0x0000)
+	ext = binary.BigEndian.AppendUint16(ext, uint16(len(list)))
+	ext = append(ext, list...)
+
+	hs := binary.BigEndian.AppendUint16(nil, 0x0303)
+	hs = append(hs, make([]byte, 32)...)
+	hs = append(hs, 0x00)
+	hs = binary.BigEndian.AppendUint16(hs, 2)
+	hs = binary.BigEndian.AppendUint16(hs, 0x1301)
+	hs = append(hs, 0x01, 0x00)
+	hs = binary.BigEndian.AppendUint16(hs, uint16(len(ext)))
+	hs = append(hs, ext...)
+
+	body := []byte{0x01, byte(len(hs) >> 16), byte(len(hs) >> 8), byte(len(hs))}
+	body = append(body, hs...)
+	rec := []byte{0x16, 0x03, 0x01}
+	rec = binary.BigEndian.AppendUint16(rec, uint16(len(body)))
+	return append(rec, body...)
+}
+
+// 嗅探本体：读到首包 → 认出 SNI，同时把已读字节原样交出来；
+// prefixConn 必须先把这批字节吐出去，再去读底层连接（少一个字节 TLS 握手就废）。
+func TestSniffHostReadsSNIAndKeepsBytes(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	tn := &Tun{cfg: Config{Sniff: true, Verbose: true, Logf: t.Logf}}
+
+	hello := sniffClientHello("sniff.example.com")
+	go func() {
+		_, _ = server.Write(hello)
+		time.Sleep(200 * time.Millisecond)
+		server.Close()
+	}()
+
+	host, prefix := tn.sniffHost(client)
+	if host != "sniff.example.com" {
+		t.Fatalf("嗅探出的域名 = %q，想要 sniff.example.com", host)
+	}
+	if !bytes.Equal(prefix, hello) {
+		t.Fatalf("回放缓冲与首包不一致：%d vs %d 字节", len(prefix), len(hello))
+	}
+	pc := &prefixConn{Conn: client, prefix: prefix}
+	buf := make([]byte, len(hello))
+	if _, err := io.ReadFull(pc, buf); err != nil {
+		t.Fatalf("回放读取失败: %v", err)
+	}
+	if !bytes.Equal(buf, hello) {
+		t.Fatal("回放内容与原首包不一致")
+	}
+}
+
+// 客户端一直不发数据时不能把连接卡住：超时后照常返回空域名、不丢连接。
+func TestSniffHostTimesOutQuietly(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	tn := &Tun{cfg: Config{Sniff: true, Logf: t.Logf}}
+
+	start := time.Now()
+	host, prefix := tn.sniffHost(client)
+	if host != "" || prefix != nil {
+		t.Fatalf("没数据时不该有结果：host=%q prefix=%d", host, len(prefix))
+	}
+	if d := time.Since(start); d < 100*time.Millisecond || d > time.Second {
+		t.Fatalf("超时耗时 %v，期望 ~200ms", d)
+	}
+}
+
+func TestSniffPort(t *testing.T) {
+	for port, want := range map[uint16]bool{80: true, 443: true, 8080: true, 8443: true, 22: false, 25: false, 993: false} {
+		if got := sniffPort(port); got != want {
+			t.Fatalf("sniffPort(%d) = %v，想要 %v", port, got, want)
+		}
+	}
 }

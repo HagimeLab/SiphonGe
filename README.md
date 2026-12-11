@@ -2682,3 +2682,87 @@ adb shell "pkill -9 -x siphonge-core"; adb forward --remove-all
   不带 `-tun` 时 Mixed 入站照旧（`adb forward` 回打 `https://www.baidu.com` → `200`）。
 - 仍缺的那一步只有一个：Kotlin 侧 `VpnService` 把 fd 交进来（`Builder.addAddress/addRoute/addDnsServer` + `detachFd`），
   壳暂不做，按用户要求先只做内核。
+
+## 26. 补差距（一）：首包嗅探 + fd 非阻塞（2026-12-11）
+
+Gemini 给的「SiphonGe vs mihomo」清单里，第 2 项（WireGuard 出站）用户明确没有 wg 配置，
+第 4 项（完整 dns: 引擎）是 600~1000 行的独立工程，先不动。本轮只挑了两件性价比最高的：
+**首包嗅探**（清单里"必须补"的第 1 项）和**安卓 fd 非阻塞**（"安卓专项"里唯一一条真影响可用性的）。
+
+### 26.1 清单核对：已经有的 vs 真缺的
+
+Gemini 的纠偏部分逐条核过代码，结论一致：`url-test/fallback/load-balance`（`router.go:65-71`）、
+`SRC-PORT/PROCESS-PATH/SUB-RULE`（`rule/parse.go`）、UDP over TUN 空闲超时、`any:53` 劫持
+（迁到 `tun_stack.go` 后安卓复用）都已在。真缺的就是下面这张表。
+
+| 项 | 状态 | 说明 |
+| --- | --- | --- |
+| 首包嗅探（TLS SNI / HTTP Host） | **本轮已补** | 新包 `internal/sniff`，接在 TUN 选路前 |
+| 安卓 TUN 数据面 | 已补（`8db6d0c`） | 设备/Linux 侧完成，等 VpnService 注入 fd |
+| fd 非阻塞 | **本轮已补** | `os.NewFile` 前 `SetNonblock`，日志不再被阻塞读卡住 |
+| WireGuard 出站 | 未做 | 用户没有 wg 配置，400~600 行，先不写 |
+| 完整 `dns:` 引擎 | 未做 | DoH/DoT + nameserver-policy + fake-ip-filter，600~1000 行，独立一轮 |
+| IN-TYPE 规则 / `type: relay` 组 | 未做 | 各 30~100 行，等有真实订阅用到再加 |
+| TCP :53 劫持、`/cache/fakeip/flush` | 未做 | 前者要配套 DoT 服务端，后者要新 API 接口 |
+
+### 26.2 `internal/sniff`：只做两件事，且不许把字节吃掉
+
+TUN 上应用直连 IP（硬编码、自建 DoH、关掉 fake-ip）时，到我们手里只剩 `93.184.216.34:443`，
+`DOMAIN-SUFFIX`/`GEOSITE` 全部落空。嗅探就是把这条信息捡回来：
+
+- **TLS**：按 record→handshake→ClientHello→extensions 逐段走，只认 `server_name(0x0000)`，
+  记录层版本限定 `0x0301~0x0304`（SSLv3 直接跳过）。
+- **HTTP**：首行必须是已知方法，取 `Host:` 头或 `CONNECT` 行里的目标，剥掉 `:port`。
+- **IP 字面量一律拒绝**（`netip.ParseAddr` 能解出来的就不是嗅探结果），否则等于没嗅。
+- 所有切片都做长度夹取，**任意截断都不 panic**（单测对每个前缀长度都跑了一遍）。
+  这点很关键：真实网络里 ClientHello 被 TCP 分段是常态。
+
+### 26.3 `handleTCP` 顺序反转，顺手挖出三个真问题
+
+嗅探必须在"连接接住之后、选路之前"发生，所以 `handleTCP` 从「先拨号再建端点」改成
+「先建端点 → 嗅探 → 拨号 → 回放首包」。改的过程中踩到三件事，都写进注释了：
+
+1. **`CreateEndpoint` 自己完成三次握手**：它发 SYN-ACK 后**同步等客户端 ACK**，等不到就
+   2 秒后返回 `ErrAborted`。所以旧顺序的第一个后果是"SYN-ACK 要等拨号成功才发"——
+   一个慢节点（拨号 10 秒）会让客户端在握手阶段干等 10 秒。新顺序 SYN-ACK 立即回，
+   代价是拨号晚一个 RTT（真实链路几毫秒）。
+2. **`r.ID()` 必须在 `r.Complete(...)` 之前取**：Complete 会把 `segment` 置 nil，
+   之后再调 `ID()` 直接空指针 panic（契约测试打出来的 `0xc0000005`）。
+3. **嗅探只读一次、最多等 200ms**，且只在 80/443/8080/8443 上做。SSH/SMTP 这类
+   "服务端先说话"的端口读首包只会白等一个超时。读到的字节存在 `prefixConn`
+   前置缓冲里，先于后续字节吐给下游——少一个字节 TLS 握手就废。
+
+fake-ip 命中时 `hostOf` 已经反查出域名，不再嗅探（省一次 200ms 读和一次缓冲分配）。
+
+### 26.4 fd 非阻塞：Go 的 netpoller 只认非阻塞 fd
+
+`os.NewFile` 只有在 fd **已经**非阻塞时才会把它接进 runtime netpoller，否则退化成
+"Read 占住一个 OS 线程"，而且**阻塞中的 Read 不会被 `Close()` 打断**——VpnService
+停掉 VPN 后那个读协程会永远卡着。Android 文档对默认模式的说法前后不一致
+（.NET 封装文档写"默认非阻塞"），所以 `newFDDevice` 里无条件设一次
+（`nonblock_unix.go` 走 `syscall.SetNonblock`，Windows 侧 no-op），已是非阻塞则无副作用。
+
+### 26.5 测试
+
+`internal/tun` 的契约测试加了三处：
+
+- `TestStackTCPHandshakeFromDevice` 补了第三个包（纯 ACK）：新顺序下 DialTCP 发生在
+  握手完成之后，原来"看到 SYN-ACK 就断言 dialed>0"会假失败。
+- `TestSniffHostReadsSNIAndKeepsBytes`：net.Pipe 喂 ClientHello，断言域名 + 首包逐字节回放。
+- `TestSniffHostTimesOutQuietly` / `TestSniffPort`：超时 ~200ms 不卡连接、端口白名单。
+
+`internal/sniff` 另有 5 组单测（6 种垃圾输入 + 截断遍历 + HTTP 三种形态）。
+
+一个诚实的结论：**合成分段数据包（SYN 后直接带 payload）会被 netstack 丢掉**，试了纯 ACK
+前置、正确 seq/ack、校验和全部合规仍不通（`CreateEndpoint` 的握手期语义所致）。所以
+"首包能否穿过 netstack 到达嗅探点"这条只能靠真机/真实流量验证，单测停在嗅探函数本身。
+
+### 26.6 复跑与产物
+
+```powershell
+$env:GOSUMDB='off'; $env:GOTOOLCHAIN='local'; $env:GOFLAGS='-mod=mod'; $env:GOPROXY='off'
+go test -count=1 -timeout 150s ./internal/sniff ./internal/tun
+```
+
+20 包全绿。产物：core 17,392,128 / svc 7,660,544 / xraycfg 3,383,296 /
+android-arm64 17,563,942。新开关 `-tun-sniff`（默认开）。
