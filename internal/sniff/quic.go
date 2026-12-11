@@ -65,6 +65,7 @@ type quicInitial struct {
 	dcid     []byte
 	pnOffset int
 	length   int // 受保护的 packet number + payload 长度
+	end      int // 本包的结束偏移（pnOffset + length），后续 packet 从这里开始
 	salt     []byte
 }
 
@@ -128,13 +129,27 @@ func parseQUICInitial(b []byte) (*quicInitial, bool) {
 		return nil, false
 	}
 	p += n
+	// Length 超出 datagram 是畸形包：必须显式失败，不能把 datagram 尾当成包尾
+	// ——那是 iterator 阶段"跨包边界读密文"的来源。
 	if length < 20 || p+int(length) > len(b) {
 		return nil, false
 	}
-	return &quicInitial{pkt: b, version: ver, dcid: append([]byte(nil), dcid...), pnOffset: p, length: int(length), salt: salt}, true
+	return &quicInitial{
+		pkt:      b,
+		version:  ver,
+		dcid:     append([]byte(nil), dcid...),
+		pnOffset: p,
+		length:   int(length),
+		end:      p + int(length),
+		salt:     salt,
+	}, true
 }
 
 // decrypt 去头部保护 + AES-GCM 解包，返回明文帧。
+//
+// 所有切片都以 q.end（本包自己的结尾）为界，不用 len(q.pkt)：
+// coalesced datagram 里 q.pkt 会越过后面的包，按 datagram 长度取样本或密文
+// 会把下一个包的字节读进来。
 func (q *quicInitial) decrypt() ([]byte, bool) {
 	initialSecret := hkdfExtract(q.salt, q.dcid)
 	clientSecret := hkdfExpandLabel(initialSecret, "client in", 32)
@@ -147,7 +162,7 @@ func (q *quicInitial) decrypt() ([]byte, bool) {
 		return nil, false
 	}
 	sampleOff := q.pnOffset + 4
-	if sampleOff+16 > len(q.pkt) {
+	if sampleOff+16 > q.end {
 		return nil, false
 	}
 	mask := make([]byte, 16)
@@ -155,7 +170,7 @@ func (q *quicInitial) decrypt() ([]byte, bool) {
 
 	first := q.pkt[0] ^ (mask[0] & 0x0f)
 	pnLen := int(first&0x03) + 1
-	if q.pnOffset+pnLen > len(q.pkt) {
+	if q.pnOffset+pnLen > q.end {
 		return nil, false
 	}
 
@@ -174,10 +189,7 @@ func (q *quicInitial) decrypt() ([]byte, bool) {
 		nonce[11-i] ^= byte(pn >> (8 * uint(i)))
 	}
 
-	end := q.pnOffset + q.length
-	if end > len(q.pkt) {
-		end = len(q.pkt)
-	}
+	end := q.end
 	body := q.pkt[q.pnOffset+pnLen : end]
 
 	block, err := aes.NewCipher(key)
@@ -197,8 +209,9 @@ func (q *quicInitial) decrypt() ([]byte, bool) {
 
 // cryptoTLSHandshake 从明文帧里取出 CRYPTO 数据，拼成完整的 TLS ClientHello 消息体。
 //
-// Initial 里的帧顺序一般是 CRYPTO + PADDING；CRYPTO 可能被拆成多段（按 offset），
-// 所以先收集再按 offset 排序拼接。
+// 帧顺序不固定：客户端重传时 ACK 常排在 CRYPTO 前面，所以 ACK / ACK_ECN 必须按
+// 结构真解并跳过（见 quic_frame.go），不能像以前那样"遇到未知帧就放弃整包"。
+// CRYPTO 可能被拆成多段（按 offset），先收集再按 offset 排序拼接。
 func cryptoTLSHandshake(b []byte) ([]byte, bool) {
 	type chunk struct {
 		off uint64
@@ -208,13 +221,21 @@ func cryptoTLSHandshake(b []byte) ([]byte, bool) {
 	for len(b) > 0 {
 		typ, n := quicVarint(b)
 		if n == 0 {
-			break
+			break // 帧类型本身不完整：本包到此为止
 		}
 		b = b[n:]
 		switch typ {
-		case 0x00, 0x01: // PADDING / PING
+		case framePadding, framePing:
+			// PADDING 是单字节 0x00，PING 无字段；逐字节 continue 即可。
 			continue
-		case 0x06: // CRYPTO
+		case frameACK, frameACKECN:
+			used, ok := skipACKFrame(b, typ == frameACKECN)
+			if !ok {
+				// 畸形 ACK：位置已经不可信，放弃本包，绝不再往后读。
+				return nil, false
+			}
+			b = b[used:]
+		case frameCrypto:
 			off, n1 := quicVarint(b)
 			if n1 == 0 {
 				return nil, false
@@ -231,7 +252,8 @@ func cryptoTLSHandshake(b []byte) ([]byte, bool) {
 			chunks = append(chunks, chunk{off: off, b: b[:ln]})
 			b = b[ln:]
 		default:
-			// 其它帧（ACK 等）不影响 ClientHello，停止解析即可。
+			// 其它帧（STREAM / CONNECTION_CLOSE 等）在 Initial 里不该出现：
+			// 停止解析本包，但已经收集到的 CRYPTO 仍然可用。
 			b = nil
 		}
 	}
