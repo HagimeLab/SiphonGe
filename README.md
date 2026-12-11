@@ -4444,3 +4444,118 @@ Windows 实机（`bin\siphonge-core.exe`，混合入站 + API，不接管 TUN）
 - **跨 datagram 的 CRYPTO 重组**：ClientHello 被拆到多个 UDP 包时仍会漏。这是下一阶段，需要按连接（DCID）维护短生命周期重组状态，与本阶段"零跨包状态"的约束冲突，按要求在此暂停。
 - v2 的 coalesced 用例只覆盖了跨包结构（v1 的真实加密包 + v2 的结构包），没有造 v2 真包样本：需要 v2 的 salt/type 位以外的加密细节与真实客户端样本，本轮无此素材。
 - 拓扑上"Initial 之后跟 0-RTT 再跟 Initial"未单独造样本，但 `quicPacketSpan` 对 0-RTT 走的是同一条 Length 分支，Handshake 用例已覆盖该分支。
+
+## 51. QUIC Sniffer 第三阶段：跨 Datagram 的 CRYPTO 重组
+
+§50 收尾时明确留了一项："ClientHello 被拆到多个 UDP 包时仍会漏"。本节就是补这一块：新增 `internal/sniff/quic_reasm.go`，把同一连接、同一 QUIC Initial 密钥上下文里的 CRYPTO 片段按 offset 拼成完整的 TLS ClientHello，再交给既有的 SNI 解析。
+
+设计约束来自上一阶段的外部评审（组合键 + 资源上限），落地时按本仓库实际情况做了取舍，取舍点全部在 51.2/51.4 里写明。
+
+### 51.1 为什么不能只靠"再解一次包"
+
+QUIC 客户端在 Initial 里放 ClientHello，但 `CRYPTO` 帧的内容会被 UDP 分片：一个 1500 字节的 Initial 装不下完整的 ClientHello（带 key_share 的 ClientHello 常在 1200–2500 字节），于是客户端把 CRYPTO 拆成多条，一条一个 Initial 包。单个包能解出的只是流的一段，前面缺 offset 0 就无法解析 TLS 记录头。
+
+所以必须跨包保存"已收到的区间"，并且：
+
+- 不能只按四元组分组——同一源端口对同一目标可能先后跑两条 QUIC 连接（快速重连、Retry 后重建），它们的 DCID 不同、Initial 密钥不同，混在一起必然拼出垃圾。
+- 不能只按 DCID 分组——DCID 会轮换，且不同连接可能撞 8 字节随机值。
+
+### 51.2 连接键：四元组 + 版本 + DCID
+
+内部键 `quicReasmID` 由四段组成：
+
+| 字段 | 来源 | 作用 |
+| --- | --- | --- |
+| `conn` | 调用方传入的 `QUICConnKey{Src, Dst}` | 区分不同流；方向由 Src/Dst 顺序表达 |
+| `version` | Initial 头的 Version 字段 | v1/v2 密钥派生不同，不能混 |
+| `dcidLen` + `dcid[20]` | Initial 头的 DCID | 区分同一四元组上的并行/重建连接 |
+
+对外只暴露 `QUICConnKey`（四元组）。DCID 不进公开 API：它只有解开包头才知道，要求调用方解析等于把嗅探逻辑漏进数据面。TUN 侧因此完全不知道 DCID 的存在。
+
+`dcid[20]byte` 是定长数组而不是切片：`quicReasmID` 要当 map 键用，切片不可比较。
+
+Retry 前后的 Initial 用不同 DCID（客户端按服务端给的 new DCID 重发），天然分开，不需要额外判断。
+
+### 51.3 有界区间集合，不是 `map[offset][]byte`
+
+状态是 `[]cryptoChunk{off, data}`，按 `off` 排序并按"首尾相接或重叠"合并：
+
+- 插入新片段时先二分定位，再和所有相交区间逐字节比对；**相同内容允许重复**（UDP 重传很常见），**内容不同就判断这条上下文不可信，整条丢弃**——宁可漏一次嗅探，也不能把两条连接的数据拼成一条。
+- 合并后重算总字节数，超过 64 KiB 直接拒绝。
+- 只有 `ranges[0].off == 0` 且区间**首尾完全连续**才尝试拼装；有任何空洞就不输出（半截 ClientHello 解析出来的 SNI 是垃圾）。
+
+用有序区间而不是 map 的原因：map 天然无序，每次拼装都要排序；而且相邻小片段在 map 里会堆积成几十个键，合并成本反而更高。
+
+### 51.4 生命周期与资源上限
+
+| 上限 | 值 | 理由 |
+| --- | --- | --- |
+| 并发上下文 | 256 | QUIC 首包速率有限；超限直接放弃新连接嗅探，不影响转发 |
+| 单连接字节 | 64 KiB | ClientHello 通常 < 2 KiB，这个值只用来挡畸形 offset |
+| 空闲回收 | 3 s | QUIC 握手毫秒级完成，3 秒没有新片段就没意义了 |
+| 总生命周期 | 10 s | 挡住"持续有片段但永远拼不完整"的畸形流 |
+| 回收扫描间隔 | 500 ms | Sniff 在生产路径上，不能每包遍历整张表 |
+
+回收是**惰性的**：在 `Sniff` 入口顺带扫描，不额外开 goroutine。因此"完全没流量时过期状态会留在表里"——这是有意的，它们不占 CPU，且下一个包进来就会清掉；上限 256 保证内存有界。
+
+命中或判定不可信后立刻 `delete`，不给"已完成的连接"留状态。
+
+### 51.5 TUN 接入
+
+`internal/tun/udp_nat.go` 原来在建目标时调一次 `sniff.HostQUIC(payload)`，这里有个坑：`targetOf` 对已存在的 `targets[dst]` 直接早返回，拆包场景下第二个包走的就是早返回分支，重组器永远收不到后半段。
+
+改法：
+
+- 抽出 `natSess.sniffQUIC`，**每个"还没有域名"的上行包都调一次**（已存在目标的分支里也调）。
+- 廉价预判：载荷首字节 `0x80` 位不是长头就直接返回，普通 UDP 载荷在这一步被挡掉，不进重组器的锁。
+- `Tun` 加 `quicReasmOnce sync.Once` + `quicReasm *sniff.QUICReassembler`，首次使用才建；`udpNat.close()` 里 `Close()` 清空，避免停 TUN / 换网后旧连接的半截 CRYPTO 被下一次重建复用。
+- `host` 的读写在 run goroutine 内串行（`targetOf` 只在那里调），不加锁；`realIP` 仍走 `s.mu`。
+
+### 51.6 测试
+
+`internal/sniff/quic_reasm_test.go` 14 个用例，对应评审列出的 12 项并多补两项（单包直通、并发）：
+
+| 用例 | 覆盖点 |
+| --- | --- |
+| `SplitAcrossDatagrams` | 同一连接分两个 datagram 到达，第二段到达时命中 |
+| `OutOfOrder` | 后段先到、前段后到 |
+| `DuplicateSegment` | 完全重复的片段 |
+| `OverlapIdentical` | 部分重叠且内容相同 |
+| `ConflictDetected` | 重叠区内容不同 → 上下文作废（直接测状态机，Sniff 层因两个 ClientHello 前缀相同测不出） |
+| `Gap` | 中间有空洞时不输出 |
+| `TwoConnectionsIsolated` | 两个不同 DCID 并发 |
+| `SameConnDifferentDCID` | 同四元组不同 DCID 不混 |
+| `SameDCIDDifferentConn` | 不同四元组相同 DCID 不混 |
+| `Lifecycle` | 空闲 3 s / 总生命周期 10 s 后回收 |
+| `ContextLimit` | 256 条上限，超限放弃而不是挤掉别人 |
+| `ByteLimit` | 单连接 64 KiB 上限 |
+| `SinglePacketFastPath` | 单包完整时不建状态 |
+| `Concurrent` | 64 并发 Sniff + 8 并发 Close（配合 `-race`） |
+
+`internal/tun/udp_nat_test.go` 补一个 `BogusLongHeaderForwarded`：首字节碰巧带长头位的非 QUIC 载荷必须原样转发、不建状态、不改目标、不重复开会话。拆包行为本身在 sniff 层测（TUN 层要造真加密 QUIC 包得复制整套 HKDF/AES-GCM 构造，重复实现没有价值）。
+
+### 51.7 验证结果
+
+单元测试（Windows，`GOPROXY=off`，go1.27.5）：
+
+- `go test ./internal/sniff`：ok，0.715 s。
+- `go test -race ./internal/sniff ./internal/tun`：ok，1.764 s / 5.367 s，**无 data race 报告**。
+- 19 包全量：全绿，`internal/tun` 4.287 s。
+- `go vet ./internal/sniff ./internal/tun`：干净。
+- `gofmt -l`：新增/修改文件无输出（`internal/tun/fakeip_test.go`、`tun_windows.go` 早就缺文件末尾换行，属历史遗留，本轮没有顺手改）。
+
+构建：
+
+- `bin/siphonge-core.exe`：18,331,648 → **18,346,496**（+14,848）。
+- `bin/siphonge-core-android-arm64.exe`：18,415,910 → **18,546,982**（+131,072，按 64 KiB 页对齐）。
+- 符号检查（Latin1 检索）：`QUICReassembler`、`(*QUICReassembler).Sniff`、`quicSniffer`、`sniffQUIC` 在 Windows 与 Android 产物内均存在。
+
+**Windows TUN 实机本轮未跑**：改动只涉及嗅探路径与一个生命周期钩子，不影响转发主路径；但"真机拆包 ClientHello 能否识别"这一条没有实测数据，记为待验证项（见 51.8）。
+
+### 51.8 明确未做 / 已知限制
+
+- **没有完整 QUIC Connection Tracking**：不做连接迁移合并（四元组变了就是新上下文），不做 Retry 前后拼接，不跟踪 0-RTT。第一版只解决"一次握手的 ClientHello 拼齐"。
+- **无流量时不主动回收**：过期上下文要等下一个包进来才清。内存有 256 × 64 KiB 硬上限，可以接受。
+- **Windows TUN 实机拆包场景未验证**：需要真实客户端（Chrome / quic-go）在同一网络下产生拆包 ClientHello，本轮没有构造该场景。
+- **还没做的方向**：跨 datagram 的 Handshake 层重组（把 SERVER HELLO 也拼起来，用于按 SNI 反查连接）、QUIC 连接迁移跟踪。前者是"嗅探更多"，后者是"跟踪更准"，都不影响当前转发。
+- `internal/tun` 那次偶发 FAIL（19 包并行时出现过一次，堆栈指向 `TestUDPNatNoReplyShortIdle`）仍未定位，本轮单跑与全量复跑均通过，保留为独立待办。
