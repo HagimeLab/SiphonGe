@@ -449,9 +449,10 @@ func main() {
 
 	// TUN 放在入站/API 都起来之后：它一开就接管全网，前面任何一步失败都不该先把网断掉。
 	// 运行期由 tunCtl 管：-tun 决定启动时是否直接接管，PATCH /configs 可以随时起停。
-	tc := &tunCtl{cfg: tunCfg, r: r, tm: tm, statePath: *tunState}
+	tc := &tunCtl{cfg: tunCfg, r: r, tm: tm, statePath: *tunState, dns: dnsEng}
 	as.SetTUN(tc)
-	as.SetTUNFD(tc) // Android 换网热替换 fd；其它平台没注入时 PUT /tun/fd 明确拒绝
+	as.SetTUNFD(tc)        // Android 换网热替换 fd；其它平台没注入时 PUT /tun/fd 明确拒绝
+	as.SetNetworkReset(tc) // POST /network/reset：不换 fd 也能把出站赶回新网络
 	as.SetDNS(dnsEng)
 	as.SetFakeIP(tc)
 	defer tc.Close()

@@ -14,8 +14,12 @@ import (
 	"github.com/HagimeLab/SiphonGe/internal/tun"
 )
 
+// dnsFlusher 是换网清理所需的 DNS 能力（dnsx.Engine 满足）。
+type dnsFlusher interface {
+	FlushCache() int
+}
+
 // tunCtl 是 TUN 的运行期开关。
-//
 // 之前 TUN 只能在进程启动时由 -tun 决定，切换意味着重启内核：连接全断、系统代理闪一下。
 // 现在 PATCH /configs {"tun":{"enable":true|false}} 就能起停，状态集中在这一个 mutex 里，
 // 保证两件必须成立的事：
@@ -27,6 +31,9 @@ type tunCtl struct {
 	r   *router.Router
 	tm  *trafficSrc
 	cur *tun.Tun
+
+	// dns 非空时换网后顺手清一次本地解析缓存（换网后 CDN 就近结果会变）。
+	dns dnsFlusher
 
 	// statePath 非空时把开关状态落盘：内核崩溃由守护进程重建后还能回到用户想要的状态。
 	// 只有显式传了 -tun-state 才启用，手工跑 siphonge-core 不会因为历史状态突然接管全网。
@@ -94,11 +101,37 @@ func (c *tunCtl) ReplaceTunFD(fd int, reset bool) error {
 		return err
 	}
 	if reset {
-		if n := track.Default().CloseAll(); n > 0 {
-			log.Printf("[TUN] 换网：已断开 %d 条挂在旧网络上的连接，等待应用重拨", n)
-		}
+		c.resetNetworkLocked()
 	}
 	return nil
+}
+
+// resetNetworkLocked 是换网处置的公共实现（调用方已持锁）：
+// 断开在途连接 → 清出站持久连接 → 清 DNS 缓存。返回断开条数与重置出站数。
+func (c *tunCtl) resetNetworkLocked() (closed, reset int) {
+	if n := track.Default().CloseAll(); n > 0 {
+		log.Printf("[TUN] 换网：已断开 %d 条挂在旧网络上的连接，等待应用重拨", n)
+		closed = n
+	}
+	// 出站持有的持久连接不看 tracker：hy2/tuic 的 QUIC 会话、VMess 的 MUX 流池、
+	// WireGuard 的隧道与 bind 都得各自清掉，否则换网后仍在旧路径上僵着。
+	if n := c.r.ResetNetwork(); n > 0 {
+		log.Printf("[TUN] 换网：已重置 %d 个带持久连接的出站", n)
+		reset = n
+	}
+	// 本地 DNS 缓存里还留着上一张网的运营商 CDN 解析结果，一并清掉。
+	if c.dns != nil {
+		c.dns.FlushCache()
+	}
+	return closed, reset
+}
+
+// ResetNetwork 供控制面 POST /network/reset：不换 fd（非 TUN 模式、或同 fd 换网）
+// 也想让出站回到新网络时用。
+func (c *tunCtl) ResetNetwork() (closed, reset int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.resetNetworkLocked()
 }
 
 // TunFDGen 返回当前设备代；TUN 未运行时为 0。

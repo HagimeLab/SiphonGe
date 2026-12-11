@@ -54,6 +54,17 @@ type TUNFDReplacer interface {
 	TunFDGen() uint64
 }
 
+// NetworkResetter 由上层注入，承接 POST /network/reset。
+//
+// 与 PUT /tun/fd 的 reset 分开：那个绑在"换 fd"上（Android VpnService 才用），
+// 而手机从 Wi-Fi 切蜂窝、笔记本换网卡、甚至同一个 fd 换了底层网络，都只需要
+// "把出站的持久连接赶回新网络"，不需要动 TUN 设备。
+type NetworkResetter interface {
+	// ResetNetwork 断开在途连接 + 清出站持久连接 + 清 DNS 缓存。
+	// 返回 (断开的连接数, 被重置的出站数)。
+	ResetNetwork() (closed int, reset int)
+}
+
 // InboundControl 由上层注入，承接 PATCH /configs 里的 mixed-port / allow-lan / bind-address。
 //
 // 语义是"换监听器"而不是"换配置"：Rebind 失败必须保持旧监听器继续服务，
@@ -106,6 +117,9 @@ type Server struct {
 
 	// fdswap 非空时，PUT /tun/fd 才能热替换 TUN 设备（Android VpnService 换网）。
 	fdswap TUNFDReplacer
+
+	// netreset 非空时，POST /network/reset 才能把出站赶回新网络（不涉及 fd）。
+	netreset NetworkResetter
 
 	// fake 非空时，POST /cache/fakeip/flush 才能清 fake-ip 映射。
 	fake FakeIPFlusher
@@ -177,6 +191,7 @@ func New(addr, secret string, r *router.Router, cfg *config.Config, t Traffic) *
 	mux.HandleFunc("GET /providers/rules", s.wrap(s.getRuleProviders))
 	mux.HandleFunc("POST /cache/fakeip/flush", s.wrap(s.flushFakeIP))
 	mux.HandleFunc("PUT /tun/fd", s.wrap(s.putTunFD))
+	mux.HandleFunc("POST /network/reset", s.wrap(s.postNetworkReset))
 	mux.HandleFunc("GET /dns/query", s.wrap(s.dnsQuery))
 	mux.HandleFunc("POST /cache/dns/flush", s.wrap(s.flushDNSCache))
 	mux.HandleFunc("PUT /providers/rules/{name}", s.wrap(s.refreshRuleProvider))
@@ -197,6 +212,23 @@ func (s *Server) SetTUN(c TUNController) { s.tuns = c }
 
 // SetTUNFD 注入 TUN 设备热替换（不注入时 PUT /tun/fd 返回 501）。
 func (s *Server) SetTUNFD(c TUNFDReplacer) { s.fdswap = c }
+
+// SetNetworkReset 注入换网清理（不注入时 POST /network/reset 返回 501）。
+func (s *Server) SetNetworkReset(r NetworkResetter) { s.netreset = r }
+
+// postNetworkReset 让出站整体回到当前网络：壳在 onAvailable / 网络切换回调里调一次。
+//
+// 语义刻意与 PUT /tun/fd 对齐但更窄：不动 TUN 设备、不重载配置、不写状态文件，
+// 只断开在途连接、清出站的持久连接与 DNS 缓存，下一次拨号自然走新网络。
+func (s *Server) postNetworkReset(w http.ResponseWriter, r *http.Request) error {
+	if s.netreset == nil {
+		return fmt.Errorf("当前实例未启用换网清理")
+	}
+	closed, reset := s.netreset.ResetNetwork()
+	log.Printf("[API] 换网清理：断开 %d 条连接，重置 %d 个出站", closed, reset)
+	writeJSON(w, http.StatusOK, map[string]any{"closed": closed, "reset": reset})
+	return nil
+}
 
 // SetFakeIP 注入 fake-ip 清理器（不注入时 POST /cache/fakeip/flush 返回 400）。
 func (s *Server) SetFakeIP(f FakeIPFlusher) { s.fake = f }

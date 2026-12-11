@@ -3572,3 +3572,47 @@ Gemini 给的顺序最后一项：`dns.listen` 涉及独立监听与热重载生
 体积：core 18,175,488 → **18,183,680**；android-arm64 18,284,838 → **18,284,838**（未变）。
 
 **环境干扰项（非内核问题）**：本机残留的 `Mihomo`（Meta Tunnel）适配器仍带一条 metric 0 的默认路由（`if=89 → 198.18.0.2`），会让一部分出站直连走死链（第一次 TUN 冒烟里 curl 全是 000、`downloadTotal=0` 就是这个原因）。验证时改用"DNS 经 TUN + 目标落本机回环"的写法绕开外网；残留适配器是否禁用仍待用户决定。
+## 37. 安卓换网（二）：出站 `ResetNetwork` + `POST /network/reset`（2026-12-11）
+
+§36 只解决了"TUN 设备换成新 fd"，但出站手里还攥着一堆挂在旧网络上的持久连接：Hysteria2/TUIC 的 QUIC 会话（含认证态）、VMess 的 MUX.Cool 流池、XHTTP 的 TCP/h2/h3 连接池、WireGuard 的隧道设备与外层 UDP bind。这些**不会自己失效**，只会让换网后的应用干等到超时。
+
+**为什么不能复用 `Close()`**：`Close()` 是永久关闭语义（WireGuard 置 `closed=true`、之后 `Dial` 直接报错；hy2/tuic 推进 epoch 且节点被判死），只适合热重载/退出。换网需要的是"清连接但出站仍可用"，所以加了可选接口：
+
+```go
+type NetworkResetter interface{ ResetNetwork() }
+```
+
+**各出站的实现**
+
+| 出站 | ResetNetwork 做什么 |
+| --- | --- |
+| Hysteria2 / TUIC | 复用 `Close()` 的 `epoch++` + 丢会话（不置死），下次拨号在新网络上重新 QUIC 握手 + 重新认证 |
+| VLESS | 只清 XHTTP 池（`entries` / h2 / h3 transport / UDP socket），池对象保留 |
+| VMess | 清 MUX.Cool 流池（`mux.closeAll()`）+ XHTTP 池 |
+| WireGuard | 退回"未启动"：关 dev/bind、清 `net`、清解析出来的 `endpoint`、`started=false`、**清 `startErr`**（上次失败可能就是旧网络造成的），不置 `closed` |
+| SS / Trojan / SOCKS5 / HTTP / Direct / Reject | 每请求一条连接、没有池，不实现（`SupportsNetworkReset` 返回 false） |
+
+WireGuard 选择"退回未启动"而不是"重开 bind"：换网后 `server` 是域名时 CDN/双栈很可能给出不同 IP，必须重新解析一遍 `endpoint` 才能连对。
+
+**Router 层**：`Router.ResetNetwork() int` 遍历当前快照的 `nodes` + `relays`，同一出站只清一次（`dialer-proxy` 是把拨号函数注入原对象、不包装类型，所以断言能直击真出站）。`relayChain.ResetNetwork()` 再把清理下传到链上每一跳——否则前置节点的 QUIC 还在旧路径上僵着。
+
+**控制面**：新增 `POST /network/reset`（`{"closed":N,"reset":M}`）。语义刻意比 `PUT /tun/fd` 窄：不动 TUN 设备、不重载配置、不写状态文件，只做三件事——`track.CloseAll()` 断开在途连接、`Router.ResetNetwork()` 清出站持久连接、`dnsReloader.FlushCache()` 清本地解析缓存（换网后运营商就近 CDN 结果会变）。壳在 `onAvailable` / 网络切换回调里调一次即可；`PUT /tun/fd` 的 `reset:true` 内部走同一段逻辑。
+
+**验证**
+
+| 项目 | 结果 |
+| --- | --- |
+| `TestTuicResetNetworkRedials` | 真 TUIC 服务端：Dial 成功 → `ResetNetwork`（epoch 推进、会话清空）→ 再次 Dial 重新握手成功、隧道数据 `HELLO` |
+| `TestHysteria2ResetNetworkKeepsUsable` | 指向 `127.0.0.1:1`：Reset 两次幂等、会话为 nil、后续 Dial 报的是网络错而不是"已关闭" |
+| `TestWireGuardResetNetworkRebuildsTunnel` | 真 wg 回环服务端：拨号取到 `WG-OK` → Reset（dev/bind/net 全释放、endpoint 清空、`started=false`、不置 closed）→ 再拨号重新解析 + 新 bind + 新握手仍取到 `WG-OK`；`Close()` 后 Reset 不会复活 |
+| `TestRouterResetNetworkCoversNodesAndRelays` | nodes + relays 去重计数、链内下传、不误调 `Close`、可重复调用、空快照返回 0 |
+| `TestRouterResetNetworkOnBuiltSnapshot` | 按配置构建 hy2 节点 + relay 组：两处都实现 `NetworkResetter`，清理数 = 2 |
+| `TestPostNetworkReset*`（api） | 200 + 统计透传、重复调用、未注入报错、缺 token 401 且不执行 |
+| Windows 实机（wg 回环 + core 17961/19161） | 经 wg 出站 `curl http://wgtest.example:18082/` → 200；`POST /network/reset` → `closed=0 reset=1`（wg 被清），日志出现 `[WireGuard] wg-loop 已启动` 重新解析 endpoint，再 curl 仍 200 |
+| 同上，先持有一条 CONNECT 长连接 | `POST /network/reset` → `closed=1 reset=1`，持有端读到 EOF（0 字节）被断开，随后 curl 200 说明隧道已重建 |
+| Windows `PUT /tun/fd` | 仍按平台闸拒绝（`ExternalFD=false`），reset 语义没被这次改动带歪 |
+| 19 包 `go test` | 全绿（`internal/dnsx` 的 `TestListenFramesRejectsBadLength` 首次因 Windows 保留端口段偶发 bind 失败，单跑通过） |
+
+体积：core 18,183,680 → **18,192,384**；android-arm64 18,284,838 → **18,350,374**。
+
+收尾：进程 0 / 适配器 0 / `0.0.0.0/1` 路由 0 / 系统代理 `ProxyEnable=0`。
