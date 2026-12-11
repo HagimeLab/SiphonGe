@@ -25,14 +25,16 @@ const (
 	KDstPort       Kind = "DST-PORT"
 	KSrcPort       Kind = "SRC-PORT"
 	KNetwork       Kind = "NETWORK"
-	KProcessName   Kind = "PROCESS-NAME"
-	KProcessPath   Kind = "PROCESS-PATH"
-	KRuleSet       Kind = "RULE-SET"
-	KSubRule       Kind = "SUB-RULE"
-	KAnd           Kind = "AND"
-	KOr            Kind = "OR"
-	KNot           Kind = "NOT"
-	KMatch         Kind = "MATCH"
+	// KInType 按入站协议分流：HTTP / SOCKS5 / TUN（mixed 入站会按实际握手协议分别给出）。
+	KInType      Kind = "IN-TYPE"
+	KProcessName Kind = "PROCESS-NAME"
+	KProcessPath Kind = "PROCESS-PATH"
+	KRuleSet     Kind = "RULE-SET"
+	KSubRule     Kind = "SUB-RULE"
+	KAnd         Kind = "AND"
+	KOr          Kind = "OR"
+	KNot         Kind = "NOT"
+	KMatch       Kind = "MATCH"
 )
 
 // Entry 是一条解析后的规则，Idx 为其在原始规则列表中的下标（用于维持"第一条命中"语义）。
@@ -69,6 +71,7 @@ type Ctx struct {
 	SrcPort uint16
 	SrcIP   []byte
 	Network string // tcp | udp
+	Inbound string // 入站协议：HTTP | SOCKS5 | TUN（IN-TYPE 规则用）
 	Process string
 }
 

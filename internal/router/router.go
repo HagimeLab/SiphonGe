@@ -105,6 +105,9 @@ type Snapshot struct {
 	engine *rule.Engine
 	nodes  map[string]outbound.Outbound
 	groups map[string]*Group
+	// relays 是 type: relay 组的成品链（键为组名）。链上的成员是独立复制的实例，
+	// 不参与 dialer-proxy 复用与热重载过户，退休时由 Snapshot 统一关掉。
+	relays map[string]outbound.Outbound
 	order  []string
 	// hops 是"节点名 → dialer-proxy 下一跳名"，只给连接追踪展示用（解析本身在拨号时做）。
 	hops map[string]string
@@ -156,6 +159,10 @@ func (s *Snapshot) close() {
 			if skip[ob] {
 				continue // 已经过户给下一代快照，关它等于掐断新配置的会话
 			}
+			_ = ob.Close()
+		}
+		// relay 组的成员是独立实例，不在 nodes 里，单独关
+		for _, ob := range s.relays {
 			_ = ob.Close()
 		}
 		if s.reg != nil {
@@ -221,6 +228,13 @@ func (s *Snapshot) resolve(name string, depth int) outbound.Outbound {
 		return s.nodes["REJECT"]
 	}
 	if g, ok := s.groups[name]; ok {
+		// relay 组不是"选一个成员"，而是整条链，必须整组返回
+		if strings.EqualFold(g.Type, "relay") {
+			if ob, ok := s.relays[name]; ok {
+				return ob
+			}
+			return s.nodes["DIRECT"]
+		}
 		return s.resolve(g.Pick(), depth+1)
 	}
 	if ob, ok := s.nodes[name]; ok {
@@ -241,6 +255,12 @@ func (s *Snapshot) resolveChain(name string, depth int, chain []string) (outboun
 		return s.nodes[name], append(chain, name)
 	}
 	if g, ok := s.groups[name]; ok {
+		if strings.EqualFold(g.Type, "relay") {
+			if ob, ok := s.relays[name]; ok {
+				return ob, append(chain, name)
+			}
+			return s.nodes["DIRECT"], append(chain, "DIRECT")
+		}
 		return s.resolveChain(g.Pick(), depth+1, append(chain, name))
 	}
 	if ob, ok := s.nodes[name]; ok {
@@ -332,6 +352,7 @@ func (r *Router) build(c *config.Config, eng *rule.Engine) (*Snapshot, error) {
 		engine: eng,
 		nodes:  make(map[string]outbound.Outbound, len(c.Proxies)+2),
 		groups: make(map[string]*Group, len(c.ProxyGroups)),
+		relays: make(map[string]outbound.Outbound, 2),
 		hops:   make(map[string]string),
 		fp:     make(map[string]string, len(c.Proxies)),
 		reg:    r.ret,
@@ -398,6 +419,34 @@ func (r *Router) build(c *config.Config, eng *rule.Engine) (*Snapshot, error) {
 			s.order = append(s.order, p.Name)
 		}
 	}
+	// relay 组必须在 dialer-proxy 接线之前建好：下一跳可能直接指向 relay 组。
+	byName := make(map[string]config.Proxy, len(c.Proxies))
+	for _, p := range c.Proxies {
+		byName[p.Name] = p
+	}
+	groupNames := make(map[string]bool, len(c.ProxyGroups))
+	for _, g := range c.ProxyGroups {
+		groupNames[g.Name] = true
+	}
+	for _, g := range c.ProxyGroups {
+		if !strings.EqualFold(g.Type, "relay") {
+			continue
+		}
+		relayMembers := make([]string, 0, len(g.Proxies))
+		seen := make(map[string]bool, len(g.Proxies))
+		for _, m := range g.Proxies {
+			if m == "" || seen[m] {
+				continue
+			}
+			seen[m] = true
+			relayMembers = append(relayMembers, m)
+		}
+		s.relays[g.Name] = s.buildRelay(g.Name, relayMembers, byName, groupNames)
+		if u, ok := s.relays[g.Name].(*outbound.Unsupported); ok {
+			c.Stats.Warnings = append(c.Stats.Warnings, fmt.Sprintf("分组 %s: relay %s", g.Name, u.Reason()))
+		}
+	}
+
 	// dialer-proxy 必须在节点与分组都建好之后接线：下一跳可能是分组。
 	s.wireDialerProxies()
 	for _, p := range c.Proxies {
@@ -597,6 +646,11 @@ func (r *Router) SelectGroup(group, member string) bool {
 	}
 	g, ok := s.groups[group]
 	if !ok || !g.has(member) {
+		return false
+	}
+	// relay 组是固定顺序的链，没有"选一个"的语义：面板发来的切换必须明确失败，
+	// 否则用户以为切了，实际流量还按原链走。
+	if strings.EqualFold(g.Type, "relay") {
 		return false
 	}
 	g.set(member)

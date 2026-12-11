@@ -217,6 +217,8 @@ func startFakeTunWith(t *testing.T, h Handler, base Config) (*Tun, *fakeDevice) 
 		Sniff:     base.Sniff,
 		Verbose:   base.Verbose,
 		Logf:      base.Logf,
+		// 需要验 :53 开关的用例靠这个字段
+		DNSHijackOff: base.DNSHijackOff,
 	}
 	tun := newTun(cfg, h, dev)
 	if err := tun.startNetstack(); err != nil {

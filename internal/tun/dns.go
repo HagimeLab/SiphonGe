@@ -3,6 +3,7 @@ package tun
 import (
 	"context"
 	"encoding/binary"
+	"io"
 	"net"
 	"net/netip"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 	"gvisor.dev/gvisor/pkg/waiter"
 
@@ -40,6 +42,15 @@ const (
 	dnsWaiterTTL = dnsForwardTTL + dnsDirectTTL + time.Second
 	dnsCacheMax  = 4096
 	dnsMaxLive   = 256 // DNS 自己的并发上限，与数据面 UDP 完全隔离
+)
+
+const (
+	// DNS over TCP：单次读的超时、单条连接处理的查询数上限、单条报文长度上限。
+	// 查询数上限是为了让客户端复用连接时不会把协程长期占住；到上限就主动关，
+	// 客户端会自己重开一条（DoT/DoH 那种长连接本来也不走 :53/tcp）。
+	dnsTCPIdle       = 10 * time.Second
+	dnsTCPMaxQueries = 8
+	dnsTCPMaxMsg     = 4096
 )
 
 type dnsEntry struct {
@@ -281,6 +292,21 @@ func (t *Tun) handleDNS(r *udp.ForwarderRequest, dst netip.AddrPort) {
 		return
 	}
 	q := append([]byte(nil), buf[:n]...)
+	resp := t.answerDNS(q, dst)
+	if resp == nil {
+		resp = servFail(q)
+	}
+	if resp != nil {
+		_, _ = local.Write(resp)
+	}
+}
+
+// answerDNS 是一条查询的完整应答路径：fake-ip → 缓存/single-flight → 隧道 → 直连兜底。
+// 返回 nil 表示彻底失败（调用方回 SERVFAIL）。
+//
+// UDP 与 TCP(:53) 两条入站共用它：两条路的语义必须完全一致，否则"UDP 回 fake-ip、
+// TCP 回真 IP"会让应用看到两套互相矛盾的解析结果（同一域名在不同协议下不同 IP）。
+func (t *Tun) answerDNS(q []byte, dst netip.AddrPort) []byte {
 	key := dnsKey(q)
 	t.initDNS()
 
@@ -297,15 +323,13 @@ func (t *Tun) handleDNS(r *udp.ForwarderRequest, dst netip.AddrPort) {
 				}
 				if resp := fakeAAnswer(q, qend, t.fake.Get(name)); resp != nil {
 					atomic.AddInt64(&t.fakeHit, 1)
-					_, _ = local.Write(resp)
-					return
+					return resp
 				}
 			case 28: // AAAA
 				// AAAA 一律回空逼 IPv4（内核自己的域名也一样，别让出站去拨 IPv6）
 				if resp := emptyAnswer(q, qend); resp != nil {
 					atomic.AddInt64(&t.fakeHit, 1)
-					_, _ = local.Write(resp)
-					return
+					return resp
 				}
 			}
 		}
@@ -315,35 +339,28 @@ func (t *Tun) handleDNS(r *udp.ForwarderRequest, dst netip.AddrPort) {
 		cached, wait, leader := t.dns.begin(key)
 		if cached != nil {
 			atomic.AddInt64(&t.dnsHit, 1)
-			_, _ = local.Write(withTxID(cached, q))
-			return
+			return withTxID(cached, q)
 		}
 		if !leader {
 			select {
 			case resp := <-wait:
 				if resp != nil {
-					_, _ = local.Write(withTxID(resp, q))
-					return
+					return withTxID(resp, q)
 				}
 			case <-time.After(dnsWaiterTTL):
 			}
-			_, _ = local.Write(servFail(q))
-			return
+			return servFail(q)
 		}
 		resp := t.dnsResolve(q, dst, t.fake != nil)
 		t.dns.finish(key, resp) // 无论成败都要放行等待者
-		if resp != nil {
-			_, _ = local.Write(resp)
-		} else {
-			_, _ = local.Write(servFail(q))
+		if resp == nil {
+			return servFail(q)
 		}
-		return
+		return resp
 	}
 
 	// 解析不出 question 的报文（极少见）：裸转发一次
-	if resp := t.dnsResolve(q, dst, t.fake != nil); resp != nil {
-		_, _ = local.Write(resp)
-	}
+	return t.dnsResolve(q, dst, t.fake != nil)
 }
 
 // dnsResolve 先走隧道；失败再直连兜底。返回完整应答报文。
@@ -379,6 +396,69 @@ func (t *Tun) dnsResolve(q []byte, dst netip.AddrPort, directFirst bool) []byte 
 	return nil
 }
 
+// handleTCPDNS 处理回退到 TCP 的 DNS（UDP 被丢/超时后，Windows 与多数解析器会自动改走 :53/tcp）。
+//
+// 不接管这条路的后果很具体：TCP:53 会被当成普通 TCP 连接拨到上游，一是绕过 fake-ip
+// 与缓存，二是拿到的是真 IP，同一域名在 UDP/TCP 两条路上给出两套答案。
+// 长度前缀是 DNS over TCP 的帧格式（2 字节大端），一条连接可以串多个查询。
+func (t *Tun) handleTCPDNS(r *tcp.ForwarderRequest, dst netip.AddrPort) {
+	if n := atomic.AddInt64(&t.dnsLive, 1); n > dnsMaxLive {
+		atomic.AddInt64(&t.dnsLive, -1)
+		atomic.AddInt64(&t.tcpDrop, 1)
+		r.Complete(true)
+		return
+	}
+	defer atomic.AddInt64(&t.dnsLive, -1)
+	t.noteDst(dst)
+
+	var wq waiter.Queue
+	ep, gerr := r.CreateEndpoint(&wq)
+	if gerr != nil {
+		r.Complete(true)
+		return
+	}
+	r.Complete(false)
+	local := gonet.NewTCPConn(&wq, ep)
+	defer local.Close()
+	t.serveDNSStream(local, dst)
+}
+
+// serveDNSStream 是 DNS over TCP 的帧循环：读到 2 字节长度 + 报文 → 应答 → 回写同样格式。
+// 单独拆出来是为了能用 net.Pipe 直接测（不依赖 netstack 与管理员）。
+func (t *Tun) serveDNSStream(rw net.Conn, dst netip.AddrPort) {
+	var hdr [2]byte
+	for i := 0; i < dnsTCPMaxQueries; i++ {
+		_ = rw.SetReadDeadline(time.Now().Add(dnsTCPIdle))
+		if _, err := io.ReadFull(rw, hdr[:]); err != nil {
+			return
+		}
+		n := int(binary.BigEndian.Uint16(hdr[:]))
+		if n < 12 || n > dnsTCPMaxMsg {
+			return // 长度非法：直接把连接关掉，别在这里分配奇怪大小的缓冲
+		}
+		q := make([]byte, n)
+		if _, err := io.ReadFull(rw, q); err != nil {
+			return
+		}
+		resp := t.answerDNS(q, dst)
+		if resp == nil {
+			resp = servFail(q)
+		}
+		if resp == nil || len(resp) > dnsTCPMaxMsg {
+			return
+		}
+		out := make([]byte, 2+len(resp))
+		binary.BigEndian.PutUint16(out[:2], uint16(len(resp)))
+		copy(out[2:], resp)
+		_ = rw.SetWriteDeadline(time.Now().Add(dnsTCPIdle))
+		if _, err := rw.Write(out); err != nil {
+			return
+		}
+		atomic.AddInt64(&t.down, int64(len(out)))
+	}
+}
+
+// exchangeSession 在同一条出站 UDP 会话上发一问、收一答。
 func exchangeSession(sess UDPSession, q []byte, dst netip.AddrPort, timeout time.Duration) []byte {
 	if err := sess.SetReadDeadline(time.Now().Add(timeout)); err != nil {
 		return nil

@@ -315,7 +315,7 @@ func (m *Mixed) serveSOCKS5(c net.Conn, br *bufio.Reader) (int64, int64, error) 
 		return 0, 0, fmt.Errorf("socks5: 不支持的命令 %d", cmd)
 	}
 
-	ctx := &rule.Ctx{Network: "tcp", DstPort: port}
+	ctx := &rule.Ctx{Network: "tcp", DstPort: port, Inbound: "SOCKS5"}
 	if ip != nil {
 		ctx.DstIP = ip
 	}
@@ -346,7 +346,7 @@ func (m *Mixed) serveHTTP(c net.Conn, br *bufio.Reader) (int64, int64, error) {
 		}
 		port, _ := strconv.Atoi(portStr)
 
-		ctx := &rule.Ctx{Network: "tcp", DstPort: uint16(port)}
+		ctx := &rule.Ctx{Network: "tcp", DstPort: uint16(port), Inbound: "HTTP"}
 		if ip := net.ParseIP(host); ip != nil {
 			if v4 := ip.To4(); v4 != nil {
 				ctx.DstIP = v4
@@ -393,7 +393,7 @@ func (m *Mixed) serveHTTP(c net.Conn, br *bufio.Reader) (int64, int64, error) {
 			defer cancel()
 			host, portStr, _ := net.SplitHostPort(addr)
 			port, _ := strconv.Atoi(portStr)
-			rc := &rule.Ctx{Network: "tcp", DstPort: uint16(port)}
+			rc := &rule.Ctx{Network: "tcp", DstPort: uint16(port), Inbound: "HTTP"}
 			if ip := net.ParseIP(host); ip != nil {
 				if v4 := ip.To4(); v4 != nil {
 					rc.DstIP = v4

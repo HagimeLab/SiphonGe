@@ -439,7 +439,7 @@ func udpRuleCtx(dst string, src netip.AddrPort) *rule.Ctx {
 	} else {
 		host = dst
 	}
-	c := &rule.Ctx{Network: "udp", DstPort: uint16(port)}
+	c := &rule.Ctx{Network: "udp", DstPort: uint16(port), Inbound: "SOCKS5"}
 	if src.IsValid() {
 		// UDP 关联也有来源可用了：SRC-IP / SRC-PORT / PROCESS-NAME 都能匹配。
 		c.SrcPort = src.Port()

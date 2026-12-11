@@ -163,7 +163,7 @@ type RealityOpts struct {
 
 type ProxyGroup struct {
 	Name      string
-	Type      string // select | url-test | fallback | load-balance
+	Type      string // select | url-test | fallback | load-balance | relay
 	Proxies   []string
 	URL       string
 	Interval  int // 健康检查间隔（秒）

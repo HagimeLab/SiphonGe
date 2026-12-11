@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"strings"
 
 	"github.com/HagimeLab/SiphonGe/internal/config"
 	"github.com/HagimeLab/SiphonGe/internal/outbound"
@@ -126,6 +127,13 @@ func (s *Snapshot) resolveHopDepth(name string, depth int) (outbound.Outbound, e
 	if len(g.Members) == 0 {
 		// 空组的 Pick() 会返回 DIRECT，那是静默回落，必须报错
 		return nil, fmt.Errorf("分组 %q 没有成员", name)
+	}
+	if strings.EqualFold(g.Type, "relay") {
+		ob, ok := s.relays[name]
+		if !ok {
+			return nil, fmt.Errorf("relay 组 %q 未能构建", name)
+		}
+		return ob, nil
 	}
 	return s.resolveHopDepth(g.Pick(), depth+1)
 }

@@ -2811,3 +2811,85 @@ go test -count=1 -timeout 150s ./internal/sniff ./internal/tun
 
 20 包全绿。产物：core 17,392,128 / svc 7,660,544 / xraycfg 3,383,296 /
 android-arm64 17,563,942。新开关 `-tun-sniff`（默认开）。
+## 27. 配置兼容小件（2026-12-11）：IN-TYPE / relay 组 / TCP :53 劫持
+
+这是 mihomo 差距清单里"值得补"的第二组，目标是"把现成配置导进来不失效"，
+而不是加新协议。三件事互不依赖，共用一轮验证。
+
+### 27.1 IN-TYPE：按入站协议分流
+
+- `internal/rule`：新增 `KInType`，`Ctx` 加 `Inbound` 字段，引擎里用一张
+  `inType map[string]int` 索引（同一协议只留最小下标，保持"第一条命中"语义）。
+- 入站填值：mixed 的 HTTP（含 CONNECT 与明文）填 `HTTP`，SOCKS5（含 UDP ASSOCIATE）填
+  `SOCKS5`，TUN 填 `TUN`。也就是说 mixed 端口上"同一个端口、两种协议"能被规则区分开，
+  这正是 mihomo 里 `IN-TYPE,HTTP,...` 的实际用途。
+- 名字归一化 `normInbound`：`socks → socks5`、`socks5h → socks5`、`https → http`、
+  `tunnel → tun`，其余小写原样比较。别名不归一会出现"抄来的规则一条都不命中"。
+- 子表达式同样支持：`AND,((IN-TYPE,SOCKS5),(DST-PORT,443)),...` 走 `evalEntry` 那条路，
+  单测覆盖了。
+
+### 27.2 relay 组：多跳串联
+
+`internal/router/relay.go`，语义与 mihomo 的 `type: relay` 一致：成员按顺序串成
+`A → B → C`，流量走 A 的隧道到 B 的服务器，在 B 的隧道里再到 C，最后由 C 出网。
+
+三个实现取舍写在代码注释里：
+
+1. **每个成员复制一份独立实例**。relay 要改成员的底层拨号函数（`outbound.SetDialer`），
+   直接改共享节点会让"同名节点在别处"也悄悄走上游；复制实例的代价是 hy2/tuic 会各自
+   多一次握手，收益是串味和排障成本归零。这些实例不在 `Snapshot.nodes` 里，
+   由快照退休时统一关（`relayChain.Close` 幂等）。
+2. **只支持 TCP**。串链靠"用前一跳的 TCP 隧道连下一跳的服务器"，UDP 那条路注入的
+   拨号函数根本不参与，硬放过去就是绕过前置节点直连 —— 所以 UDP 直接返回明确错误。
+3. **失败一律降级成 Unsupported 并记告警**：成员是策略组、成员不存在、成员是 QUIC 类
+   出站（不支持被串联）、成员构建失败，都留 `分组 X: relay <原因>`，拨号时报错，
+   绝不静默回落到 DIRECT 或单跳。
+
+配套改动：`Snapshot.relays` 参与 `resolve` / `resolveChain` / `resolveHopDepth`，
+所以 relay 组既能被规则直接命中，也能当 `dialer-proxy` 的下一跳（注入点在最前一跳）；
+`/proxies` 里组类型返回 `Relay`；`SelectGroup` 对 relay 明确返回 false（它没有"选一个"
+的语义，面板上的切换必须失败而不是假装成功）。
+
+### 27.3 TCP :53 劫持 + `-tun-dns-hijack`
+
+原来只劫持 UDP :53。UDP 被丢时 Windows 与多数解析器会自动改走 TCP:53，那条连接会被
+当成普通 TCP 拨到上游 —— 一是绕过 fake-ip 与缓存，二是同一域名在 UDP/TCP 两条路上
+给出两套答案。现在：
+
+- 把 `handleDNS` 的应答逻辑抽成 `answerDNS(q, dst)`（fake-ip → 缓存/single-flight →
+  隧道 → 直连兜底），UDP 与 TCP 共用同一条路径，语义天然一致。
+- 新增 `serveDNSStream`：按 DNS over TCP 的 2 字节长度前缀循环收发，单连接最多 8 条
+  查询、单条报文上限 4096 字节、非法长度直接关连接（不按报文里的大小分配缓冲）。
+  拆成独立方法是为了用 `net.Pipe` 直接测帧格式。
+- 新增开关 `-tun-dns-hijack`（默认开）。关掉后 `:53` 按普通流量处理，同时把
+  forwarder 里的 UDP 名额判定一起改成 `dnsHijacked(dst)`，否则 `udpLive` 会被减成负数。
+
+### 27.4 验证
+
+单测：`internal/rule` 的 IN-TYPE（大小写/别名/顺序/AND 子表达式）、
+`internal/router` 的 relay（两跳真实串联、relay 当 dialer-proxy 下一跳、
+UDP 拒绝、三种坏成员降级、Close 幂等）、
+`internal/tun` 的 TCP DNS（帧往返、事务 ID、非法长度、开关语义）。
+
+三进程实机冒烟（A relay 组 → B → C，都是本机 siphonge-core 的 mixed 入站）：
+
+| 场景 | 结果 | 说明 |
+| --- | --- | --- |
+| HTTP 经 A 入站 | **200 / 0.10–0.32s** | 真的穿两跳 |
+| SOCKS5 经 A 入站（规则 `IN-TYPE,SOCKS5,REJECT`） | curl 000 / exit 97 | IN-TYPE 生效 |
+| 掐掉第二跳 C 再请求 | **502** | 证明链上两跳都必需 |
+| `/proxies` | `Relay2.type = Relay` | 面板能认出来 |
+
+WinTun 实机（管理员，mihomo TUN 已关）：`udpMs=371 → 198.19.0.8`、
+**`nslookup -vc`（强制 TCP:53）34ms → 198.19.0.8**、`-vc example.com` 32ms → 198.19.0.9，
+即 TCP 回退也走 fake-ip；同轮 `--resolve` 到真实 IP 的 HTTPS 200/0.137s。
+收尾：进程 0、适配器 0、`/1` 路由 0、直连 200、系统代理未动。
+
+### 27.5 复跑与产物
+
+```powershell
+$env:GOSUMDB='off'; $env:GOTOOLCHAIN='local'; $env:GOFLAGS='-mod=mod'; $env:GOPROXY='off'
+go test -count=1 -timeout 150s ./internal/rule ./internal/router ./internal/tun ./internal/api
+```
+
+20 包全绿。产物：core 17,412,608 / svc 7,660,544 / xraycfg 3,383,296。

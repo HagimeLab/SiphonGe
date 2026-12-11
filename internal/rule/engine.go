@@ -37,8 +37,10 @@ type Engine struct {
 	srcPortRanges []portRule
 
 	netTCP, netUDP int
-	procName       map[string]int
-	procPath       map[string]int
+	// inType 是 IN-TYPE 规则的索引：入站协议（小写）→ 规则下标。
+	inType   map[string]int
+	procName map[string]int
+	procPath map[string]int
 
 	complex []Entry
 
@@ -82,6 +84,7 @@ func CompileWithSources(rules []string, geo *GeoIP, src Sources) *Engine {
 		srcPort:     make(map[uint16]int, 16),
 		netTCP:      -1,
 		netUDP:      -1,
+		inType:      make(map[string]int, 4),
 		procName:    make(map[string]int, 32),
 		procPath:    make(map[string]int, 32),
 		stats: Stats{
@@ -297,6 +300,17 @@ func (e *Engine) insert(en Entry) bool {
 			e.netUDP = en.Idx
 		}
 
+	case KInType:
+		// 同一个协议只留最小下标（与其它单值索引一致）
+		k := normInbound(en.Payload)
+		if k == "" {
+			e.unsupported(en.Kind)
+			break
+		}
+		if old, ok := e.inType[k]; !ok || en.Idx < old {
+			e.inType[k] = en.Idx
+		}
+
 	case KProcessName:
 		k := en.lower
 		if old, ok := e.procName[k]; !ok || en.Idx < old {
@@ -476,6 +490,11 @@ func (e *Engine) Match(c *Ctx) Result {
 	} else if c.Network == "udp" {
 		consider(e.netUDP)
 	}
+	if k := normInbound(c.Inbound); k != "" {
+		if idx, ok := e.inType[k]; ok {
+			consider(idx)
+		}
+	}
 	if c.Process != "" {
 		name := strings.ToLower(path.Base(strings.ReplaceAll(c.Process, "\\", "/")))
 		if idx, ok := e.procName[name]; ok {
@@ -561,6 +580,9 @@ func evalEntry(en *Entry, c *Ctx) bool {
 	case KNetwork:
 		return strings.EqualFold(c.Network, en.proto)
 
+	case KInType:
+		return normInbound(c.Inbound) == normInbound(en.Payload)
+
 	case KProcessName:
 		if c.Process == "" {
 			return false
@@ -612,6 +634,23 @@ func evalEntry(en *Entry, c *Ctx) bool {
 		return true
 	}
 	return false
+}
+
+// normInbound 归一化入站协议名，供 IN-TYPE 规则使用。
+//
+// 各家配置的写法不统一（SOCKS5 / socks / Socks5 / Mixed），这里统一成小写并补常见别名；
+// 认不出的值原样返回（小写），交给精确比较，不会误命中。
+func normInbound(s string) string {
+	k := strings.ToLower(strings.TrimSpace(s))
+	switch k {
+	case "socks", "socks5", "socks5h":
+		return "socks5"
+	case "https":
+		return "http"
+	case "tunnel":
+		return "tun"
+	}
+	return k
 }
 
 func cidrMatch(ip []byte, cidr string) bool {

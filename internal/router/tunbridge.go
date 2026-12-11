@@ -125,7 +125,7 @@ func fillDst(c *rule.Ctx, a netip.Addr) {
 //	第二段：命中位置之前存在 GEOIP/IP-CIDR 这类规则，必须拿真 IP 才能判对，
 //	        解析一次（5 分钟缓存）后重新匹配。
 func (b *TUNBridge) route(src, dst netip.AddrPort, host, network string) (*outbound.Lease, *track.Decision) {
-	c := &rule.Ctx{Network: network, DstPort: dst.Port(), Host: host}
+	c := &rule.Ctx{Network: network, DstPort: dst.Port(), Host: host, Inbound: "TUN"}
 	if src.IsValid() {
 		// TUN 侧拿到的是 app 真实的源端点，正好能反查出是哪个进程发的包，
 		// 让 PROCESS-NAME / PROCESS-PATH 在全局接管路径上生效。

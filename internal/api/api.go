@@ -495,6 +495,8 @@ func groupType(t string) string {
 		return "Fallback"
 	case "load-balance":
 		return "LoadBalance"
+	case "relay":
+		return "Relay"
 	default:
 		return "Selector"
 	}

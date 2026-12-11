@@ -188,7 +188,7 @@ func (t *Tun) startStack() error {
 		if !dst.IsValid() {
 			return
 		}
-		if dst.Port() != 53 && !t.acquireUDP() {
+		if !t.dnsHijacked(dst) && !t.acquireUDP() {
 			return
 		}
 		go t.handleUDP(r, dst)
@@ -443,6 +443,12 @@ func (t *Tun) acquireUDP() bool {
 	return true
 }
 
+// dnsHijacked 判断这个目的地址是否该走内置 DNS（:53 UDP/TCP）。
+// 关掉劫持（DNSHijackOff）后 :53 按普通流量处理，两端的名额计数才与转发路径一致。
+func (t *Tun) dnsHijacked(dst netip.AddrPort) bool {
+	return dst.Port() == 53 && !t.cfg.DNSHijackOff
+}
+
 // handleTCP 的 dst 由 forwarder 回调解析后带入（非法目标在回调里已经 RST 掉）。
 func (t *Tun) handleTCP(r *tcp.ForwarderRequest, dst netip.AddrPort) {
 	// 名额已由 forwarder 回调在起协程前占好，这里只负责归还。
@@ -450,6 +456,12 @@ func (t *Tun) handleTCP(r *tcp.ForwarderRequest, dst netip.AddrPort) {
 	t.noteDst(dst)
 	host := t.hostOf(dst)
 
+	// TCP 上的 DNS（客户端 UDP 被丢/超时后的自动回退）必须和 UDP 走同一条应答路径。
+	// 放在嗅探和拨号之前：这条连接的目的地就是 DNS 服务器，拨出去只会绕过 fake-ip。
+	if t.dnsHijacked(dst) {
+		t.handleTCPDNS(r, dst)
+		return
+	}
 	// 顺序很重要：先建端点把连接接住，再嗅探、再拨号。
 	// 旧顺序是"先拨号再建端点"，那时客户端首包还没人读，嗅探无从下手。
 	//
@@ -578,7 +590,7 @@ func (t *Tun) tcpIdle() time.Duration {
 // 不会走到这里，也不再重复累加 localDrop）。
 func (t *Tun) handleUDP(r *udp.ForwarderRequest, dst netip.AddrPort) {
 	// DNS 单独走一条路：缓存 + single-flight + 直连兜底，绝不一问一会话
-	if dst.Port() == 53 {
+	if t.dnsHijacked(dst) {
 		t.handleDNS(r, dst)
 		return
 	}
