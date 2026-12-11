@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build !windows && !android
 
 // 非 Windows 平台没有 WinTun，也没有 TUN 数据面：这里只保证代码可编译、
 // 错误信息明确。Handler / Config / Tun 结构在 tun.go（平台无关）。

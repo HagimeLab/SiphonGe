@@ -2643,3 +2643,42 @@ adb forward tcp:17894 tcp:7894
 curl -x http://127.0.0.1:17894 https://www.baidu.com/
 adb shell "pkill -9 -x siphonge-core"; adb forward --remove-all
 ```
+
+## 25. 数据面搬迁：TUN 栈与设备解耦（2026-12-11）
+
+§24 只搬了共享状态，`startStack` / `handleTCP` / `handleUDP` 还压在 `tun_windows.go` 里。
+这轮把它整块挪出来，TUN 的"数据面"与"系统层"彻底分家：
+
+| 文件 | 行数 | 职责 |
+| --- | --- | --- |
+| `tun.go` | 241 | Handler/Config/Tun 结构、日志与统计、缓冲池 |
+| `tun_stack.go` | 579 | `newTun` / `startNetstack` / `startStack` / `handleTCP` / `handleUDP` / 名额 / `addrOf` / `topDst` |
+| `tun_windows.go` | 893（原 1626） | WinTun 设备、路由、netsh、DNS 旁路、换网自愈 |
+| `tun_fd.go` | 77 | fd 型设备（Android 用，也可在 PC 上单测） |
+| `tun_android.go` | 92 | `AttachFD` / `Check` / `Start` / `Close` |
+
+`tun_android.go` 的语义很明确：fd 由 `VpnService.establish()` 拿到，Go 侧不建网卡、不配路由、
+不设 DNS。没注入 fd 时 `Start` 直接报错（真机实测输出
+`TUN 需要 VpnService 注入 fd（tun.AttachFD）`），不会退化成"假分流在跑"。
+
+### 25.1 契约测试抓到一个真 bug
+
+新增 `tun_stack_test.go`（不起网卡、不碰网络，用假 device 直接把 IP 包灌进 netstack）：
+
+- `TestStackTCPHandshakeFromDevice`：注入 SYN，断言回包是 SYN-ACK、源/目的端口没写反、
+  `ACK = 客户端 seq + 1`（说明握手确实由 netstack 完成，而不是原样回显）、且 `DialTCP` 收到了正确目的地址。
+- `TestStackUDPGoesToHandler`：非 53 的 UDP 进包要落到 `Handler.OpenUDP`。
+- `TestStackDropsBadDest`：mDNS 组播 / TUN 自己网段 / 链路本地一律不选路。
+- `TestFDDeviceSinglePacketSemantics`：fd 设备一次 `Read` 只取一个包、`Write` 逐包下发、`Close` 关底层。
+
+**跑起来立刻抓到一处空指针**：`Close()` 会把 `t.dev` 置 nil，而回包协程还在循环里读
+`t.dev.Write(...)`，Windows 上表现为随机 `0xc0000005`。改成在 `startStack` 里持有设备本地副本
+（`dev := t.dev`）后收发包循环与 Close 解耦。这条不是推演出来的，是测试逼出来的。
+
+### 25.2 状态
+
+- Windows 19 包测试全绿（`internal/tun` 现在 1.9s，含 4 个新用例）。
+- `GOOS=android GOARCH=arm64 CGO_ENABLED=0` 构建 17.50 MB，推到测试机：`-tun` 报"需要 VpnService 注入 fd"，
+  不带 `-tun` 时 Mixed 入站照旧（`adb forward` 回打 `https://www.baidu.com` → `200`）。
+- 仍缺的那一步只有一个：Kotlin 侧 `VpnService` 把 fd 交进来（`Builder.addAddress/addRoute/addDnsServer` + `detachFd`），
+  壳暂不做，按用户要求先只做内核。
