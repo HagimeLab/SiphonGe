@@ -190,20 +190,21 @@ func (c *ss2022Conn) Write(p []byte) (int, error) {
 		p = p[room:]
 	}
 	var lenBuf [2]byte
+	// 一个分片的「加密长度 + 加密载荷」攒进同一块缓冲，一次 writeFull 发出：
+	// 少一半系统调用，也避免 Seal(nil) 逐次逃逸。
+	out := make([]byte, 0, 2+c.wAEAD.Overhead()*2+ss2022MaxChunk)
 	for len(p) > 0 {
 		n := len(p)
 		if n > ss2022MaxChunk {
 			n = ss2022MaxChunk
 		}
 		binary.BigEndian.PutUint16(lenBuf[:], uint16(n))
-		out := c.wAEAD.Seal(nil, c.wNonce, lenBuf[:], nil)
+		buf := out[:0]
+		buf = c.wAEAD.Seal(buf, c.wNonce, lenBuf[:], nil)
 		increment(c.wNonce)
-		if err := writeFull(c.Conn, out); err != nil {
-			return total, err
-		}
-		body := c.wAEAD.Seal(nil, c.wNonce, p[:n], nil)
+		buf = c.wAEAD.Seal(buf, c.wNonce, p[:n], nil)
 		increment(c.wNonce)
-		if err := writeFull(c.Conn, body); err != nil {
+		if err := writeFull(c.Conn, buf); err != nil {
 			return total, err
 		}
 		total += n
@@ -413,6 +414,16 @@ type ss2022UDP struct {
 	packetID uint64
 	udpAEAD  cipher.AEAD // chacha 方法的 XChaCha 实例
 	rbuf     []byte
+
+	// AES 方法的头部块加密器和会话 AEAD 在会话生命周期内不变，建会话时预建，
+	// 避免每个 UDP 包都重跑一次 NewCipher / blake3 DeriveKey / NewGCM。
+	wBlock cipher.Block
+	wAEAD  cipher.AEAD
+
+	// 收包侧按服务端 sessionId 缓存最近一次的 AEAD。
+	rMu   sync.Mutex
+	rSid  uint64
+	rAEAD cipher.AEAD
 }
 
 func newSS2022UDP(m *ss2022, c *net.UDPConn, server *net.UDPAddr) (*ss2022UDP, error) {
@@ -428,6 +439,19 @@ func newSS2022UDP(m *ss2022, c *net.UDPConn, server *net.UDPAddr) (*ss2022UDP, e
 			return nil, err
 		}
 		u.udpAEAD = a
+	} else {
+		// AES 方法的块加密器与发送 AEAD 只依赖本端 sid 和 psk，会话期不变。
+		blk, err := aes.NewCipher(m.lastPSK())
+		if err != nil {
+			return nil, err
+		}
+		var sidBytes [8]byte
+		binary.BigEndian.PutUint64(sidBytes[:], u.sessID)
+		aead, err := m.newAEAD(m.sessionKey(m.lastPSK(), sidBytes[:]))
+		if err != nil {
+			return nil, err
+		}
+		u.wBlock, u.wAEAD = blk, aead
 	}
 	return u, nil
 }
@@ -482,18 +506,7 @@ func (u *ss2022UDP) WriteTo(p []byte, addr string) error {
 	var nonce [12]byte
 	copy(nonce[:], head[4:16])
 
-	blk, err := aes.NewCipher(u.m.lastPSK())
-	if err != nil {
-		return err
-	}
-	blk.Encrypt(head[:], head[:])
-
-	var sidBytes [8]byte
-	binary.BigEndian.PutUint64(sidBytes[:], sid)
-	aead, err := u.m.newAEAD(u.m.sessionKey(u.m.lastPSK(), sidBytes[:]))
-	if err != nil {
-		return err
-	}
+	u.wBlock.Encrypt(head[:], head[:])
 
 	plain = append(plain, 0) // HeaderTypeClient
 	plain = binary.BigEndian.AppendUint64(plain, ss2022Now())
@@ -501,7 +514,7 @@ func (u *ss2022UDP) WriteTo(p []byte, addr string) error {
 	plain = append(plain, make([]byte, pad)...)
 	plain = append(plain, hdr...)
 	plain = append(plain, p...)
-	sealed := aead.Seal(nil, nonce[:], plain, nil)
+	sealed := u.wAEAD.Seal(nil, nonce[:], plain, nil)
 
 	out := make([]byte, 0, len(head)+len(sealed))
 	out = append(out, head[:]...)
@@ -531,36 +544,41 @@ func (u *ss2022UDP) open(datagram []byte) ([]byte, string, error) {
 		if err != nil {
 			return nil, "", fmt.Errorf("ss2022: UDP 解密失败: %w", err)
 		}
-		return ss2022ParseUDP(plain, 16)
+		return ss2022ParseUDP(plain, 16, u.sessID)
 	}
 
 	if len(datagram) < ss2022UDPHead16+17 {
 		return nil, "", errors.New("ss2022: UDP 包过短")
 	}
-	blk, err := aes.NewCipher(u.m.lastPSK())
-	if err != nil {
-		return nil, "", err
-	}
 	var head [ss2022UDPHead16]byte
-	blk.Decrypt(head[:], datagram[:ss2022UDPHead16])
+	u.wBlock.Decrypt(head[:], datagram[:ss2022UDPHead16])
 	sid := binary.BigEndian.Uint64(head[0:8])
 
-	var keySalt [8]byte
-	binary.BigEndian.PutUint64(keySalt[:], sid)
-	aead, err := u.m.newAEAD(u.m.sessionKey(u.m.lastPSK(), keySalt[:]))
-	if err != nil {
-		return nil, "", err
+	u.rMu.Lock()
+	if u.rAEAD == nil || u.rSid != sid {
+		var keySalt [8]byte
+		binary.BigEndian.PutUint64(keySalt[:], sid)
+		aead, err := u.m.newAEAD(u.m.sessionKey(u.m.lastPSK(), keySalt[:]))
+		if err != nil {
+			u.rMu.Unlock()
+			return nil, "", err
+		}
+		u.rSid, u.rAEAD = sid, aead
 	}
+	aead := u.rAEAD
+	u.rMu.Unlock()
+
 	plain, err := aead.Open(nil, head[4:16], datagram[ss2022UDPHead16:], nil)
 	if err != nil {
 		return nil, "", fmt.Errorf("ss2022: UDP 解密失败: %w", err)
 	}
-	return ss2022ParseUDP(plain, 0)
+	return ss2022ParseUDP(plain, 0, u.sessID)
 }
 
 // ss2022ParseUDP 解析服务端回包的明文部分。chacha 的明文自带服务端 sessionId +
 // packetId（off=16），AES 的这两项在已剥掉的 16 字节头里（off=0）。
-func ss2022ParseUDP(plain []byte, off int) ([]byte, string, error) {
+// wantSid 是本端 sessionId，回包必须原样回显，否则说明是别的会话（或异常）的包。
+func ss2022ParseUDP(plain []byte, off int, wantSid uint64) ([]byte, string, error) {
 	need := off + 1 + 8 + 8 + 2 // (sid/pid) + type + ts + clientSessionId + padLen
 	if len(plain) < need {
 		return nil, "", errors.New("ss2022: UDP 明文过短")
@@ -570,6 +588,9 @@ func ss2022ParseUDP(plain []byte, off int) ([]byte, string, error) {
 	}
 	if err := ss2022CheckTime(binary.BigEndian.Uint64(plain[off+1 : off+9])); err != nil {
 		return nil, "", err
+	}
+	if got := binary.BigEndian.Uint64(plain[off+9 : off+17]); got != wantSid {
+		return nil, "", fmt.Errorf("ss2022: UDP 回包 clientSessionId 不匹配 (got %x, want %x)", got, wantSid)
 	}
 	pad := int(binary.BigEndian.Uint16(plain[off+17 : off+19]))
 	off = need + pad

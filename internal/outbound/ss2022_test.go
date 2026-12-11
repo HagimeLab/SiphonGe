@@ -352,74 +352,77 @@ func TestSS2022UDPRoundTrip(t *testing.T) {
 			defer uc.Close()
 
 			// 服务端：按规范解包 → 回一个 [1][ts][客户端 sid][pad][addr][PONG:payload]。
+			// 连收 3 个包，顺带验证「预建的 AEAD + 递增 packetId」多包连续可用。
 			go func() {
 				buf := make([]byte, 65535)
-				n, from, err := uc.ReadFromUDP(buf)
-				if err != nil {
-					return
-				}
-				var plain []byte
-				var clientSid uint64
-				var off int
-				if tc.udpX {
-					a, _ := chacha20poly1305.NewX(psk)
-					plain, err = a.Open(nil, buf[:24], buf[24:n], nil)
+				for i := 0; i < 3; i++ {
+					n, from, err := uc.ReadFromUDP(buf)
 					if err != nil {
-						t.Errorf("chacha 解包: %v", err)
 						return
 					}
-					clientSid = binary.BigEndian.Uint64(plain[0:8])
-					off = 16
-				} else {
-					blk, _ := aes.NewCipher(psk)
+					var plain []byte
+					var clientSid uint64
+					var off int
+					if tc.udpX {
+						a, _ := chacha20poly1305.NewX(psk)
+						plain, err = a.Open(nil, buf[:24], buf[24:n], nil)
+						if err != nil {
+							t.Errorf("chacha 解包: %v", err)
+							return
+						}
+						clientSid = binary.BigEndian.Uint64(plain[0:8])
+						off = 16
+					} else {
+						blk, _ := aes.NewCipher(psk)
+						head := make([]byte, 16)
+						blk.Decrypt(head, buf[:16])
+						clientSid = binary.BigEndian.Uint64(head[0:8])
+						a, _ := testAESGCM(probe.sessionKey(psk, head[:8]))
+						plain, err = a.Open(nil, head[4:16], buf[16:n], nil)
+						if err != nil {
+							t.Errorf("AES 解包: %v", err)
+							return
+						}
+					}
+					if plain[off] != 0 {
+						t.Errorf("头类型应为 0，实际 %d", plain[off])
+					}
+					padLen := int(binary.BigEndian.Uint16(plain[off+9 : off+11]))
+					dst, consumed, err := readAddrRaw(plain[off+11+padLen:])
+					if err != nil {
+						t.Errorf("地址解析: %v", err)
+						return
+					}
+					payload := plain[off+11+padLen+consumed:]
+					t.Logf("UDP 服务端解出目标 %s，填充 %d，载荷 %d", dst, padLen, len(payload))
+
+					body := []byte{1}
+					body = binary.BigEndian.AppendUint64(body, uint64(time.Now().Unix()))
+					body = binary.BigEndian.AppendUint64(body, clientSid)
+					body = binary.BigEndian.AppendUint16(body, 0)
+					body = appendAddrRaw(body, dst)
+					body = append(body, append([]byte("PONG:"), payload...)...)
+
+					var rsid [8]byte
+					_, _ = io.ReadFull(rand.Reader, rsid[:])
+					if tc.udpX {
+						prefix := make([]byte, 24)
+						_, _ = io.ReadFull(rand.Reader, prefix)
+						inner := append(append([]byte{}, rsid[:]...), 0, 0, 0, 0, 0, 0, 0, 1)
+						inner = append(inner, body...)
+						a, _ := chacha20poly1305.NewX(psk)
+						_, _ = uc.WriteToUDP(append(prefix, a.Seal(nil, prefix, inner, nil)...), from)
+						continue
+					}
 					head := make([]byte, 16)
-					blk.Decrypt(head, buf[:16])
-					clientSid = binary.BigEndian.Uint64(head[0:8])
+					copy(head, rsid[:])
+					binary.BigEndian.PutUint64(head[8:], 1)
 					a, _ := testAESGCM(probe.sessionKey(psk, head[:8]))
-					plain, err = a.Open(nil, head[4:16], buf[16:n], nil)
-					if err != nil {
-						t.Errorf("AES 解包: %v", err)
-						return
-					}
+					out := a.Seal(head, head[4:16], body, nil)
+					blk, _ := aes.NewCipher(psk)
+					blk.Encrypt(out[:16], out[:16])
+					_, _ = uc.WriteToUDP(out, from)
 				}
-				if plain[off] != 0 {
-					t.Errorf("头类型应为 0，实际 %d", plain[off])
-				}
-				padLen := int(binary.BigEndian.Uint16(plain[off+9 : off+11]))
-				dst, consumed, err := readAddrRaw(plain[off+11+padLen:])
-				if err != nil {
-					t.Errorf("地址解析: %v", err)
-					return
-				}
-				payload := plain[off+11+padLen+consumed:]
-				t.Logf("UDP 服务端解出目标 %s，填充 %d，载荷 %d", dst, padLen, len(payload))
-
-				body := []byte{1}
-				body = binary.BigEndian.AppendUint64(body, uint64(time.Now().Unix()))
-				body = binary.BigEndian.AppendUint64(body, clientSid)
-				body = binary.BigEndian.AppendUint16(body, 0)
-				body = appendAddrRaw(body, dst)
-				body = append(body, append([]byte("PONG:"), payload...)...)
-
-				var rsid [8]byte
-				_, _ = io.ReadFull(rand.Reader, rsid[:])
-				if tc.udpX {
-					prefix := make([]byte, 24)
-					_, _ = io.ReadFull(rand.Reader, prefix)
-					inner := append(append([]byte{}, rsid[:]...), 0, 0, 0, 0, 0, 0, 0, 1)
-					inner = append(inner, body...)
-					a, _ := chacha20poly1305.NewX(psk)
-					_, _ = uc.WriteToUDP(append(prefix, a.Seal(nil, prefix, inner, nil)...), from)
-					return
-				}
-				head := make([]byte, 16)
-				copy(head, rsid[:])
-				binary.BigEndian.PutUint64(head[8:], 1)
-				a, _ := testAESGCM(probe.sessionKey(psk, head[:8]))
-				out := a.Seal(head, head[4:16], body, nil)
-				blk, _ := aes.NewCipher(psk)
-				blk.Encrypt(out[:16], out[:16])
-				_, _ = uc.WriteToUDP(out, from)
 			}()
 
 			ob, err := NewSS("u", uc.LocalAddr().String(), tc.name, base64.StdEncoding.EncodeToString(psk))
@@ -436,21 +439,23 @@ func TestSS2022UDPRoundTrip(t *testing.T) {
 			}
 			defer sess.Close()
 
-			want := []byte("hello-udp")
-			if err := sess.WriteTo(want, "1.2.3.4:53"); err != nil {
-				t.Fatalf("WriteTo: %v", err)
-			}
 			got := make([]byte, 1500)
-			_ = sess.SetReadDeadline(time.Now().Add(3 * time.Second))
-			n, from, err := sess.ReadFrom(got)
-			if err != nil {
-				t.Fatalf("ReadFrom: %v", err)
-			}
-			if !bytes.Equal(got[:n], append([]byte("PONG:"), want...)) {
-				t.Fatalf("回包内容不对: %q", got[:n])
-			}
-			if from != "1.2.3.4:53" {
-				t.Fatalf("回包地址不对: %s", from)
+			for i := 0; i < 3; i++ {
+				want := []byte(fmt.Sprintf("hello-udp-%d", i))
+				if err := sess.WriteTo(want, "1.2.3.4:53"); err != nil {
+					t.Fatalf("WriteTo: %v", err)
+				}
+				_ = sess.SetReadDeadline(time.Now().Add(3 * time.Second))
+				n, from, err := sess.ReadFrom(got)
+				if err != nil {
+					t.Fatalf("第 %d 个 ReadFrom: %v", i, err)
+				}
+				if !bytes.Equal(got[:n], append([]byte("PONG:"), want...)) {
+					t.Fatalf("第 %d 个回包内容不对: %q", i, got[:n])
+				}
+				if from != "1.2.3.4:53" {
+					t.Fatalf("回包地址不对: %s", from)
+				}
 			}
 		})
 	}
@@ -575,5 +580,77 @@ func TestSS2017ChunkLengthBigEndian(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("超时")
+	}
+}
+
+// buildAESUDPResponse 按规范拼一个 AES 方法的 UDP 回包（供会话校验测试用）。
+func buildAESUDPResponse(t *testing.T, m *ss2022, psk []byte, rsid, clientSid uint64, payload []byte) []byte {
+	t.Helper()
+	body := []byte{1}
+	body = binary.BigEndian.AppendUint64(body, uint64(time.Now().Unix()))
+	body = binary.BigEndian.AppendUint64(body, clientSid)
+	body = binary.BigEndian.AppendUint16(body, 0)
+	body = appendAddrRaw(body, "1.2.3.4:53")
+	body = append(body, payload...)
+
+	head := make([]byte, 16)
+	binary.BigEndian.PutUint64(head[:8], rsid)
+	binary.BigEndian.PutUint64(head[8:], 1)
+	var sidBytes [8]byte
+	binary.BigEndian.PutUint64(sidBytes[:], rsid)
+	aead, err := testAESGCM(m.sessionKey(psk, sidBytes[:]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := aead.Seal(head, head[4:16], body, nil)
+	blk, err := aes.NewCipher(psk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blk.Encrypt(out[:16], out[:16])
+	return out
+}
+
+func TestSS2022UDPRejectsWrongClientSession(t *testing.T) {
+	psk := make([]byte, 16)
+	_, _ = io.ReadFull(rand.Reader, psk)
+	m, err := newSS2022("2022-blake3-aes-128-gcm", base64.StdEncoding.EncodeToString(psk))
+	if err != nil {
+		t.Fatal(err)
+	}
+	uc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer uc.Close()
+	u, err := newSS2022UDP(m, uc, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.wBlock == nil || u.wAEAD == nil {
+		t.Fatalf("AES 会话没预建块加密器/AEAD")
+	}
+
+	bad := buildAESUDPResponse(t, m, psk, 0x1111, u.sessID+1, []byte("x"))
+	if _, _, err := u.open(bad); err == nil {
+		t.Fatalf("clientSessionId 不匹配却解析成功")
+	}
+
+	good := buildAESUDPResponse(t, m, psk, 0x1111, u.sessID, []byte("hello"))
+	payload, addr, err := u.open(good)
+	if err != nil {
+		t.Fatalf("正常回包解析失败: %v", err)
+	}
+	if string(payload) != "hello" || addr != "1.2.3.4:53" {
+		t.Fatalf("解析结果不对: %q %s", payload, addr)
+	}
+
+	// 换一个服务端 sessionId：应重新派生并缓存，而不是复用旧的 AEAD。
+	good2 := buildAESUDPResponse(t, m, psk, 0x2222, u.sessID, []byte("again"))
+	if _, _, err := u.open(good2); err != nil {
+		t.Fatalf("换服务端会话后解析失败: %v", err)
+	}
+	if u.rSid != 0x2222 {
+		t.Fatalf("收包侧缓存没更新: %x", u.rSid)
 	}
 }
