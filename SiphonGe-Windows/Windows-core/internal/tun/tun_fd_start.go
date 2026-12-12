@@ -1,3 +1,5 @@
+//go:build !windows
+
 package tun
 
 // TUN 的唯一入口：外部交进来一条 fd。

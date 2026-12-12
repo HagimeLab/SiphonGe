@@ -39,12 +39,17 @@ func main() {
 	cfgPath := flag.String("f", "", "配置文件路径")
 	geoFlag := flag.String("geoip", "", "geoip.dat 路径（默认自动在配置目录/当前目录查找）")
 	geositeFlag := flag.String("geosite", "", "geosite.dat 路径（默认自动在配置目录/当前目录查找）")
-	tunOn := flag.Bool("tun", false, "启动时用已交进来的 TUN fd 接管系统流量（fd 由平台层创建，见 -tun-fd / PUT /tun/fd）")
-	tunFD := flag.Int("tun-fd", -1, "外部创建好的 TUN 设备 fd（Linux /dev/net/tun、Android VpnService.establish 等）")
+	tunOn := flag.Bool("tun", false, "启用 WinTun 虚拟网卡接管系统流量（需管理员 + exe 同目录 wintun.dll；外部 fd 平台见 -tun-fd）")
+	tunFD := flag.Int("tun-fd", -1, "外部创建好的 TUN 设备 fd（Android VpnService.establish；Windows 原生路径不接受）")
+	tunState := flag.String("tun-state", "", "TUN 开关状态文件（传入时：起停状态落盘，重启后自动恢复）")
 	tunCheck := flag.Bool("tun-check", false, "只做 TUN 前置检查后退出")
+	tunName := flag.String("tun-name", "siphonmi", "TUN 适配器名（仅 Windows 原生路径）")
 	tunMTU := flag.Int("tun-mtu", 1500, "TUN MTU")
-	tunAddr := flag.String("tun-ip", "198.18.0.1", "内核视角的 TUN 地址（用于识别自环与 fake-ip 网段避让）")
-	tunV6 := flag.Bool("tun-ipv6", false, "同时处理 IPv6 包（需平台层已把 v6 路由进 fd）")
+	tunAddr := flag.String("tun-ip", "198.18.0.1", "TUN 网卡地址（内核视角，用于识别自环与 fake-ip 网段避让）")
+	tunDNS := flag.String("tun-dns", "1.1.1.1", "下发给系统的 DNS（仅 Windows 原生路径）")
+	tunDNSBypass := flag.Bool("tun-dns-bypass", true, "把系统自带 DNS 走物理链路（不进隧道，防止 DNS 重试风暴）")
+	tunV6 := flag.Bool("tun-ipv6", false, "同时接管 IPv6（仅 Windows 原生路径会把 v6 路由进来）")
+	tunSteal := flag.Bool("tun-steal", false, "已有其它 TUN（Clash/Mihomo/WireGuard）接管时仍强制接管（默认拒绝，防止整机断网）")
 	tunVerbose := flag.Bool("tun-log", false, "打开 TUN 的逐连接日志")
 	tunMaxUDP := flag.Int("tun-max-udp", 2048, "TUN 并发 UDP 会话上限（QUIC/DNS 风暴保护，超限丢弃）")
 	tunMaxUDPPer := flag.Int("tun-max-udp-per", 64, "单个目的 IP 的 UDP 会话上限（防单个 App 的 QUIC 重试吃满全表）")
@@ -311,9 +316,15 @@ func main() {
 
 	tunCfg := tun.Config{
 		Engine: dnsEng, FakeIPFilter: cfg.DNSOpts.FakeIPFilter, FakeIPFilterFn: dnsEng.FakeIPFilter,
-		MTU: *tunMTU, Addr: *tunAddr,
+		Name: *tunName, MTU: *tunMTU, Addr: *tunAddr, DNS: *tunDNS,
 		IPv6: tunOpts.IPv6, Timeout: 5 * time.Minute, Verbose: *tunVerbose,
-		MaxUDP: *tunMaxUDP, MaxUDPPer: *tunMaxUDPPer, MaxTCP: *tunMaxTCP, FakeIP: tunOpts.FakeIP, FakeIPRange: tunOpts.FakeIPRange, Sniffer: sniffInit, SnifferFn: sniffFn, DNSHijackOff: !*tunDNSHijack, UDPNetstack: *tunUDPNetstack,
+		MaxUDP: *tunMaxUDP, MaxUDPPer: *tunMaxUDPPer, MaxTCP: *tunMaxTCP, DNSBypass: *tunDNSBypass, FakeIP: tunOpts.FakeIP, FakeIPRange: tunOpts.FakeIPRange, Steal: *tunSteal, Sniffer: sniffInit, SnifferFn: sniffFn, DNSHijackOff: !*tunDNSHijack, UDPNetstack: *tunUDPNetstack,
+	}
+	// 网卡被系统删掉这类"自己救不回来"的情况：退出进程，交给 siphonge-svc 重建，
+	// 而不是留一个假分流在跑（用户会以为流量还在走代理）。
+	tunCfg.OnFatal = func(msg string) {
+		log.Printf("[TUN] 致命错误，退出以便守护进程重建: %s", msg)
+		os.Exit(3)
 	}
 	if *tunVerbose {
 		tunCfg.Logf = log.Printf
@@ -523,7 +534,7 @@ func main() {
 
 	// TUN 放在入站/API 都起来之后：它一开就接管系统流量，前面任何一步失败都不该先把网断掉。
 	// 运行期由 tunCtl 管：-tun 决定启动时是否直接接管，PATCH /configs 可以随时起停。
-	tc := &tunCtl{cfg: tunCfg, r: r, tm: tm, dns: dnsEng}
+	tc := &tunCtl{cfg: tunCfg, r: r, tm: tm, statePath: *tunState, dns: dnsEng}
 	as.SetTUN(tc)
 	as.SetTUNFD(tc)        // 换 fd 热替换（平台层重新 establish 之后 PUT /tun/fd）
 	as.SetNetworkReset(tc) // POST /network/reset：不换 fd 也能把出站赶回新网络
@@ -536,6 +547,12 @@ func main() {
 		} else {
 			log.Printf("[TUN] 已接管系统流量")
 		}
+	} else if on, err := tc.restore(); err != nil {
+		// 状态文件说上次是开的，但这次没起来（比如用户把别的 TUN 打开了）：
+		// 记一条日志继续跑，不因为"恢复失败"直接退出。
+		log.Printf("[TUN] %v", err)
+	} else if on {
+		log.Printf("[TUN] 按上次状态自动接管系统流量（-tun-state %s）", *tunState)
 	}
 
 	// 周期性输出运行态，便于观察内存曲线
