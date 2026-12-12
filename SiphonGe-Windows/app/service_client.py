@@ -178,12 +178,20 @@ def config_rollback(timeout: float = 200.0) -> dict | None:
         return None if rc == 0 else {"result": "failed", "error": text[:400]}
 
 
-def diagnostics() -> dict | None:
+def diagnostics(path: str | None = None) -> dict | None:
     """DNS 引导依赖诊断（ERROR/WARNING/INFO）。
 
-    UI 本轮不接，先给联调与后续面板留入口：TUN 开不起来时第一件事就是看这里。
+    不带 path 时诊断**当前活动配置**；带 path 时只允许诊断候选目录内的文件
+    （服务端 validateCandidatePath 会拒绝目录外路径，Host 不做例外）。
     """
-    rc, text = _run("config-diagnostics", 15)
+    verb = "config-diagnostics"
+    if path:
+        verb = f"config-diagnostics {path}"
+        # -ctl 只收一个 argv 字符串：带空格路径用引号包住，交给 PowerShell 之外的进程解析不可靠，
+        # 所以这里显式拒绝含空格的候选路径（候选文件名由 Host 生成，恒为安全字符）。
+        if " " in path:
+            raise RuntimeError("候选路径含空格，无法通过 -ctl 传递")
+    rc, text = _run(verb, 15)
     if rc != 0:
         return None
     try:

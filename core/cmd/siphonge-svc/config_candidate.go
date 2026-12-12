@@ -1,0 +1,211 @@
+//go:build windows
+
+package main
+
+// 候选配置目录与路径校验。
+//
+// 服务以 SYSTEM 运行，却接受"文件路径"作为配置事务的输入，这是最容易被滥用的入口：
+// 只要路径可控，就等于让本机任意进程指挥 SYSTEM 去读任意文件，再把它写进系统代理配置。
+// 因此候选路径必须被限制在一个明确目录内，并且拒绝目录穿越与 reparse point 绕过
+// （junction / symlink 可以在"路径字符串看起来在目录内"的情况下指向别处）。
+//
+// 设计取舍：
+//   - 只允许 .yaml/.yml、只允许普通文件、大小 1B..8MiB——配置是纯文本，超过这个量级
+//     基本不是人手写的配置，而是误选了大文件。
+//   - 只允许候选目录下的直接/间接子路径，不允许把候选目录本身当文件。
+//   - 校验通过返回规范化绝对路径；调用方必须使用返回值，不要再用原始字符串。
+
+import (
+	"fmt"
+	"log"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+)
+
+const candidateMaxBytes = 8 << 20 // 8 MiB
+
+// candidateDir 是 Host 暂存候选配置的地方：<data-dir>\candidates。
+// 与 config/（last-good、backups、active.json）分开，避免候选文件混进"正式配置"目录。
+func candidateDir() string {
+	// store 在极少数单测里是 nil（只起 IPC 校验状态形状）；此时退回默认目录语义，
+	// 不要在这里 panic——状态接口不能因为一个目录名把整个服务打成崩溃。
+	if store == nil {
+		return filepath.Join(os.Getenv("ProgramData"), "SiphonGe", "candidates")
+	}
+	return filepath.Join(store.dataDir(), "candidates")
+}
+
+// ensureCandidateDir 建目录并给 Users 写入权。
+//
+// 为什么需要 Users 写：GUI/桌面 Host 以普通用户运行，它负责"选文件 → 暂存候选"，
+// 服务只负责消费候选。候选目录里放的是待校验的纯文本，校验与事务仍由 Service 完成；
+// 目录本身不在 config/ 里，候选文件不会直接变成活动配置。
+//
+// 仅在提权（安装/服务启动）时收紧 ACL：普通用户前台调试时 icacls 会失败，
+// 失败不应阻断启动，但必须留痕。
+func ensureCandidateDir() error {
+	if err := os.MkdirAll(candidateDir(), 0o755); err != nil {
+		return fmt.Errorf("建候选目录失败: %w", err)
+	}
+	if !runningElevated() {
+		return nil
+	}
+	if out, err := exec.Command("icacls", candidateDir(),
+		"/grant", "*S-1-5-32-545:(OI)(CI)(W)", // Users：可在候选目录内建/改候选文件
+		"/grant", "*S-1-5-18:(OI)(CI)F",
+		"/grant", "*S-1-5-32-544:(OI)(CI)F",
+	).CombinedOutput(); err != nil {
+		return fmt.Errorf("候选目录授权失败: %v %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// stageCandidateFromFile 把"候选目录之外"的文件复制成候选。
+//
+// 存在的理由：-apply-config 这类管理员命令行入口历史上接受任意路径。
+// 与其为它开一条绕过校验的后门，不如在这里显式搬运一次——所有进事务的文件
+// 都必须先成为候选，审计口径只有一条。
+func stageCandidateFromFile(src string) (string, error) {
+	if p, err := validateCandidatePath(src); err == nil {
+		return p, nil
+	}
+	b, err := os.ReadFile(src)
+	if err != nil {
+		return "", fmt.Errorf("读不到配置文件: %w", err)
+	}
+	if len(b) == 0 {
+		return "", fmt.Errorf("配置文件为空")
+	}
+	if len(b) > candidateMaxBytes {
+		return "", fmt.Errorf("配置文件过大（%d 字节）", len(b))
+	}
+	if err := ensureCandidateDir(); err != nil {
+		return "", err
+	}
+	name := fmt.Sprintf("cli-%s-%s", time.Now().Format("20060102-150405"), sanitizeCandidateName(filepath.Base(src)))
+	dst := filepath.Join(candidateDir(), name)
+	if err := os.WriteFile(dst, b, 0o644); err != nil {
+		return "", fmt.Errorf("写入候选失败（候选目录需可写）: %w", err)
+	}
+	log.Printf("已将 %s 复制为候选：%s", src, dst)
+	return validateCandidatePath(dst)
+}
+
+// sanitizeCandidateName 只保留安全字符，避免用外部文件名做路径拼接。
+func sanitizeCandidateName(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_':
+			b.WriteRune(r)
+		case r == '.':
+			b.WriteRune('-')
+		}
+	}
+	out := b.String()
+	if out == "" {
+		out = "candidate"
+	}
+	if !strings.HasSuffix(strings.ToLower(out), ".yaml") && !strings.HasSuffix(strings.ToLower(out), ".yml") {
+		out += ".yaml"
+	}
+	return out
+}
+
+// validateCandidatePath 校验"外部传入的候选配置路径"。
+//
+//	1) 必须是非空路径，且规范化后位于 candidateDir 之内（大小写不敏感）；
+//	2) 扩展名 .yaml/.yml；
+//	3) 从候选目录到目标逐级不得出现 reparse point；
+//	4) 必须是普通文件，1B..8MiB，可读。
+func validateCandidatePath(p string) (string, error) {
+	if strings.TrimSpace(p) == "" {
+		return "", fmt.Errorf("候选配置路径为空")
+	}
+	if strings.ContainsRune(p, 0) {
+		return "", fmt.Errorf("候选配置路径包含非法字符")
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", fmt.Errorf("规范化候选路径失败: %w", err)
+	}
+	root, err := filepath.Abs(candidateDir())
+	if err != nil {
+		return "", fmt.Errorf("规范化候选目录失败: %w", err)
+	}
+	abs, root = filepath.Clean(abs), filepath.Clean(root)
+
+	rel, err := filepath.Rel(root, abs)
+	if err != nil {
+		return "", fmt.Errorf("候选路径不在候选目录内")
+	}
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("候选路径不在候选目录内（%s）", root)
+	}
+	switch strings.ToLower(filepath.Ext(abs)) {
+	case ".yaml", ".yml":
+	default:
+		return "", fmt.Errorf("候选配置必须是 .yaml/.yml 文件")
+	}
+	if err := rejectReparseChain(root, abs); err != nil {
+		return "", err
+	}
+	fi, err := os.Stat(abs)
+	if err != nil {
+		return "", fmt.Errorf("读不到候选配置: %w", err)
+	}
+	if !fi.Mode().IsRegular() {
+		return "", fmt.Errorf("候选配置不是普通文件")
+	}
+	if fi.Size() <= 0 {
+		return "", fmt.Errorf("候选配置是空文件")
+	}
+	if fi.Size() > candidateMaxBytes {
+		return "", fmt.Errorf("候选配置过大（%d 字节，上限 %d）", fi.Size(), candidateMaxBytes)
+	}
+	return abs, nil
+}
+
+// rejectReparseChain 从 root 到 target 逐级检查 reparse point。
+//
+// 只检查目标文件本身不够：把 candidates\a 做成 junction 指向 C:\Windows，
+// 再传 candidates\a\b.yaml，字符串校验全过，实际读的却是系统目录。
+func rejectReparseChain(root, target string) error {
+	chain := []string{target}
+	for cur := filepath.Dir(target); ; cur = filepath.Dir(cur) {
+		chain = append(chain, cur)
+		if strings.EqualFold(cur, root) {
+			break
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			// 走到卷根还没遇到 root：说明 root 本身都不在链上，直接拒绝。
+			return fmt.Errorf("候选路径不在候选目录内")
+		}
+	}
+	for _, p := range chain {
+		fi, err := os.Lstat(p)
+		if err != nil {
+			return fmt.Errorf("检查候选路径失败（%s）: %w", p, err)
+		}
+		if isReparsePoint(fi) {
+			return fmt.Errorf("候选路径经过 reparse point（%s），拒绝", p)
+		}
+	}
+	return nil
+}
+
+func isReparsePoint(fi os.FileInfo) bool {
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return true
+	}
+	if d, ok := fi.Sys().(*syscall.Win32FileAttributeData); ok {
+		return d.FileAttributes&syscall.FILE_ATTRIBUTE_REPARSE_POINT != 0
+	}
+	return false
+}
+

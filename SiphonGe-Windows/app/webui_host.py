@@ -733,6 +733,171 @@ def stop_core() -> None:
     raise RuntimeError(f"PID {pid} 在 10 秒内没有退出")
 
 
+# ---------------- 配置事务（桌面接入） ----------------
+#
+# 边界（与 Go 服务端 config_candidate.go 对齐）：
+#   1. Host 只做"选文件 → 暂存候选 → 展示"，候选一律写进 Service 公布的 candidates 目录；
+#   2. 校验、备份、应用、热重载、出网验证、失败回滚全部由 Service 完成，Host 不写活动配置；
+#   3. 候选路径由 Service 再校验一次（目录内外、reparse point、大小、扩展名），Host 的检查只为早失败；
+#   4. 旧 import_subscription() 的"覆盖 CONFIG + 自备份 + PUT /configs"仅供订阅 URL 导入，
+#      新的 YAML 导入不得调用它。
+
+CANDIDATE_MAX_BYTES = 8 * 1024 * 1024
+_cfg_busy = threading.Lock()
+
+
+def config_paths() -> dict:
+    """候选/配置/last-good/备份目录以 Service 的 /status.paths 为准。"""
+    st = svc.status_cached(ttl=30) or {}
+    return st.get("paths") or {}
+
+
+def candidates_dir() -> Path:
+    p = config_paths().get("candidates")
+    if p:
+        return Path(p)
+    return Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "SiphonGe" / "candidates"
+
+
+def _sha256(b: bytes) -> str:
+    import hashlib
+
+    return hashlib.sha256(b).hexdigest()
+
+
+def _safe_candidate_name(name: str) -> str:
+    base = os.path.basename(str(name or "")).strip() or "candidate.yaml"
+    base = re.sub(r"[^A-Za-z0-9._-]+", "-", base).strip("-.") or "candidate"
+    if not base.lower().endswith((".yaml", ".yml")):
+        base += ".yaml"
+    return base[:80]
+
+
+def stage_candidate(name: str, content: bytes) -> dict:
+    """把候选 YAML 写进 candidates 目录并立刻做一次诊断。"""
+    if not content:
+        raise RuntimeError("候选配置为空")
+    if len(content) > CANDIDATE_MAX_BYTES:
+        raise RuntimeError(f"候选配置过大（{len(content)} 字节，上限 {CANDIDATE_MAX_BYTES}）")
+    d = candidates_dir()
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+    except Exception as e:
+        raise RuntimeError(f"候选目录不可用（{d}）：{e}") from e
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    target = d / f"{stamp}-{_safe_candidate_name(name)}"
+    tmp = target.with_suffix(target.suffix + ".part")
+    try:
+        tmp.write_bytes(content)
+        os.replace(tmp, target)
+    except Exception as e:
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise RuntimeError(f"写入候选失败（候选目录需可写）：{e}") from e
+
+    diag = svc.diagnostics(str(target))
+    out = {
+        "name": target.name,
+        "path": str(target),
+        "bytes": len(content),
+        "sha256": _sha256(content),
+        "diagnostics": diag,
+        "diagnostics_error": "" if diag is not None else "诊断接口没有返回可解析结果",
+    }
+    if diag is None:
+        out["diagnostics_error"] = "服务未运行或诊断接口不可用，暂不能判断该配置是否能应用"
+    return out
+
+
+def config_state() -> dict:
+    """配置事务面板的只读快照：全部来自 Service，Host 不自己拼事实。"""
+    st = svc.status_cached(ttl=2) or {}
+    rec = st.get("recovery") or {}
+    paths = st.get("paths") or {}
+    last_good = paths.get("last_good") or ""
+    lg: dict = {"path": last_good, "exists": False}
+    if last_good:
+        try:
+            p = Path(last_good)
+            if p.is_file():
+                s = p.stat()
+                lg.update({"exists": True, "bytes": s.st_size,
+                           "mtime": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(s.st_mtime))})
+        except Exception:
+            pass
+    return {
+        "service_up": bool(st),
+        "recovery": {"blocked": bool(rec.get("blocked")), "reason": rec.get("reason") or ""},
+        "paths": paths,
+        "last_tx": svc.config_last(),
+        "backups": svc.config_backups() or [],
+        "last_good": lg,
+        "busy": _cfg_busy.locked(),
+    }
+
+
+def config_apply(path: str, verify_seconds: int = 15, dry_run: bool = False) -> tuple[int, dict]:
+    """发起一次配置事务。所有拒绝原因都带具体字段，UI 直接展示，不猜。"""
+    if not svc.reachable():
+        return 409, {"result": "unreachable", "error": "服务未运行，配置事务只能由 Service 执行"}
+    st = svc.status() or {}
+    rec = st.get("recovery") or {}
+    if rec.get("blocked"):
+        return 409, {"result": "blocked",
+                     "error": rec.get("reason") or "配置恢复受阻，需先人工处理事务日志"}
+    cand_dir = Path((st.get("paths") or {}).get("candidates") or candidates_dir())
+    try:
+        target = Path(path).resolve()
+        cand_root = cand_dir.resolve()
+        if cand_root not in target.parents:
+            return 400, {"result": "rejected", "error": f"候选配置必须在 {cand_root} 内"}
+        if target.suffix.lower() not in (".yaml", ".yml"):
+            return 400, {"result": "rejected", "error": "候选配置必须是 .yaml/.yml"}
+    except Exception as e:
+        return 400, {"result": "rejected", "error": f"候选路径无效：{e}"}
+
+    # 应用前的硬门槛：诊断必须拿得到，且不能是 ERROR。
+    # 诊断由 Service 用内核解析器执行，Host 不自己猜。
+    diag = svc.diagnostics(str(target))
+    if diag is None:
+        return 503, {"result": "diagnostics_unavailable",
+                     "error": "配置诊断不可用（Service 未返回结果），禁止提交"}
+    if str((diag or {}).get("level") or "").lower() == "error":
+        return 422, {"result": "rejected", "error": "候选配置存在 ERROR，禁止提交",
+                     "diagnostics": diag}
+
+    if not _cfg_busy.acquire(blocking=False):
+        return 409, {"result": "busy", "error": "已有一个配置事务在执行"}
+    try:
+        rep = svc.apply_config(str(target))
+    finally:
+        _cfg_busy.release()
+    svc.invalidate()
+    if rep is None:
+        return 502, {"result": "failed", "error": "事务没有返回可解析结果"}
+    rep = dict(rep)
+    rep.setdefault("verify_seconds", int(verify_seconds))
+    rep["dry_run"] = bool(dry_run)
+    return 200, rep
+
+
+def config_rollback() -> tuple[int, dict]:
+    if not svc.reachable():
+        return 409, {"result": "unreachable", "error": "服务未运行，回退只能由 Service 执行"}
+    if not _cfg_busy.acquire(blocking=False):
+        return 409, {"result": "busy", "error": "已有一个配置事务在执行"}
+    try:
+        rep = svc.config_rollback()
+    finally:
+        _cfg_busy.release()
+    svc.invalidate()
+    if rep is None:
+        return 502, {"result": "failed", "error": "回退没有返回可解析结果"}
+    return 200, rep
+
+
 # ---------------- HTTP ----------------
 
 class Handler(BaseHTTPRequestHandler):
@@ -1008,6 +1173,45 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, {"running": pid > 0, "pid": pid})
             except Exception as e:
                 return self._json(500, {"message": str(e)})
+
+        # ---- 配置事务：Service 是唯一执行者，Host 只暂存候选与转发 ----
+        if path == "/host/config/state" and method == "GET":
+            return self._json(200, config_state())
+
+        if path == "/host/config/stage" and method == "POST":
+            try:
+                raw = self._body()
+                body = json.loads(raw.decode() or "{}") if raw else {}
+            except Exception:
+                return self._json(400, {"message": "请求体必须是 JSON"})
+            try:
+                content = body.get("content_b64")
+                if content:
+                    import base64 as _b64
+
+                    data = _b64.b64decode(str(content), validate=True)
+                else:
+                    data = str(body.get("content") or "").encode("utf-8")
+                return self._json(200, stage_candidate(str(body.get("name") or ""), data))
+            except Exception as e:
+                return self._json(400, {"message": str(e)})
+
+        if path == "/host/config/apply" and method == "POST":
+            try:
+                raw = self._body()
+                body = json.loads(raw.decode() or "{}") if raw else {}
+            except Exception:
+                return self._json(400, {"message": "请求体必须是 JSON"})
+            code, rep = config_apply(
+                str(body.get("path") or ""),
+                int(body.get("verify_seconds") or 15),
+                bool(body.get("dry_run")),
+            )
+            return self._json(code, rep)
+
+        if path == "/host/config/rollback" and method == "POST":
+            code, rep = config_rollback()
+            return self._json(code, rep)
 
         if path == "/host/quit" and method == "POST":
             self._json(200, {"ok": True})

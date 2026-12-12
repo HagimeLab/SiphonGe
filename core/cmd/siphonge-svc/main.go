@@ -99,7 +99,11 @@ func main() {
 			log.Fatal("-ctl requires an IPC socket (do not pass -ipc none)")
 		}
 		utf8Console() // conhost 默认 936，中文日志会变乱码
-		if err := ctlCommand(opt.ctl, opt.ipcPath); err != nil {
+		// -ctl 允许 "config-diagnostics <候选路径>" 这种带参形式；路径由 Host 生成，
+		// 恒为无空格的 ASCII 文件名，可以安全按空白切分。
+		parts := strings.Fields(opt.ctl)
+		args := append(parts[1:], flag.Args()...)
+		if err := ctlCommand(parts[0], args, opt.ipcPath); err != nil {
 			log.Fatalf("%v", err)
 		}
 		return
@@ -269,6 +273,11 @@ func (h *handler) start() error {
 		store.migrateLegacy(filepath.Dir(opt.coreExe))
 	}
 	_ = os.MkdirAll(logDir(), 0o755)
+	// 候选配置目录：Host 只能把候选 YAML 放在这里，服务端路径校验也只认这里。
+	// 建不出来不算致命（老机器 ACL 可能更严），但必须留痕——否则桌面端导入会一路 400。
+	if err := ensureCandidateDir(); err != nil {
+		log.Printf("候选配置目录准备失败: %v", err)
+	}
 
 	// 0.05 上次的 TUN 事务没走完，必须在内核启动之前收尾：
 	//      内核会按 tun.state 自动恢复 TUN，直接放它起来等于把用户塞回一张可能已坏掉的网络。
@@ -792,3 +801,4 @@ func waitServiceStopped(s *mgr.Service, timeout time.Duration) error {
 	}
 	return fmt.Errorf("%v 内服务未停止", timeout)
 }
+

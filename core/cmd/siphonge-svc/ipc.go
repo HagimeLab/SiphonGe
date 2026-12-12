@@ -11,6 +11,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -229,13 +230,20 @@ func (s *ipcServer) configTransaction(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, fmt.Errorf(`请求体应为 {"path":"<yaml>"}`))
 		return
 	}
+	// 只接受候选目录内的 .yaml：这条 IPC 是"本机任意进程 → SYSTEM"的入口，
+	// 路径校验放在这里，而不是交给 Host（Host 的校验对恶意调用方没有约束力）。
+	cand, err := validateCandidatePath(body.Path)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("候选配置被拒绝: %w", err))
+		return
+	}
 	if !cfgTxMu.TryLock() {
 		writeErr(w, http.StatusConflict, fmt.Errorf("已有配置事务在执行"))
 		return
 	}
 	defer cfgTxMu.Unlock()
 
-	rep, err := s.h.runConfigTransaction(body.Path, time.Duration(body.VerifySeconds)*time.Second, body.DryRun)
+	rep, err := s.h.runConfigTransaction(cand, time.Duration(body.VerifySeconds)*time.Second, body.DryRun)
 	code := http.StatusOK
 	if err != nil {
 		code = http.StatusBadGateway
@@ -278,6 +286,14 @@ func (s *ipcServer) configDiagnostics(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Query().Get("path")
 	if path == "" {
 		path = opt.cfg
+	} else {
+		// 候选路径与事务入口同一边界：诊断也不能被用来读任意文件。
+		cand, err := validateCandidatePath(path)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, fmt.Errorf("候选配置被拒绝: %w", err))
+			return
+		}
+		path = cand
 	}
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -325,6 +341,13 @@ func ctlApplyConfig(path, sockPath string) error {
 	if _, err := os.Stat(path); err != nil {
 		return fmt.Errorf("配置文件不可读: %w", err)
 	}
+	// 事务入口只认候选目录内的文件：命令行传进来的任意路径先变成候选，
+	// 不为管理员入口单开一条绕过校验的后门。
+	cand, err := stageCandidateFromFile(path)
+	if err != nil {
+		return err
+	}
+	path = cand
 	cli := &http.Client{
 		Timeout: 3 * time.Minute,
 		Transport: &http.Transport{
@@ -359,7 +382,7 @@ func ctlApplyConfig(path, sockPath string) error {
 }
 
 // ctlCommand 供命令行/GUI 联调用：siphonge-svc -ctl status。
-func ctlCommand(cmd, sockPath string) error {
+func ctlCommand(cmd string, args []string, sockPath string) error {
 	cli := &http.Client{
 		Timeout: 15 * time.Second,
 		Transport: &http.Transport{
@@ -400,7 +423,11 @@ func ctlCommand(cmd, sockPath string) error {
 	case "config-backups":
 		path = "/config/backups"
 	case "config-diagnostics":
+		// 带参时只允许诊断候选文件（与服务端 validateCandidatePath 同一口径）。
 		path = "/config/diagnostics"
+		if len(args) > 0 {
+			path += "?path=" + url.QueryEscape(args[0])
+		}
 	case "config-rollback":
 		method, path = http.MethodPost, "/config/rollback"
 	case "stop":
@@ -439,3 +466,4 @@ func ctlCommand(cmd, sockPath string) error {
 	}
 	return nil
 }
+

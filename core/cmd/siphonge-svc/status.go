@@ -48,6 +48,14 @@ type ipcStatus struct {
 		Blocked bool   `json:"blocked"`
 		Reason  string `json:"reason,omitempty"`
 	} `json:"recovery"`
+	// Paths 让宿主不必猜目录：候选配置必须落在 candidates 内，否则服务端会拒绝。
+	// last_good/backups 只用于展示与回退确认，Host 不得据此自行改写任何文件。
+	Paths struct {
+		Candidates string `json:"candidates"`
+		Config     string `json:"config"`
+		LastGood   string `json:"last_good"`
+		Backups    string `json:"backups"`
+	} `json:"paths"`
 	// Versions 让宿主判断兼容性：协议版本不一致要报"不兼容"，不能当成服务离线。
 	Versions struct {
 		Service     string `json:"service_version"`
@@ -82,6 +90,8 @@ func (h *handler) status() ipcStatus {
 	blocked, reason := h.recoverBlocked, h.recoverReason
 	h.mu.Unlock()
 	st.Recovery.Blocked, st.Recovery.Reason = blocked, reason
+	st.Paths.Candidates, st.Paths.Config = candidateDir(), opt.cfg
+	st.Paths.LastGood, st.Paths.Backups = store.configLastGood(), store.configBackups()
 
 	st.Service.Running = !stopped
 	st.Service.PID = os.Getpid()

@@ -720,6 +720,10 @@
       state.currentView = view;
       syncChrome();
       renderCurrentView();
+      // 进入设置页时拉一次配置事务状态：面板数据必须以 Service 为准，不靠界面自缓存。
+      if (view === 'settings' && window.SG && SG.cfgRefresh) {
+        SG.cfgRefresh().then(() => { if (state.currentView === 'settings') renderCurrentView(); });
+      }
     }
 
     // ==========================================
@@ -1964,6 +1968,9 @@
               </div>
             </div>
           </div>
+
+          <!-- 配置事务：候选 / 诊断 / 备份 / last-good 全部由 Service 提供 -->
+          ${window.SG && SG.cfgPanelHtml ? SG.cfgPanelHtml() : ''}
         </div>
       `;
 

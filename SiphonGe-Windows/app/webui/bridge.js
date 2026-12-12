@@ -120,17 +120,17 @@
     });
   }
 
-  function host(path, method, body) {
+  function host(path, method, body, ms) {
     var init = { method: method || 'GET', headers: { 'X-Siphon-UI': '1', 'X-Siphon-Token': HOST_TOKEN }, cache: 'no-store' };
     if (body !== undefined) {
       init.headers['Content-Type'] = 'application/json';
       init.body = JSON.stringify(body);
     }
-    return timedFetch('/host' + path, init, 6000).then(function (res) {
+    return timedFetch('/host' + path, init, ms || 6000).then(function (res) {
       return res.text().then(function (t) {
         var d = null;
         try { d = t ? JSON.parse(t) : null; } catch (e) { d = null; }
-        if (!res.ok) throw new Error((d && d.message) || ('HTTP ' + res.status));
+        if (!res.ok) throw new Error((d && (d.message || d.error)) || ('HTTP ' + res.status));
         return d;
       });
     });
@@ -594,6 +594,7 @@
   // 订阅页：可导入（宿主下载 + 合并 + 用内核 -stats 校验 + 热重载，失败回滚）
   window.renderProfilesBody = function (container, tabHeader) {
     tabHeader = tabHeader || '';
+    var isUrlTab = state.profileImportTab !== 'local';
     var confPath = (UI.info && UI.info.configPath) || 'bin/config.yaml';
     var sub = UI.subscription || {};
     var subMeta = sub.configured
@@ -603,17 +604,38 @@
       '<div class="space-y-5 pt-4 max-w-5xl mx-auto">' + tabHeader +
       '<div class="hero-card rounded-3xl p-5 sm:p-6 shadow-xl">' +
       '<div class="flex flex-wrap items-center justify-between gap-3">' +
-      '<div><h2 class="text-sm sm:text-base font-bold text-white">订阅导入</h2>' +
-      '<p class="text-[11px] text-zinc-400 mt-1 leading-relaxed">下载订阅 → 保留本机监听/API/TUN/Sniffer → 替换节点、分组、规则、DNS → ' +
-      '用内核自身解析器校验 → 备份到 <span class="font-mono text-zinc-200">bin/backups</span> → 热重载。失败自动回滚。</p></div>' +
-      '<button id="headerReloadBtnInline" class="px-3.5 py-2 rounded-xl bg-white/[0.08] hover:bg-white/[0.16] text-xs text-zinc-100">热重载配置</button>' +
+      '<div><h2 class="text-sm sm:text-base font-bold text-white">导入订阅与配置</h2>' +
+      '<p class="text-[11px] text-zinc-400 mt-1 leading-relaxed">' +
+      (isUrlTab
+        ? '下载订阅 → 保留本机监听/API/TUN/Sniffer → 替换节点、分组、规则、DNS → 用内核自身解析器校验 → 备份 → 热重载。失败自动回滚。'
+        : '本地 YAML 只作为<b class="text-zinc-200">候选</b>：先由 Service 诊断，确认后才走事务写入，绝不覆盖活动配置。') +
+      '</p></div>' +
+      '<div class="flex items-center gap-2">' +
+      '<div class="flex items-center gap-1 bg-[#0A0A0A] p-1 rounded-xl border border-white/[0.08]">' +
+      '<button id="tabImportUrl" class="px-3 py-1 rounded-lg text-xs font-medium transition ' + (isUrlTab ? 'bg-white text-black font-semibold' : 'text-zinc-400 hover:text-white') + '">订阅链接</button>' +
+      '<button id="tabImportLocal" class="px-3 py-1 rounded-lg text-xs font-medium transition ' + (!isUrlTab ? 'bg-white text-black font-semibold' : 'text-zinc-400 hover:text-white') + '">本地 / 剪贴板</button>' +
       '</div>' +
-      '<div class="mt-4 flex flex-col sm:flex-row gap-2">' +
-      '<input id="subImportUrl" spellcheck="false" placeholder="https://…/api/v1/pq/…" value="' + esc(sub.url || '') + '" ' +
-      'class="flex-1 bg-[#080808] border border-white/[0.12] rounded-xl px-3 py-2.5 text-xs font-mono text-white focus:outline-none focus:border-white/30 placeholder:text-zinc-600" />' +
-      '<button id="subImportBtn" class="px-4 py-2.5 rounded-xl bg-white text-black text-xs font-semibold hover:bg-zinc-200 transition">导入并热重载</button>' +
-      (sub.configured ? '<button id="subRefreshBtn" class="px-4 py-2.5 rounded-xl bg-white/[0.08] hover:bg-white/[0.16] text-xs text-zinc-100 transition">重新拉取</button>' : '') +
+      (isUrlTab ? '<button id="headerReloadBtnInline" class="px-3.5 py-2 rounded-xl bg-white/[0.08] hover:bg-white/[0.16] text-xs text-zinc-100">热重载配置</button>' : '') +
       '</div>' +
+      '</div>' +
+      (isUrlTab
+        ? '<div class="mt-4 flex flex-col sm:flex-row gap-2">' +
+          '<input id="subImportUrl" spellcheck="false" placeholder="https://…/api/v1/pq/…" value="' + esc(sub.url || '') + '" ' +
+          'class="flex-1 bg-[#080808] border border-white/[0.12] rounded-xl px-3 py-2.5 text-xs font-mono text-white focus:outline-none focus:border-white/30 placeholder:text-zinc-600" />' +
+          '<button id="subImportBtn" class="px-4 py-2.5 rounded-xl bg-white text-black text-xs font-semibold hover:bg-zinc-200 transition">导入并热重载</button>' +
+          (sub.configured ? '<button id="subRefreshBtn" class="px-4 py-2.5 rounded-xl bg-white/[0.08] hover:bg-white/[0.16] text-xs text-zinc-100 transition">重新拉取</button>' : '') +
+          '</div>'
+        : '<div class="mt-4 space-y-3">' +
+          '<textarea id="yamlPasteInput" rows="3" placeholder="粘贴 YAML 内容…" class="w-full bg-[#080808] border border-white/[0.1] rounded-xl p-3 text-xs font-mono text-zinc-200 placeholder-zinc-600 focus:border-white/40 focus:outline-none"></textarea>' +
+          '<div class="flex items-center justify-between gap-2">' +
+          '<label class="px-3 py-1.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] text-xs text-zinc-200 cursor-pointer flex items-center gap-1.5 transition">' +
+          '<span>选择 .yaml 文件</span>' +
+          '<input id="yamlFileInput" type="file" accept=".yaml,.yml,.txt" class="hidden" />' +
+          '</label>' +
+          '<button id="importPasteBtn" class="px-4 py-1.5 rounded-xl bg-white hover:bg-zinc-200 text-black text-xs font-semibold transition">暂存为候选</button>' +
+          '</div>' +
+          (window.SG && SG.cfgCandidateHtml ? SG.cfgCandidateHtml() : '') +
+          '</div>') +
       '<div class="mt-3 text-[11px] font-mono text-zinc-500">' + subMeta + '</div>' +
       '<div class="mt-1 text-[11px] font-mono text-zinc-600">当前配置：' + esc(confPath) + '</div>' +
       '</div>' +
@@ -654,6 +676,36 @@
 
     var reloadBtn = document.getElementById('headerReloadBtnInline');
     if (reloadBtn) reloadBtn.addEventListener('click', function () { reloadConfig('手动热重载'); });
+
+    var tabUrl = document.getElementById('tabImportUrl');
+    var tabLocal = document.getElementById('tabImportLocal');
+    if (tabUrl) tabUrl.addEventListener('click', function () {
+      state.profileImportTab = 'url';
+      renderCurrentView();
+    });
+    if (tabLocal) tabLocal.addEventListener('click', function () {
+      state.profileImportTab = 'local';
+      renderCurrentView();
+    });
+
+    // 本地 YAML：只暂存为候选（Service 诊断），不碰活动配置
+    var pasteBtn = document.getElementById('importPasteBtn');
+    if (pasteBtn) pasteBtn.addEventListener('click', function () {
+      var ta = document.getElementById('yamlPasteInput');
+      var text = ta ? ta.value.trim() : '';
+      if (!text) { showToast('请先粘贴 YAML 内容', 'warn'); return; }
+      cfgStageText('pasted-' + Date.now() + '.yaml', text);
+    });
+    var yamlFile = document.getElementById('yamlFileInput');
+    if (yamlFile) yamlFile.addEventListener('change', function (e) {
+      var file = e.target.files && e.target.files[0];
+      if (!file) return;
+      cfgStageFile(file).then(function (text) {
+        return cfgStageText(file.name, text);
+      }).catch(function (err) {
+        showToast('读取文件失败：' + (err && err.message ? err.message : err), 'warn');
+      });
+    });
   };
 
   // 内核不提供 IP 情报，出口 IP 卡改为明确"未接入"，不编造
@@ -1185,11 +1237,38 @@
       '#dashRePingBtn,#proxiesTestAllBtn,#settingsRestartCoreBtn,#saveSettingsBtn,#updateSubBtn,#subImportBtn,#subRefreshBtn,' +
       '#saveTunBtn,#setAllowLanBtn,#setIpv6Btn,#setTunFakeIpBtn,#setTunDnsBypassBtn,' +
       '#drawerCloseConnBtn,[data-toggle-rule],[data-del-rule],[data-use-profile],[data-del-profile],' +
-      '#dropdownRefreshAllBtn'
+      '#dropdownRefreshAllBtn,#cfgApplyBtn,#cfgDryBtn,#cfgDropBtn,#cfgRollbackBtn,#cfgRefreshBtn'
     );
     if (!el) return;
 
     var stop = function () { ev.stopPropagation(); ev.preventDefault(); };
+
+    if (el.id === 'cfgApplyBtn' || el.id === 'cfgDryBtn') {
+      stop();
+      if (state.cfg && state.cfg.busy) { showToast('已有事务在执行，等它结束', 'warn'); return; }
+      cfgApply(el.id === 'cfgDryBtn');
+      return;
+    }
+
+    if (el.id === 'cfgDropBtn') {
+      stop();
+      cfgSet({ candidate: null, lastApply: null });
+      renderCurrentView();
+      return;
+    }
+
+    if (el.id === 'cfgRollbackBtn') {
+      stop();
+      if (state.cfg && state.cfg.busy) { showToast('已有事务在执行，等它结束', 'warn'); return; }
+      cfgRollback();
+      return;
+    }
+
+    if (el.id === 'cfgRefreshBtn') {
+      stop();
+      cfgRefresh().then(function () { renderCurrentView(); });
+      return;
+    }
 
     if (el.id === 'sgPowerBtn') {
       stop();
@@ -1558,6 +1637,8 @@
         startStream('/logs?level=debug', onLog);
       }
       applyDeepLink();
+      // 首帧就把配置事务状态拉回来：面板不能靠"我上次点了什么"来显示
+      cfgRefresh().then(function () { if (state.currentView === 'settings') renderCurrentView(); });
       paintKpis();
       paintSyncChip();
     });
@@ -1577,9 +1658,276 @@
     }, 12000);
   }
 
+  // ---------------- 配置事务（Service 托管） ----------------
+  //
+  // 界面只做三件事：选文件 → 暂存候选 → 让 Service 跑事务。
+  // 任何"界面自己覆盖 config.yaml / 自己热重载 / 自己回滚"的写法都不允许出现——
+  // 那会绕过备份、校验、出网验证与失败回滚。
+
+  function cfgSet(patch) {
+    state.cfg = Object.assign({ candidate: null, busy: false, lastApply: null, state: null, error: '' }, state.cfg || {}, patch);
+  }
+
+  function cfgRefresh() {
+    return host('/config/state', 'GET').then(function (st) {
+      cfgSet({ state: st, error: '' });
+      return st;
+    }, function (e) {
+      cfgSet({ error: (e && e.message) || String(e) });
+      return null;
+    });
+  }
+
+  function cfgStageFile(file) {
+    return new Promise(function (resolve, reject) {
+      var r = new FileReader();
+      r.onload = function () { resolve(String(r.result || '')); };
+      r.onerror = function () { reject(new Error('读取文件失败')); };
+      r.readAsText(file);
+    });
+  }
+
+  function cfgStageText(name, text) {
+    if (!text) { showToast('候选内容为空', 'warn'); return Promise.resolve(null); }
+    cfgSet({ busy: true });
+    return host('/config/stage', 'POST', { name: name, content: text }, 30000).then(function (res) {
+      cfgSet({ candidate: res, busy: false, lastApply: null, error: '' });
+      var lv = ((res.diagnostics || {}).level || '').toLowerCase();
+      if (!res.diagnostics) showToast('候选已暂存，但诊断不可用：' + (res.diagnostics_error || ''), 'warn');
+      else if (lv === 'error') showToast('候选已暂存，但诊断发现 ERROR，禁止提交', 'warn');
+      else if (lv === 'warning') showToast('候选已暂存，有 WARNING 需确认', 'warn');
+      else showToast('候选已暂存并诊断通过（尚未提交）', 'success');
+      renderCurrentView();
+      return res;
+    }, function (e) {
+      cfgSet({ busy: false });
+      showToast('暂存失败：' + ((e && e.message) || e), 'warn');
+      renderCurrentView();
+      return null;
+    });
+  }
+
+  function cfgDiagList(diag) {
+    var fs = (diag && diag.findings) || [];
+    if (!fs.length) return '<div class="text-[11px] text-zinc-500">没有发现问题。</div>';
+    return fs.map(function (f) {
+      var sev = (f.severity || 'info').toLowerCase();
+      var cls = sev === 'error' ? 'text-rose-300 border-rose-400/30 bg-rose-500/10'
+        : sev === 'warning' ? 'text-amber-200 border-amber-400/30 bg-amber-500/10'
+          : 'text-zinc-300 border-white/[0.08] bg-white/[0.04]';
+      return '<div class="rounded-xl border ' + cls + ' px-2.5 py-2 text-[11px] leading-relaxed">' +
+        '<span class="font-mono uppercase mr-1.5">' + sev + '</span>' +
+        (f.message || '') +
+        (f.affected_field ? '<span class="text-zinc-400"> · ' + f.affected_field + '</span>' : '') +
+        (f.suggested_action ? '<div class="text-zinc-400 mt-1">建议：' + f.suggested_action + '</div>' : '') +
+        '</div>';
+    }).join('');
+  }
+
+  function cfgLevelChip(level) {
+    var lv = String(level || '').toLowerCase();
+    var map = {
+      error: ['ERROR', 'text-rose-200 bg-rose-500/15 border-rose-400/30'],
+      warning: ['WARNING', 'text-amber-200 bg-amber-500/15 border-amber-400/30'],
+      info: ['INFO', 'text-zinc-300 bg-white/[0.06] border-white/[0.1]'],
+      ok: ['OK', 'text-emerald-200 bg-emerald-500/10 border-emerald-400/30']
+    };
+    var m = map[lv] || [(lv || '未知').toUpperCase(), 'text-zinc-400 bg-white/[0.04] border-white/[0.08]'];
+    return '<span class="px-1.5 py-0.5 rounded border text-[10px] font-mono ' + m[1] + '">' + m[0] + '</span>';
+  }
+
+  // 候选块：Proxies 的导入卡里显示（选文件/粘贴之后）
+  function cfgCandidateHtml() {
+    var c = state.cfg && state.cfg.candidate;
+    if (!c) return '';
+    var diag = c.diagnostics;
+    return '' +
+      '<div class="mt-3 rounded-xl border border-white/[0.1] bg-[#080808] p-3 space-y-2">' +
+        '<div class="flex items-center justify-between gap-2">' +
+          '<div class="min-w-0">' +
+            '<div class="text-[11px] text-zinc-300 truncate font-mono">' + c.name + '</div>' +
+            '<div class="text-[10px] text-zinc-500 font-mono">' + fmtBytes(c.bytes) + ' · sha256 ' + String(c.sha256 || '').slice(0, 12) + '…</div>' +
+          '</div>' +
+          '<div class="flex items-center gap-1.5 shrink-0">' + cfgLevelChip((diag || {}).level) +
+            '<button id="cfgDropBtn" class="px-2 py-1 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-[10px] text-zinc-300">移除</button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="text-[10px] text-amber-200/80">候选已载入 ≠ 配置已提交。应用后才会进入 Service 事务。</div>' +
+        (diag ? '<div class="space-y-1.5">' + cfgDiagList(diag) + '</div>'
+              : '<div class="text-[11px] text-rose-300">诊断不可用：' + (c.diagnostics_error || '') + '</div>') +
+        '<div class="flex items-center gap-2 pt-1">' +
+          '<button id="cfgDryBtn" class="px-3 py-1.5 rounded-lg bg-white/[0.07] hover:bg-white/[0.14] text-[11px] text-zinc-200">试运行（不落盘）</button>' +
+          '<button id="cfgApplyBtn"' + (String((diag || {}).level || '').toLowerCase() === 'error' ? ' disabled' : '') +
+            ' class="px-3 py-1.5 rounded-lg text-[11px] font-semibold ' +
+            (String((diag || {}).level || '').toLowerCase() === 'error'
+              ? 'bg-white/15 text-black/50 cursor-not-allowed'
+              : 'bg-white text-black hover:bg-zinc-200') + '">应用候选配置</button>' +
+          '<span class="text-[10px] text-zinc-500">ERROR 禁止提交 · WARNING 需确认</span>' +
+        '</div>' +
+      '</div>';
+  }
+
+  // 事务面板：Settings 里完整展示（状态/结果/备份/last-good/回滚/恢复受阻）
+  function cfgPanelHtml() {
+    var cfg = state.cfg || {};
+    var st = cfg.state || {};
+    var rec = st.recovery || {};
+    var busy = !!cfg.busy;
+    var last = cfg.lastApply || st.last_tx || null;
+    var lg = st.last_good || {};
+    var steps = (last && last.steps) || [];
+    var backups = st.backups || [];
+    var head =
+      '<div class="rounded-3xl bg-[#111111] border border-white/[0.08] p-5 space-y-4">' +
+        '<div class="flex items-start justify-between gap-3">' +
+          '<div>' +
+            '<h2 class="text-sm sm:text-base font-semibold text-white">配置事务（Service 托管）</h2>' +
+            '<p class="text-[11px] text-zinc-500 mt-1">备份 → 校验 → 热重载 → 出网验证 → 失败回滚，全部由 Windows Service 执行。</p>' +
+          '</div>' +
+          '<button id="cfgRefreshBtn" class="shrink-0 px-3 py-1.5 rounded-xl bg-white/[0.07] hover:bg-white/[0.14] text-[11px] text-zinc-200">刷新</button>' +
+        '</div>';
+
+    if (!st.service_up) {
+      return head + '<div class="rounded-xl border border-amber-400/30 bg-amber-500/10 px-3 py-2.5 text-[11px] text-amber-100">Service 不可达：配置事务只能在服务运行时执行，界面不会假装成功。</div>' +
+        (cfg.error ? '<div class="text-[11px] text-rose-300">' + cfg.error + '</div>' : '') + '</div>';
+    }
+
+    var block = rec.blocked
+      ? '<div class="rounded-xl border border-rose-400/30 bg-rose-500/10 px-3 py-2.5 text-[11px] text-rose-100">' +
+          '<div class="font-semibold mb-1">配置恢复受阻（recovery.blocked）</div>' +
+          '<div>' + (rec.reason || '存在未完成的配置事务，需人工处理事务日志。') + '</div>' +
+          '<div class="text-rose-200/80 mt-1">界面已禁用应用/回退。请按日志处理 C:\\ProgramData\\SiphonGe\\state\\config.transaction 后重启服务。</div>' +
+        '</div>'
+      : '<div class="rounded-xl border border-white/[0.08] bg-white/[0.03] px-3 py-2 text-[11px] text-zinc-400">恢复状态正常，可执行事务。</div>';
+
+    var txHtml = '';
+    if (last) {
+      var res = String(last.result || '').toLowerCase();
+      var resCls = res === 'failed' ? 'text-rose-200' : (res === 'rolled_back' ? 'text-amber-200' : 'text-emerald-200');
+      txHtml =
+        '<div class="rounded-xl border border-white/[0.08] bg-[#080808] p-3 space-y-2">' +
+          '<div class="flex items-center justify-between text-[11px]">' +
+            '<span class="font-mono text-zinc-300">' + (last.id || '—') + '</span>' +
+            '<span class="font-mono ' + resCls + '">' + (last.phase || '') + ' · ' + (last.result || '') + '</span>' +
+          '</div>' +
+          (last.error ? '<div class="text-[11px] text-rose-300">' + last.error + '</div>' : '') +
+          '<div class="text-[10px] text-zinc-500 font-mono">' + (last.started_at || '') + (last.sha256 ? ' · sha256 ' + String(last.sha256).slice(0, 12) + '…' : '') + '</div>' +
+          (steps.length ? '<div class="space-y-1">' + steps.map(function (s) {
+            return '<div class="flex items-start gap-2 text-[11px]">' +
+              '<span class="font-mono ' + (s.ok ? 'text-emerald-300' : 'text-rose-300') + '">' + (s.ok ? '✓' : '✕') + '</span>' +
+              '<span class="text-zinc-300">' + (s.name || '') + '</span>' +
+              '<span class="text-zinc-500 flex-1">' + (s.detail || '') + '</span>' +
+              '<span class="text-zinc-600 font-mono">' + (s.ms != null ? s.ms + 'ms' : '') + '</span>' +
+            '</div>';
+          }).join('') + '</div>' : '') +
+          ((last.selection_restore && last.selection_restore.failed && last.selection_restore.failed.length)
+            ? '<div class="text-[11px] text-amber-200">节点选择恢复失败：' + last.selection_restore.failed.join('、') + '</div>' : '') +
+        '</div>';
+    } else {
+      txHtml = '<div class="text-[11px] text-zinc-500">本机还没有配置事务记录。</div>';
+    }
+
+    var lgHtml =
+      '<div class="rounded-xl border border-white/[0.08] bg-white/[0.03] px-3 py-2 text-[11px] text-zinc-400 space-y-1">' +
+        '<div class="flex items-center justify-between">' +
+          '<span>last-good</span>' +
+          '<span class="font-mono ' + (lg.exists ? 'text-emerald-200' : 'text-zinc-500') + '">' + (lg.exists ? (fmtBytes(lg.bytes) + ' · ' + (lg.mtime || '')) : '不存在') + '</span>' +
+        '</div>' +
+        '<div class="text-[10px] text-zinc-600 font-mono break-all">' + (lg.path || '') + '</div>' +
+        '<button id="cfgRollbackBtn" class="mt-1 px-3 py-1.5 rounded-lg bg-white/[0.07] hover:bg-white/[0.14] text-[11px] text-zinc-200 ' +
+          ((rec.blocked || busy || !lg.exists) ? 'opacity-40 cursor-not-allowed' : '') + '">回退到 last-good</button>' +
+      '</div>';
+
+    var bHtml = backups.length
+      ? '<div class="space-y-1 max-h-44 overflow-auto pr-1">' + backups.map(function (b) {
+          return '<div class="flex items-center justify-between text-[11px] text-zinc-400 font-mono">' +
+            '<span class="truncate">' + (b.name || '') + '</span>' +
+            '<span class="text-zinc-600 shrink-0 ml-2">' + fmtBytes(b.bytes) + ' · ' + (b.mtime || '').replace('T', ' ').slice(0, 19) + '</span>' +
+          '</div>';
+        }).join('') + '</div>'
+      : '<div class="text-[11px] text-zinc-500">还没有备份（第一次成功应用后生成）。</div>';
+
+    return head + block +
+      '<div class="grid grid-cols-1 md:grid-cols-2 gap-3">' +
+        '<div class="space-y-2"><div class="text-[11px] text-zinc-400">最近一次事务</div>' + txHtml + '</div>' +
+        '<div class="space-y-2"><div class="text-[11px] text-zinc-400">回退与备份</div>' + lgHtml +
+          '<div class="text-[11px] text-zinc-400 mt-2">历史备份（最近 20 个）</div>' + bHtml + '</div>' +
+      '</div>' +
+      (cfg.error ? '<div class="text-[11px] text-rose-300">' + cfg.error + '</div>' : '') +
+      '</div>';
+  }
+
+  function cfgSummaryLine(rep) {
+    var res = String((rep && rep.result) || '');
+    var map = {
+      committed: '已提交并验证通过',
+      rolled_back: '失败，已自动回滚',
+      failed: '失败（未产生生效配置）',
+      partially_rolled_back: '异常：部分回滚，需要人工检查',
+      blocked: '被恢复保护阻止',
+      unreachable: '服务不可达'
+    };
+    return map[res] || (res || '未知结果');
+  }
+
+  function cfgApply(dryRun) {
+    var c = state.cfg && state.cfg.candidate;
+    if (!c || !c.path) { showToast('先选择一个候选配置', 'warn'); return Promise.resolve(null); }
+    var diag = c.diagnostics || {};
+    var lv = String(diag.level || '').toLowerCase();
+    if (lv === 'error') { showToast('诊断存在 ERROR，禁止提交', 'warn'); return Promise.resolve(null); }
+    if (lv === 'warning' && !dryRun) {
+      var warns = (diag.findings || []).filter(function (f) { return String(f.severity).toLowerCase() === 'warning'; });
+      var text = warns.map(function (f, i) { return (i + 1) + '. ' + (f.message || '') + (f.suggested_action ? '（建议：' + f.suggested_action + '）' : ''); }).join('\n');
+      if (!window.confirm('该配置有 ' + warns.length + ' 条 WARNING：\n\n' + text + '\n\n仍要通过 Service 事务应用到系统代理吗？')) return Promise.resolve(null);
+    }
+    if (!dryRun && !window.confirm('将执行：备份当前配置 → 校验候选 → 热重载 → 真实出网验证 → 失败自动回滚。\n\n继续？')) {
+      return Promise.resolve(null);
+    }
+    cfgSet({ busy: true });
+    return host('/config/apply', 'POST', { path: c.path, verify_seconds: 15, dry_run: !!dryRun }, 220000).then(function (rep) {
+      cfgSet({ busy: false, lastApply: rep });
+      showToast((dryRun ? '试运行：' : '事务：') + cfgSummaryLine(rep), rep && /committed/.test(String(rep.result)) ? 'success' : 'warn');
+      cfgRefresh().then(function () { renderCurrentView(); });
+      return rep;
+    }, function (e) {
+      cfgSet({ busy: false });
+      showToast('事务请求失败：' + ((e && e.message) || e), 'warn');
+      renderCurrentView();
+      return null;
+    });
+  }
+
+  function cfgRollback() {
+    var st = (state.cfg && state.cfg.state) || {};
+    if ((st.recovery || {}).blocked) { showToast('恢复受阻，先人工处理事务日志', 'warn'); return Promise.resolve(null); }
+    if (!window.confirm('回退会把 last-good 重新走一遍 Service 事务（校验 → 热重载 → 出网验证）。继续？')) return Promise.resolve(null);
+    cfgSet({ busy: true });
+    return host('/config/rollback', 'POST', {}, 220000).then(function (rep) {
+      cfgSet({ busy: false, lastApply: rep });
+      showToast('回退：' + cfgSummaryLine(rep), rep && /committed/.test(String(rep.result)) ? 'success' : 'warn');
+      cfgRefresh().then(function () { renderCurrentView(); });
+      return rep;
+    }, function (e) {
+      cfgSet({ busy: false });
+      showToast('回退失败：' + ((e && e.message) || e), 'warn');
+      renderCurrentView();
+      return null;
+    });
+  }
+
   window.SG = {
     start: start,
     req: req,
+    cfgRefresh: cfgRefresh,
+    cfgStageText: cfgStageText,
+    cfgStageFile: cfgStageFile,
+    cfgApply: cfgApply,
+    cfgRollback: cfgRollback,
+    cfgCandidateHtml: cfgCandidateHtml,
+    cfgPanelHtml: cfgPanelHtml,
+    cfgClearCandidate: function () { cfgSet({ candidate: null, lastApply: null, error: '' }); renderCurrentView(); },
+    cfgBusy: function () { return !!(state.cfg && state.cfg.busy); },
     tick: function () { paintKpis(); },
     egressCheck: egressCheck,
     egressLabel: egressLabel,
