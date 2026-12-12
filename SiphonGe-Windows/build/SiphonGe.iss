@@ -51,6 +51,11 @@ Name: "chinese"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加任务："; Flags: unchecked
 Name: "startup"; Description: "随 Windows 启动（最小化到托盘）"; GroupDescription: "附加任务："; Flags: unchecked
 
+[InstallDelete]
+; 旧版把 WebView2 用户数据目录建在了 exe 同级（Program Files 下，普通用户不可写），
+; 那个目录会让新版本也读不了数据。升级时先清掉。
+Type: filesandordirs; Name: "{app}\bin\siphonge-shell.exe.WebView2"
+
 [Files]
 ; 发布目录由 build-all.ps1 生成并校验过，这里只做搬运。
 ; config.yaml 单独处理：装成 config.template.yaml，真正的 config.yaml 由 [Code] 决定
@@ -136,6 +141,31 @@ begin
               '现在继续安装吗？', mbConfirmation, MB_YESNO) = IDNO then
       Result := False;
   end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  rc: Integer;
+  svc: String;
+begin
+  { 覆盖安装必须先停掉服务和内核：siphonge-core.exe 正在跑时，
+    CopyFile 会在 "DeleteFile: 文件正在使用" 上失败，整包回滚。
+    走 svc -uninstall 而不是 taskkill，是因为它会把系统代理/TUN 收干净。 }
+  Result := '';
+  NeedsRestart := False;
+  svc := ExpandConstant('{app}\bin\siphonge-svc.exe');
+  if FileExists(svc) then
+  begin
+    Exec(svc, '-uninstall', '', SW_HIDE, ewWaitUntilTerminated, rc);
+  end;
+  Exec(ExpandConstant('{sys}\sc.exe'), 'stop SiphonGe', '', SW_HIDE,
+       ewWaitUntilTerminated, rc);
+  { 服务退了内核一般会跟着退（-uninstall 里已先收代理/TUN）。
+    给 2 秒，还在就直接杀，否则 CopyFile 会被"文件正在使用"挡住。 }
+  Sleep(2000);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM siphonge-core.exe', '',
+       SW_HIDE, ewWaitUntilTerminated, rc);
+  Sleep(400);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

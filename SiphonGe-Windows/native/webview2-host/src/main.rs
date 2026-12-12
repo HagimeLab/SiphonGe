@@ -19,6 +19,7 @@ mod token;
 mod tray;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -212,12 +213,43 @@ fn main() {
     let ctx_load = ctx.clone();
     let view = args.view.clone().unwrap_or_default();
 
+    // WebView2 的用户数据目录默认落在 exe 同级（<exe>.exe.WebView2）。装到
+    // Program Files 后那个目录对普通用户只读，环境创建会失败/永远等不到回调，
+    // 窗口就停在纯白/纯黑——必须显式放到 per-user 可写的位置。
+    let udf = webview_data_dir();
+    ctx.log(&format!("webview data dir {}", udf.display()));
+    let mut web_ctx = wry::WebContext::new(Some(udf));
+
+    // 环境起不来时 wry 的 build 不返回错误而是挂住，界面只剩一片空白。
+    // 看门狗把"挂住"变成一条能看懂的报错。
+    static VIEW_READY: AtomicBool = AtomicBool::new(false);
+    {
+        let c = ctx.clone();
+        std::thread::Builder::new()
+            .name("webview-watchdog".into())
+            .spawn(move || {
+                std::thread::sleep(Duration::from_secs(30));
+                if !VIEW_READY.load(Ordering::Relaxed) {
+                    c.log("FATAL WebView2 初始化 30s 未完成，判定卡死");
+                    fatal(
+                        "界面引擎（WebView2）30 秒内没有起来，窗口是空白的。\n\n\
+                         常见原因：\n\
+                         1) 未安装 Microsoft Edge WebView2 Runtime；\n\
+                         2) 安全软件拦截了 msedgewebview2.exe；\n\
+                         3) 用户数据目录不可写。\n\n\
+                         详细日志：%TEMP%\\siphonge-shell.log",
+                    );
+                }
+            })
+            .ok();
+    }
+
     let init_js = format!(
         r#"window.__SG_SHELL__ = {{ name: 'webview2-rust', kind: 'WebView2 native host', bridge: 'http', appid: '{APP_ID}' }};
 window.addEventListener('DOMContentLoaded', function () {{ console.log('[shell] webui dom ready'); }});"#
     );
 
-    let webview = match wry::WebViewBuilder::new()
+    let webview = match wry::WebViewBuilder::with_web_context(&mut web_ctx)
         .with_url(url.clone())
         .with_devtools(args.devtools)
         .with_initialization_script(&init_js)
@@ -254,6 +286,7 @@ window.addEventListener('DOMContentLoaded', function () {{ console.log('[shell] 
     };
 
     ctx.log("webview created");
+    VIEW_READY.store(true, Ordering::Relaxed);
 
     let mut webview = Some(webview);
     let ctx_loop = ctx.clone();
@@ -779,6 +812,21 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// WebView2 用户数据目录：必须落在当前用户可写的位置。
+/// 优先 `%LOCALAPPDATA%\SiphonGe\WebView2`，取不到就退 `%TEMP%`。
+fn webview_data_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|p| p.join("SiphonGe").join("WebView2"))
+        .unwrap_or_else(|| std::env::temp_dir().join("SiphonGe-WebView2"));
+    if std::fs::create_dir_all(&base).is_err() {
+        let fallback = std::env::temp_dir().join("SiphonGe-WebView2");
+        let _ = std::fs::create_dir_all(&fallback);
+        return fallback;
+    }
+    base
 }
 
 fn fatal(msg: &str) -> ! {
