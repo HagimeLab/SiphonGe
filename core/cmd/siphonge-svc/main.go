@@ -272,28 +272,44 @@ func (h *handler) start() error {
 	//    反过来说，内核起不来时服务会 return err，但 IPC 已经在了——GUI 至少能报"内核不可达"。
 	h.startIPCLocked()
 
-	// 1. 处理上次崩溃留下的残留：如果系统代理还指着我们，先还原
-	if st, err := store.loadSysproxy(); err == nil {
-		cur, cerr := sysproxy.Snapshot()
-		if cerr == nil && sysproxy.IsOurs(cur, proxyAddr()) {
-			_ = sysproxy.Restore(st)
-			log.Printf("检测到上次残留的系统代理，已还原")
-		}
-	} else {
-		// 没有快照，但代理确实指着我们：至少关掉，别让用户上不了网
-		if cur, cerr := sysproxy.Snapshot(); cerr == nil && sysproxy.IsOurs(cur, proxyAddr()) {
+	// 1. 处理上次崩溃/关机留下的残留：如果系统代理还指着我们，先还原。
+	//    开机早期（尤其 delayed-auto）可能还没有活动控制台会话，Snapshot 会失败——
+	//    这时**不能**跳过：跳过就等于把"17890 残留"当成用户的原始设置记进快照，
+	//    下次退出时会"还原"到一个没人监听的端口。
+	saved, savedErr := store.loadSysproxy()
+	if cur, cerr := h.snapshotUserProxy(60 * time.Second); cerr != nil {
+		log.Printf("警告：开机阶段读不到登录用户的系统代理（%v），跳过残留判定，也不会覆盖旧快照", cerr)
+	} else if sysproxy.IsOurs(cur, proxyAddr()) {
+		if savedErr == nil {
+			if err := sysproxy.Restore(saved); err != nil {
+				log.Printf("检测到上次残留的系统代理，但还原失败: %v", err)
+			} else {
+				log.Printf("检测到上次残留的系统代理，已还原")
+			}
+		} else {
+			// 没有快照，但代理确实指着我们：至少关掉，别让用户上不了网
 			cur.ProxyEnable = 0
-			_ = sysproxy.Restore(cur)
-			log.Printf("检测到残留但无快照，已关闭系统代理")
+			if err := sysproxy.Restore(cur); err != nil {
+				log.Printf("检测到残留但无快照，关闭系统代理失败: %v", err)
+			} else {
+				log.Printf("检测到残留但无快照，已关闭系统代理")
+			}
 		}
 	}
 
 	// 2. 快照当前状态并落盘（进程被强杀也能在下次启动还原）
-	if st, err := sysproxy.Snapshot(); err == nil {
-		h.orig, h.hasOrig = st, true
-		if err := store.saveSysproxy(st); err != nil {
-			log.Printf("保存代理快照失败: %v", err)
+	if cur, err := h.snapshotUserProxy(30 * time.Second); err == nil {
+		if sysproxy.IsOurs(cur, proxyAddr()) {
+			// 还原没成功（权限/句柄问题）：绝对不能把"指向我们的代理"当成用户原始配置。
+			log.Printf("当前系统代理仍指向本服务，保留既有快照不覆盖（避免把残留当成用户设置）")
+		} else {
+			h.orig, h.hasOrig = cur, true
+			if err := store.saveSysproxy(cur); err != nil {
+				log.Printf("保存代理快照失败: %v", err)
+			}
 		}
+	} else {
+		log.Printf("警告：读取系统代理快照失败（%v），本次不保存新快照", err)
 	}
 
 	// 3. 起内核子进程（调用方已持锁）
@@ -462,6 +478,27 @@ func (h *handler) watch(c *exec.Cmd) {
 	h.restoreProxy()
 }
 
+// snapshotUserProxy 读取"登录用户视角"的系统代理，带重试。
+//
+// 服务以 SYSTEM 启动，必须 impersonate 活动控制台会话才能看到用户的 Internet Settings。
+// 开机/登录早期这一步会失败（没有活动会话），所以不能一次失败就放弃：
+// 放弃的代价是把残留代理误记为用户原始设置。
+func (h *handler) snapshotUserProxy(wait time.Duration) (sysproxy.State, error) {
+	deadline := time.Now().Add(wait)
+	var last error
+	for {
+		st, err := sysproxy.Snapshot()
+		if err == nil {
+			return st, nil
+		}
+		last = err
+		if time.Now().After(deadline) {
+			return st, last
+		}
+		time.Sleep(2 * time.Second)
+	}
+}
+
 func (h *handler) shutdown() {
 	h.mu.Lock()
 	if h.stopped {
@@ -479,14 +516,20 @@ func (h *handler) shutdown() {
 		ipc.Close()
 	}
 
-	// 先还原代理：这是最要紧的一步，宁可内核没关干净，也不能让用户断网
-	h.restoreProxy()
+	// 先还原代理：最要紧的一步。关机阶段用户配置单元可能已在拆除，
+	// 失败是正常的（HKCU 句柄被标记删除），但**不能假装成功**：
+	// 下次启动会按快照纠正，日志必须留下真实结论。
+	if err := h.restoreProxyGuarded(); err != nil {
+		log.Printf("停止时还原系统代理失败（下次启动按快照纠正）: %v", err)
+	} else {
+		log.Printf("停止时系统代理已还原")
+	}
 
 	if cmd != nil && cmd.Process != nil {
 		_ = cmd.Process.Kill()
 		_, _ = cmd.Process.Wait()
 	}
-	log.Printf("已停止，系统代理已还原")
+	log.Printf("已停止")
 }
 
 func (h *handler) restoreProxy() {

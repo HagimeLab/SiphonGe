@@ -1,0 +1,37 @@
+{
+  "generated_at": "2026-12-12T15:14:42.2431763+08:00",
+  "steps": [
+    "停服后代理: {\"enable\":0,\"server\":\"127.0.0.1:17890\"}",
+    "注入残留后代理: {\"enable\":1,\"server\":\"127.0.0.1:17890\"}",
+    "启动日志: 残留已还原=True / 保留旧快照=False",
+    "运行态: readiness=ready proxy=127.0.0.1:17890 egress=204",
+    "快照 orig: enable=0 server=127.0.0.1:17890",
+    "停服后代理: enable=0 server=127.0.0.1:17890"
+  ],
+  "pass": true,
+  "detail": {
+    "residual_restored_log": true,
+    "snapshot_kept_old": false,
+    "snapshot_orig": {
+      "version": 1,
+      "saved_at": "2026-12-12T15:14:42+08:00",
+      "sha256": "c285eea97250318412dbb0c588e49692d54a437969683591ce525ca0b1f28779",
+      "payload": {
+        "proxy_enable": 0,
+        "proxy_server": "127.0.0.1:17890",
+        "proxy_override": "<local>;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.2*;172.30.*;172.31.*;192.168.*",
+        "had_server": true,
+        "had_override": true
+      }
+    },
+    "proxy_while_running": {
+      "enable": 1,
+      "server": "127.0.0.1:17890"
+    },
+    "egress_while_running": 204,
+    "proxy_after_stop": {
+      "enable": 0,
+      "server": "127.0.0.1:17890"
+    }
+  }
+}

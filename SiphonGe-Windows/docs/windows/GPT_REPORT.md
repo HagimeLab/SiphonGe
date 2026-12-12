@@ -221,3 +221,38 @@ DNS 自噬检测（`feat(config): detect tun dns bootstrap conflicts`）：
 3. **MSI 安装器**：仓库仍无 WiX 工程，卸载流程目前是 `siphonge-svc.exe -uninstall`。
 4. **卸载失败分支**：只验证了正常卸载；TUN 关闭失败/代理还原失败的中止路径由代码回读核对保证，未实机注入。
 5. 旧状态格式不兼容：`stateStore` 对 `Version > stateVersion` 会报错拒绝解读，但没有旧格式样本可测。
+
+### 9.6 真实重启结果（2026-12-12 15:08，delayed-auto）
+
+把服务临时设为 `AUTO_START (DELAYED)` 后真实重启一次（uptime 3.5 分钟时取证）：
+
+- 服务在开机后**自己起来**（pid 10900，`since=15:11:18`），无需登录用户手动操作；
+- `readiness=ready`、`core_ready=true`、`proxy_ours=true`、经代理 `egress=204`；
+- `config_sha` 与 `last-good_sha` 仍相同（`814F1333…8B8B`），没有残留事务；
+- 证据：`docs\windows\reboot-verify-20261212.json`。
+
+**这次重启抓到一个只有真重启才会出现的问题**：
+
+1. 关机阶段（15:07:31）`restoreProxyGuarded` 报
+   `Illegal operation attempted on a registry key that has been marked for deletion`——
+   关机时用户配置单元正在拆除，`HKCU\Internet Settings` 已被标记删除，还原失败是正常的；
+   但旧代码随后仍打印"系统代理已还原"，日志与事实不符。
+2. 更严重的是下一次开机：服务以 SYSTEM 起来时**还没有活动控制台会话**，
+   `sysproxy.Snapshot()`（需要 impersonate 登录用户）失败，旧代码 `if cerr == nil` 直接跳过残留清理，
+   然后把"代理=17890"当成用户的**原始设置**写进 `sysproxy.snapshot`。
+   后果是：用户下次退出时会被"还原"到一个没人监听的端口。
+
+修复（`fix(service): protect proxy snapshot from residual after reboot`）：
+
+- `snapshotUserProxy(wait)`：读不到登录用户代理时按 2 秒间隔重试（开机路径 60s、快照路径 30s），
+  不再"一次失败就当没问题"；
+- 快照写入前再判一次 `IsOurs`：如果代理仍指向本服务（还原失败），**保留旧快照不覆盖**；
+- 关机还原失败不再打印成功，日志写"停止时还原系统代理失败（下次启动按快照纠正）"；
+- 新增真实用例 `build\test-residual-proxy.ps1`：停服 → 人为把 HKCU 改成 `127.0.0.1:17890` →
+  启动服务 → 断言日志出现"检测到上次残留的系统代理，已还原"、快照 `payload.proxy_enable=0`、
+  运行态 ready + 204 → 再停服 → 代理 `enable=0`。
+  结果 PASS，证据 `docs\windows\residual-proxy-20261212.json`。
+
+**StartType 结论更新**：本轮一次真实重启证明 `AUTO_START (DELAYED)` 能完成"开机→起内核→接管代理→204"，
+且开机早期无会话的坑已被上面两条保护覆盖，因此推荐产品默认 **delayed-auto**（不是立即 Automatic：
+立即启动会更早撞上网络栈未就绪）。仍只有一次重启样本，睡眠/唤醒、断网开机、多用户切换未验证。

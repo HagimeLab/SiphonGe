@@ -198,3 +198,14 @@ icacls C:\ProgramData\SiphonGe\config\backups
 - 跨版本升级/升级中断：无旧版本安装包可对照；
 - MSI 安装器与卸载失败的实机注入（TUN 关闭失败、代理还原失败）；
 - 旧 `state_schema_version` 样本兼容。
+
+### 10.5 真实重启与残留代理（已执行）
+
+| 用例 | 命令 | 判定 |
+| --- | --- | --- |
+| 开机自恢复 | `build\verify-after-reboot.ps1` | delayed-auto 下服务自启、core_ready、proxy_ours、204，配置与 last-good 哈希不变 |
+| 残留代理识别 | `build\test-residual-proxy.ps1` | 人为注入 17890 残留 → 启动日志"已还原"、快照 enable=0、停服后 enable=0 |
+
+证据：`docs\windows\reboot-verify-20261212.json`、`docs\windows\residual-proxy-20261212.json`。
+
+仍未覆盖：睡眠/唤醒、断网开机、多用户快速切换、连续多次重启。
