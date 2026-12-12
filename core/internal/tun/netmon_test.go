@@ -27,8 +27,17 @@ func TestWatchNetRebindsToCurrentPhysical(t *testing.T) {
 		cfg:  Config{Name: "pv-tun-does-not-exist", DNSBypass: false, Logf: t.Logf},
 		done: make(chan struct{}),
 	}
-	go tu.watchNetLoop(50 * time.Millisecond)
-	defer close(tu.done)
+	// 等监视器 goroutine 真正退出再结束测试：它可能正在 tick 中间写日志，
+	// 而 t.Logf 在测试结束后调用会 panic（-race 下尤其明显）。
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		tu.watchNetLoop(50 * time.Millisecond)
+	}()
+	defer func() {
+		close(tu.done)
+		<-exited
+	}()
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {

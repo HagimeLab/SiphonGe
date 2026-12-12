@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/HagimeLab/SiphonGe/internal/netx"
+	"github.com/HagimeLab/SiphonGe/internal/platform"
 )
 
 // 换网自愈。
@@ -19,71 +20,171 @@ import (
 // 另外睡眠唤醒、网卡驱动重置会让 TUN 适配器或 /1 路由消失（这时分流已经失效，
 // 但系统仍会把流量发到不存在的隧道里），这里一并盯住。
 //
-// 探测成本：physicalInterfaceIndex 只是做一次本地 UDP 路由查找（不发包、不查 DNS），
-// 2 秒一次可以忽略；netsh 补路由只在换网或每 60 秒做一次。
+// R2/M2 起改为事件驱动：NotifyIpInterfaceChange / NotifyRouteChange2 → 300ms 去抖 →
+// 立即重探一次出口网卡；同时保留 5s 兜底轮询（只做一次本地 UDP 路由查找，成本可忽略），
+// 防"事件没收到"这种最坏情况。探测本身不发包、不查 DNS。
 func (t *Tun) watchNet() {
 	defer t.wg.Done()
-	t.watchNetLoop(2 * time.Second)
+
+	sub, err := platform.SubscribeEvents()
+	if err != nil {
+		t.logf("[TUN] 网络事件订阅不可用（%v），退回 5s 轮询（换网恢复可能慢一个周期）", err)
+		t.watchNetLoop(5 * time.Second)
+		return
+	}
+	defer sub.Close()
+
+	// 丢帧只在"事件密集"时出现，兜底轮询会校正；这里只记录，不重试。
+	go func() {
+		tk := time.NewTicker(30 * time.Second)
+		defer tk.Stop()
+		var last uint64
+		for {
+			select {
+			case <-t.done:
+				return
+			case <-tk.C:
+				if d := sub.Dropped(); d != last {
+					t.logf("[TUN] 网络事件丢帧累计 %d（已由兜底轮询校正）", d)
+					last = d
+				}
+			}
+		}
+	}()
+	t.logf("[TUN] 已订阅接口/路由事件（300ms 去抖 + 5s 兜底轮询）")
+	t.watchNetEvents(sub.Events())
 }
 
+// watchNetLoop 是纯轮询版本（无事件订阅）：既作为订阅失败时的兜底，
+// 也是单测里能直接驱动的入口（轮询周期可注入）。
 func (t *Tun) watchNetLoop(interval time.Duration) {
-	tk := time.NewTicker(interval)
-	defer tk.Stop()
-
-	lastRoute := time.Now()
-	noNet := 0
-	tunMiss := 0
-
+	st := &netWatchState{}
+	tick := time.NewTicker(interval)
+	defer tick.Stop()
 	for {
 		select {
 		case <-t.done:
 			return
-		case <-tk.C:
-			idx, err := physicalInterfaceIndex(t.cfg.Name)
-			if err == nil {
-				noNet = 0
-				// 硬保护：绝不能把出站绑到自己的 TUN 网卡上。
-				// 绑上去 = SiphonGe 的 DNS 与节点拨号全进自己的隧道，自环超时（实测 index 20 → 90）。
-				if own := t.ownTunIndex(); own > 0 && idx == own {
-					t.logf("[TUN] 探测到的出口网卡是自己（index=%d），忽略这次重绑", idx)
-				} else if cur := netx.BoundInterface(); idx != cur {
-					t.logf("[TUN] 出口网卡变化：index %d → %d，重绑出站并重建 DNS 旁路", cur, idx)
-					netx.BindToInterface(idx)
-					t.refreshPhysical(idx)
-					// 换网瞬间旧网卡上的路由会一起消失，立刻补一遍
-					t.repairRoutes()
-					lastRoute = time.Now()
-				}
-			} else {
-				// 没网（Wi-Fi 掉线 / 飞行模式）：先不动绑定，等它回来
-				noNet++
-				if noNet == 5 {
-					t.logf("[TUN] 连续 10 秒探测不到出口网卡（可能在断网中），继续等待")
-				}
-			}
-
-			// TUN 适配器还在不在。连续 3 次（约 6 秒）都找不到才认账，避免瞬时抖动误判
-			if _, ierr := net.InterfaceByName(t.cfg.Name); ierr != nil {
-				tunMiss++
-				if tunMiss == 3 {
-					msg := "TUN 网卡 " + t.cfg.Name + " 已消失（睡眠唤醒或网卡驱动重置），当前分流已失效"
-					t.logf("[TUN] %s", msg)
-					if t.cfg.OnFatal != nil {
-						t.cfg.OnFatal(msg)
-					}
-				}
-			} else {
-				if tunMiss >= 3 {
-					t.logf("[TUN] TUN 网卡已恢复")
-				}
-				tunMiss = 0
-			}
-
-			if time.Since(lastRoute) >= 60*time.Second {
+		case <-tick.C:
+			t.netTick(st, false, time.Time{})
+			if time.Since(st.lastRoute) >= 60*time.Second {
 				t.repairRoutes()
-				lastRoute = time.Now()
+				st.lastRoute = time.Now()
 			}
 		}
+	}
+}
+
+// watchNetEvents 是事件驱动版本：事件 → 300ms 去抖 → 一次 netTick，另有 5s 兜底轮询。
+func (t *Tun) watchNetEvents(events <-chan platform.Event) {
+	st := &netWatchState{}
+	tick := time.NewTicker(5 * time.Second)
+	defer tick.Stop()
+
+	var deb *time.Timer
+	var debC <-chan time.Time
+	var evAt time.Time
+
+	for {
+		select {
+		case <-t.done:
+			if deb != nil {
+				deb.Stop()
+			}
+			return
+
+		case ev, ok := <-events:
+			if !ok {
+				events = nil // 订阅已关闭：只剩兜底轮询
+				continue
+			}
+			evAt = ev.At
+			if deb == nil {
+				deb = time.NewTimer(300 * time.Millisecond)
+				debC = deb.C
+			} else {
+				// 去抖：事件密集时不断后移，安静 300ms 后才处理一次。
+				if !deb.Stop() {
+					select {
+					case <-deb.C:
+					default:
+					}
+				}
+				deb.Reset(300 * time.Millisecond)
+			}
+
+		case <-debC:
+			debC = nil
+			t.netTick(st, true, evAt)
+
+		case <-tick.C:
+			t.netTick(st, false, time.Time{})
+			// 换网瞬间旧网卡上的路由会一起消失，每 60s 幂等补一遍兜底。
+			if time.Since(st.lastRoute) >= 60*time.Second {
+				t.repairRoutes()
+				st.lastRoute = time.Now()
+			}
+		}
+	}
+}
+
+// netWatchState 是跨 tick 保留的计数（不能放局部变量，否则每次事件都从 0 开始）。
+type netWatchState struct {
+	noNet     int
+	tunMiss   int
+	lastRoute time.Time
+}
+
+// netTick 做一次完整探测：出口网卡是否需要重绑 + TUN 适配器是否还在。
+//
+// fast=true 表示由系统事件触发：TUN 消失只查一次就认账（事件本身就是权威信号）；
+// fast=false 是兜底轮询：连续 3 次才认账，避免瞬时抖动误判。
+// at 非零时用于计算"事件到达 → 重绑完成"的真实耗时（R2 验收证据）。
+func (t *Tun) netTick(st *netWatchState, fast bool, at time.Time) {
+	idx, err := physicalInterfaceIndex(t.cfg.Name)
+	if err == nil {
+		st.noNet = 0
+		// 硬保护：绝不能把出站绑到自己的 TUN 网卡上。
+		// 绑上去 = SiphonGe 的 DNS 与节点拨号全进自己的隧道，自环超时（实测 index 20 → 90）。
+		if own := t.ownTunIndex(); own > 0 && idx == own {
+			t.logf("[TUN] 探测到的出口网卡是自己（index=%d），忽略这次重绑", idx)
+		} else if cur := netx.BoundInterface(); idx != cur {
+			t.logf("[TUN] 出口网卡变化：index %d → %d，重绑出站并重建 DNS 旁路", cur, idx)
+			netx.BindToInterface(idx)
+			t.refreshPhysical(idx)
+			t.repairRoutes()
+			st.lastRoute = time.Now()
+			if !at.IsZero() {
+				t.logf("[TUN] 换网处理完成：事件 → 重绑 %dms（index %d）", time.Since(at).Milliseconds(), idx)
+			}
+		}
+	} else {
+		// 没网（Wi-Fi 掉线 / 飞行模式）：先不动绑定，等它回来
+		st.noNet++
+		if st.noNet == 5 {
+			t.logf("[TUN] 连续探测不到出口网卡（可能在断网中），继续等待")
+		}
+	}
+
+	// TUN 适配器还在不在。
+	if _, ierr := net.InterfaceByName(t.cfg.Name); ierr != nil {
+		st.tunMiss++
+		limit := 3
+		if fast {
+			limit = 1 // 事件路径：删网卡一定伴随事件，不需要再等两轮
+		}
+		if st.tunMiss == limit {
+			msg := "TUN 网卡 " + t.cfg.Name + " 已消失（睡眠唤醒或网卡驱动重置），当前分流已失效"
+			t.logf("[TUN] %s", msg)
+			if t.cfg.OnFatal != nil {
+				t.cfg.OnFatal(msg)
+			}
+		}
+	} else {
+		if st.tunMiss >= 3 {
+			t.logf("[TUN] TUN 网卡已恢复")
+		}
+		st.tunMiss = 0
 	}
 }
 
