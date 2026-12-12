@@ -16,19 +16,36 @@ use sha2::{Digest, Sha256};
 // ---------------- 订阅下载 ----------------
 
 /// WinHTTP 下载：跟随系统代理设置、支持 https、带总大小上限。
-#[allow(unused_assignments)] // result 在读取循环里分支赋值后 break，初始值只为类型标注
 pub fn http_get(url: &str, limit: usize, timeout_secs: u32) -> Result<Vec<u8>, String> {
+    http_get_via(url, None, limit, timeout_secs)
+}
+
+/// 同一个 GET，但可以显式指定代理（`127.0.0.1:17890`）。
+///
+/// 出口 IP 探测必须走内核 mixed-port：系统代理关着、或者只开了 TUN 的时候，
+/// "跟随系统代理"会绕开代理直连，量到的是本机 IP 而不是节点出口。
+#[allow(unused_assignments)] // result 在读取循环里分支赋值后 break，初始值只为类型标注
+pub fn http_get_via(
+    url: &str,
+    proxy: Option<&str>,
+    limit: usize,
+    timeout_secs: u32,
+) -> Result<Vec<u8>, String> {
     use windows_sys::Win32::Networking::WinHttp::*;
     use windows_sys::Win32::Foundation::GetLastError;
 
     let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
     let url_w = wide(url);
+    let proxy_w = proxy.map(|p| wide(p));
 
     unsafe {
         let session = WinHttpOpen(
             wide("SiphonGe/0.2").as_ptr(),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            std::ptr::null(),
+            match proxy_w {
+                Some(_) => WINHTTP_ACCESS_TYPE_NAMED_PROXY,
+                None => WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            },
+            proxy_w.as_ref().map(|p| p.as_ptr()).unwrap_or(std::ptr::null()),
             std::ptr::null(),
             0,
         );
@@ -51,7 +68,7 @@ pub fn http_get(url: &str, limit: usize, timeout_secs: u32) -> Result<Vec<u8>, S
         comps.dwExtraInfoLength = extra_buf.len() as u32;
         if WinHttpCrackUrl(url_w.as_ptr(), 0, 0, &mut comps) == 0 {
             WinHttpCloseHandle(session);
-            return Err(format!("订阅 URL 无法解析：{url}"));
+            return Err(format!("URL 无法解析：{url}"));
         }
         let host = String::from_utf16_lossy(&host_buf[..comps.dwHostNameLength as usize]);
         let mut path = String::from_utf16_lossy(&path_buf[..comps.dwUrlPathLength as usize]);
@@ -60,7 +77,11 @@ pub fn http_get(url: &str, limit: usize, timeout_secs: u32) -> Result<Vec<u8>, S
                 &extra_buf[..comps.dwExtraInfoLength as usize],
             ));
         }
-        let https = comps.nScheme == 1; // INTERNET_SCHEME_HTTP=1, HTTPS=2
+        // INTERNET_SCHEME_HTTP=1 / HTTPS=2。之前写成 `== 1`，
+        // 结果 https 不加 SECURE（明文打到 443，被回
+        // "The plain HTTP request was sent to HTTPS port"），
+        // http 反而去 TLS 握手（12002 超时）——订阅下载同样受影响。
+        let https = comps.nScheme == 2;
 
         let conn = WinHttpConnect(
             session,
@@ -70,7 +91,7 @@ pub fn http_get(url: &str, limit: usize, timeout_secs: u32) -> Result<Vec<u8>, S
         );
         if conn.is_null() {
             WinHttpCloseHandle(session);
-            return Err(format!("连接订阅主机失败：{host}"));
+            return Err(format!("连接主机失败：{host}"));
         }
         let flags = if https { WINHTTP_FLAG_SECURE } else { 0 };
         let req = WinHttpOpenRequest(
@@ -85,7 +106,7 @@ pub fn http_get(url: &str, limit: usize, timeout_secs: u32) -> Result<Vec<u8>, S
         if req.is_null() {
             WinHttpCloseHandle(conn);
             WinHttpCloseHandle(session);
-            return Err("创建订阅请求失败".into());
+            return Err("创建请求失败".into());
         }
         // 只认普通响应：禁用自动跳转可以避免"跳到内网地址"这类 SSRF 变体。
         let mut redirect = 0u32;
@@ -95,9 +116,12 @@ pub fn http_get(url: &str, limit: usize, timeout_secs: u32) -> Result<Vec<u8>, S
             &mut redirect as *mut _ as *mut _,
             4,
         );
-        let ua = wide("SiphonGe-Shell/0.2");
+        // 有些 IP 情报站对 WinHTTP 默认 UA / 缺 Accept 会直接回 400，
+        // 这里显式带上浏览器同款头，既提高兼容性也避免被当成脚本流量。
+        let extra = wide("User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) SiphonGe/0.2\r\nAccept: application/json, text/plain, */*\r\n");
+        let extra_len = (extra.len() - 1) as u32;
         let mut result: Result<Vec<u8>, String> = Err("未执行".into());
-        if WinHttpSendRequest(req, std::ptr::null(), 0, std::ptr::null_mut(), 0, 0, 0) != 0
+        if WinHttpSendRequest(req, extra.as_ptr(), extra_len, std::ptr::null_mut(), 0, 0, 0) != 0
             && WinHttpReceiveResponse(req, std::ptr::null_mut()) != 0
         {
             let mut status = 0u32;
@@ -116,7 +140,7 @@ pub fn http_get(url: &str, limit: usize, timeout_secs: u32) -> Result<Vec<u8>, S
                 loop {
                     let mut got = 0u32;
                     if WinHttpReadData(req, buf.as_mut_ptr() as *mut _, buf.len() as u32, &mut got) == 0 {
-                        result = Err(format!("读取订阅数据失败（错误码 {}）", GetLastError()));
+                        result = Err(format!("读取响应失败（错误码 {}）", GetLastError()));
                         break;
                     }
                     if got == 0 {
@@ -125,17 +149,32 @@ pub fn http_get(url: &str, limit: usize, timeout_secs: u32) -> Result<Vec<u8>, S
                     }
                     out.extend_from_slice(&buf[..got as usize]);
                     if out.len() > limit {
-                        result = Err(format!("订阅超过 {} MiB 上限", limit / 1024 / 1024));
+                        result = Err(format!("响应超过 {} MiB 上限", limit / 1024 / 1024));
                         break;
                     }
                 }
             } else {
-                result = Err(format!("订阅服务器返回 HTTP {status}"));
+                // 把响应体前 160 字节带出来：400/403 到底是代理拒的、还是站点拒的，
+                // 只有看 body 才能分辨。
+                let mut snippet = String::new();
+                let mut buf = vec![0u8; 4096];
+                let mut got = 0u32;
+                while snippet.len() < 160
+                    && WinHttpReadData(req, buf.as_mut_ptr() as *mut _, buf.len() as u32, &mut got) != 0
+                    && got > 0
+                {
+                    snippet.push_str(&String::from_utf8_lossy(&buf[..got as usize]));
+                }
+                let snippet: String = snippet.trim().chars().take(160).collect();
+                result = Err(if snippet.is_empty() {
+                    format!("HTTP {status}")
+                } else {
+                    format!("HTTP {status}：{snippet}")
+                });
             }
         } else {
-            result = Err(format!("订阅请求失败（错误码 {}）", GetLastError()));
+            result = Err(format!("请求失败（错误码 {}）", GetLastError()));
         }
-        let _ = ua;
         WinHttpCloseHandle(req);
         WinHttpCloseHandle(conn);
         WinHttpCloseHandle(session);
@@ -434,3 +473,4 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+

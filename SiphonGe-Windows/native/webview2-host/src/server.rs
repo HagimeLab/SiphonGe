@@ -215,6 +215,7 @@ fn host_readonly(method: &str, path: &str) -> bool {
         && matches!(
             path,
             "/host/ping" | "/host/info" | "/host/status" | "/host/metrics" | "/host/sysproxy"
+                | "/host/ipinfo"
         )
 }
 
@@ -575,33 +576,7 @@ fn host_route(
             s,
             json!({"core": {}, "host": {"pid": std::process::id()}, "ts": now_ms(), "shell": "webview2-rust"}),
         ),
-        ("GET", "/host/sysproxy") => match ctx.status(Duration::from_secs(2)) {
-            Ok(st) => {
-                let sp = &st["sysproxy"];
-                let core = &st["core"];
-                json_ok(
-                    s,
-                    json!({
-                        "enabled": sp["enable"].as_i64().unwrap_or(0) == 1 || sp["enable"].as_bool().unwrap_or(false),
-                        "server": sp["server"].clone(),
-                        "override": "",
-                        "port": core["mixed_port"].as_u64().unwrap_or(0),
-                        "ours": sp["ours"].as_bool().unwrap_or(false),
-                        "backup": true,
-                        "owner": "service",
-                        "shell": "webview2-rust"
-                    }),
-                )
-            }
-            Err(e) => json_ok(
-                s,
-                json!({
-                    "enabled": false, "server": "", "override": "", "port": 0,
-                    "ours": false, "backup": false, "owner": "unknown",
-                    "error": e, "shell": "webview2-rust"
-                }),
-            ),
-        },
+        ("GET", "/host/sysproxy") => json_ok(s, sysproxy_json(ctx)),
         ("POST", "/host/egress") => {
             let _ = body;
             match ctl::ctl(&ctx.svc_exe, "egress-check", Duration::from_secs(16)) {
@@ -709,12 +684,29 @@ fn host_route(
         }
         ("POST", "/host/sysproxy") => {
             let v = body_json(body);
-            match v["enable"].as_bool() {
-                Some(true) => pipe_json(s, ctx, "POST", "/sysproxy/enable", Some(json!({}))),
-                Some(false) => pipe_json(s, ctx, "POST", "/sysproxy/disable", Some(json!({}))),
-                None => json_resp(s, 400, &json!({"message": "缺少 enable 字段"})),
+            let enable = match v["enable"].as_bool() {
+                Some(b) => b,
+                None => return json_resp(s, 400, &json!({"message": "缺少 enable 字段"})),
+            };
+            let verb = if enable { "/sysproxy/enable" } else { "/sysproxy/disable" };
+            let payload = json!({});
+            match ctx.pipe.call("POST", verb, Some(&payload)) {
+                // 服务端这两个动作回 204 No Content，不是 200
+                Ok((code, _)) if code == 200 || code == 204 => {
+                    ctx.invalidate_status();
+                    // 动作成功必须回"动作之后"的真实状态：只回 null 的话页面拿不到
+                    // ours/port，开关会立刻弹回去，看起来就是"点了没反应"。
+                    json_ok(s, sysproxy_json(ctx))
+                }
+                Ok((code, v)) => json_resp(
+                    s,
+                    if code >= 400 { code } else { 502 },
+                    &json!({"message": format!("服务返回 {code}"), "detail": v}),
+                ),
+                Err(e) => json_resp(s, 502, &json!({"message": e})),
             }
         }
+        ("GET", "/host/ipinfo") => ipinfo(s, ctx),
         ("POST", "/host/config/apply") => {
             let v = body_json(body);
             let sha = v["sha256"].as_str().unwrap_or("");
@@ -816,6 +808,121 @@ fn pipe_json(
             )
         }
     }
+}
+
+/// 系统代理状态：GET 与 POST 共用一份，POST 必须回"动作之后"的状态。
+fn sysproxy_json(ctx: &HostCtx) -> Value {
+    match ctx.status(Duration::from_secs(2)) {
+        Ok(st) => {
+            let sp = &st["sysproxy"];
+            let core = &st["core"];
+            json!({
+                "enabled": sp["enable"].as_i64().unwrap_or(0) == 1
+                    || sp["enable"].as_bool().unwrap_or(false),
+                "server": sp["server"].clone(),
+                "override": "",
+                "port": core["mixed_port"].as_u64().unwrap_or(0),
+                "ours": sp["ours"].as_bool().unwrap_or(false),
+                "backup": true,
+                "owner": "service",
+                "shell": "webview2-rust"
+            })
+        }
+        Err(e) => json!({
+            "enabled": false, "server": "", "override": "", "port": 0,
+            "ours": false, "backup": false, "owner": "unknown",
+            "error": e, "shell": "webview2-rust"
+        }),
+    }
+}
+
+/// 出口 IP 情报：从宿主自己经内核 mixed-port 去问，不依赖内核是否有这个接口。
+///
+/// 只做"是什么、在哪、谁家的"，不做纯净度评分——那种分数没有可靠数据源，
+/// 编一个数字比不显示更糟。
+fn ipinfo(s: &mut TcpStream, ctx: &HostCtx) -> std::io::Result<()> {
+    let port = ctx
+        .status(Duration::from_secs(2))
+        .ok()
+        .and_then(|st| st["core"]["mixed_port"].as_u64())
+        .filter(|p| *p > 0)
+        .unwrap_or(17890);
+    let proxy = format!("127.0.0.1:{port}");
+    let started = std::time::Instant::now();
+
+    let mut errs: Vec<String> = Vec::new();
+    for (url, name) in [
+        ("https://ipwho.is/", "ipwho.is"),
+        (
+            "http://ip-api.com/json/?lang=zh-CN&fields=status,country,regionName,city,isp,as,query",
+            "ip-api",
+        ),
+        ("https://api.ip.sb/geoip", "ip.sb"),
+    ] {
+        match crate::host_ops::http_get_via(url, Some(&proxy), 64 * 1024, 6) {
+            Ok(bytes) => {
+                let text = String::from_utf8_lossy(&bytes);
+                let v: Value = match serde_json::from_str(&text) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        errs.push(format!("{name} 返回非 JSON：{e}"));
+                        continue;
+                    }
+                };
+                let ip = v["query"].as_str().or(v["ip"].as_str()).unwrap_or("");
+                if ip.is_empty() {
+                    errs.push(format!("{name} 没有返回 IP"));
+                    continue;
+                }
+                let country = v["country"].as_str().unwrap_or("");
+                let region = v["regionName"]
+                    .as_str()
+                    .or(v["region"].as_str())
+                    .unwrap_or("");
+                let city = v["city"].as_str().unwrap_or("");
+                let isp = v["isp"]
+                    .as_str()
+                    .or(v["connection"]["isp"].as_str())
+                    .or(v["organization"].as_str())
+                    .or(v["asn_organization"].as_str())
+                    .unwrap_or("");
+                let asn = v["as"]
+                    .as_str()
+                    .map(|a| a.to_string())
+                    .or_else(|| {
+                        v["connection"]["asn"]
+                            .as_u64()
+                            .or(v["asn"].as_u64())
+                            .map(|n| format!("AS{n}"))
+                    })
+                    .unwrap_or_default();
+                return json_ok(
+                    s,
+                    json!({
+                        "ok": true,
+                        "ip": ip,
+                        "country": country,
+                        "region": region,
+                        "city": city,
+                        "isp": isp,
+                        "asn": asn,
+                        "source": name,
+                        "via": proxy,
+                        "latency_ms": started.elapsed().as_millis() as u64,
+                        "ts": now_ms(),
+                    }),
+                );
+            }
+            Err(e) => errs.push(format!("{name}：{e}")),
+        }
+    }
+    let last_err = errs.join("；");
+    ctx.log(&format!("ipinfo 失败：{last_err}"));
+    json_resp(
+        s,
+        502,
+        &json!({"ok": false, "message": format!("出口 IP 查询失败：{last_err}"), "via": proxy}),
+    )
 }
 
 /// 订阅导入：下载 → 落候选 → 事务验证 → 记订阅。

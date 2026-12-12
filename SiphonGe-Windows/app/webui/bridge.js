@@ -51,7 +51,11 @@
     // 服务的 readiness 八态与出口缓存：proxy_path_ready 不等于"网络正常"
     readiness: {},
     egress: {},
-    egressBusy: false
+    egressBusy: false,
+    // 出口 IP 情报（宿主经内核 mixed-port 直查，不编造）
+    ipinfo: null,
+    ipBusy: false,
+    ipAt: 0
   };
 
   // 首帧不要闪一下演示数据：先落到"正在连接内核"，真实数据回来再填
@@ -708,24 +712,82 @@
     });
   };
 
-  // 内核不提供 IP 情报，出口 IP 卡改为明确"未接入"，不编造
+  // 出口 IP 由宿主经内核 mixed-port 实测得到（GET /host/ipinfo）。
+  // 宿主没有返回之前显示"未检测"，不拿假数据占位；纯净度这类没有可靠数据源的
+  // 评分一律不编，直接显示 —。
   window.getIpDetectionData = function () {
+    var d = UI.ipinfo;
+    if (!d || !d.ip) {
+      return {
+        ip: UI.ipBusy ? '检测中…' : '未接入',
+        asn: UI.ipBusy ? '正在经节点查询出口 IP' : '点击右侧 ⟳ 检测出口 IP',
+        domain: '',
+        range: '',
+        humanPct: 0,
+        botPct: 0,
+        source: '—',
+        sourceTone: 'amber',
+        attr: '—',
+        attrTone: 'amber',
+        purity: 0,
+        purityLabel: '—',
+        geo: [['—', '尚未检测']]
+      };
+    }
+    var isp = d.isp || '';
+    var asn = d.asn || '';
+    var asnText = [asn, isp].filter(Boolean).join(' ');
+    var where = [d.country, d.region, d.city].filter(Boolean).join(' · ') || '未知位置';
     return {
-      ip: '未接入',
-      asn: '控制面没有 IP 情报接口',
+      ip: d.ip,
+      asn: asnText || '运营商未知',
       domain: '',
       range: '',
       humanPct: 0,
       botPct: 0,
-      source: '—',
-      sourceTone: 'amber',
-      attr: '—',
+      source: d.source === 'ip.sb' ? 'ip.sb' : (d.source === 'ip-api' ? 'ip-api' : (d.source || '宿主直查')),
+      sourceTone: 'sky',
+      attr: '未判定',
       attrTone: 'amber',
       purity: 0,
       purityLabel: '—',
-      geo: [['—', '需要外部 IP 情报服务']]
+      geo: [[d.country || '—', where]]
     };
   };
+
+  function loadIpInfo(force) {
+    if (UI.ipBusy) return Promise.resolve(null);
+    if (!force && UI.ipinfo && Date.now() - UI.ipAt < 120000) return Promise.resolve(UI.ipinfo);
+    UI.ipBusy = true;
+    if (state.currentView === 'dashboard') maybeRender(true);
+    return host('/ipinfo').then(function (d) {
+      UI.ipBusy = false;
+      if (d && d.ip) {
+        UI.ipinfo = d;
+        UI.ipAt = Date.now();
+      }
+      maybeRender(true);
+      return d;
+    }).catch(function (e) {
+      UI.ipBusy = false;
+      maybeRender(true);
+      showToast('出口 IP 查询失败：' + (e && e.message ? e.message : e), 'warn');
+      return null;
+    });
+  }
+  window.sgLoadIpInfo = loadIpInfo;
+
+  // 卡片上的 ⟳ 在原页面里是个 550ms 的假动画（setTimeout 后直接报"检测完成"）。
+  // 这里在捕获阶段接管：真去问宿主，并阻止原处理函数再弹一次假 toast。
+  document.addEventListener('click', function (ev) {
+    var t = ev.target;
+    var btn = t && t.closest ? t.closest('#refreshIpBtn') : null;
+    if (!btn) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (UI.ipBusy) return;
+    loadIpInfo(true);
+  }, true);
 
   var _triggerHotReload = window.triggerHotReload;
   window.triggerHotReload = function (reason) {
@@ -1641,6 +1703,8 @@
       cfgRefresh().then(function () { if (state.currentView === 'settings') renderCurrentView(); });
       paintKpis();
       paintSyncChip();
+      // 出口 IP 单独排在首帧之后：它要经节点出网，不能让首屏等它
+      setTimeout(function () { loadIpInfo(false); }, 1200);
     });
 
     // 自适应间隔 + 回到前台/恢复网络立刻补一次：后台节流是"画面停住"的常见来源

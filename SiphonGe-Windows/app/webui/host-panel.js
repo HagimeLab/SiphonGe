@@ -175,9 +175,33 @@
     return r;
   }
 
+  var panelWrap = null;
+
+  /// 面板只能挂在设置页正文里：之前挂到了侧边导航的 `[data-view="settings"]` 按钮上，
+  /// 于是整块面板挤在那个 40×40 的图标里，左侧就出现一条又窄又碎的竖条。
+  /// 旧页面每次渲染都重写 #mainContent.innerHTML，面板会被一起删掉，
+  /// 所以这里用"节点复用 + MutationObserver 重新挂载"，不重建 DOM（输入不丢）。
+  function panelHostReady() {
+    return !!document.getElementById('setTunEnableBtn');
+  }
+
+  function mountPanel() {
+    if (!panelWrap) return false;
+    var main = document.getElementById('mainContent');
+    if (!main) return false;
+    if (!panelHostReady()) {
+      if (panelWrap.parentNode) panelWrap.parentNode.removeChild(panelWrap);
+      return false;
+    }
+    if (panelWrap.parentNode !== main || main.firstElementChild !== panelWrap) {
+      main.insertBefore(panelWrap, main.firstChild);
+    }
+    return true;
+  }
+
   function buildPanel() {
-    var host = document.querySelector('[data-view="settings"]');
-    if (!host || document.getElementById('sgHostPanel')) return false;
+    if (panelWrap) return mountPanel();
+    if (!panelHostReady()) return false;
 
     var wrap = el('div');
     wrap.id = 'sgHostPanel';
@@ -340,7 +364,8 @@
     c4.appendChild(envMsg);
     wrap.appendChild(c4);
 
-    host.appendChild(wrap);
+    panelWrap = wrap;
+    mountPanel();
 
     function applyMode() {
       var adv = (localStorage.getItem('sg.uiMode') || 'standard') === 'advanced';
@@ -494,8 +519,10 @@
     var go = mkBtn('去导入订阅', function () {
       var b = document.querySelector('[data-view="settings"]');
       if (b) b.click();
-      var s = document.getElementById('sgHostPanel');
-      if (s && s.scrollIntoView) s.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      setTimeout(mountPanel, 60);
+      if (panelWrap && panelWrap.scrollIntoView) {
+        panelWrap.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
     }, 'background:#2563eb;color:#fff;border:0;border-radius:6px;padding:6px 12px;margin-top:10px;cursor:pointer');
     var close = mkBtn('知道了', function () {
       localStorage.setItem('sg.guideDone', '1');
@@ -518,8 +545,7 @@
       tries += 1;
       if (buildPanel() || tries > 40) {
         clearInterval(timer);
-        var p = document.getElementById('sgHostPanel');
-        if (!p) {
+        if (!panelWrap) {
           // 设置页还没渲染出来：退化成"只保留横幅 + 一个浮动入口"
           var fab = mkBtn('宿主面板', function () {
             if (buildPanel()) fab.remove();
@@ -529,6 +555,13 @@
       }
     }, 250);
 
+    // 页面每次切视图都会重写 #mainContent：面板节点被摘掉后要挂回去
+    var mainEl = document.getElementById('mainContent');
+    if (mainEl && typeof MutationObserver !== 'undefined') {
+      new MutationObserver(function () { mountPanel(); })
+        .observe(mainEl, { childList: true });
+    }
+
     var tick = 0;
     var loop = setInterval(function () {
       api('/host/status', 'GET', undefined, 5000).then(function (st) {
@@ -536,9 +569,8 @@
         if (tick === 0) maybeGuide(st);
         tick += 1;
       }, function () {});
-      var p = document.getElementById('sgHostPanel');
-      if (p && p.__sgRefresh && tick % 4 === 0) {
-        try { p.__sgRefresh(); } catch (e) {}
+      if (panelWrap && panelWrap.__sgRefresh && tick % 4 === 0) {
+        try { panelWrap.__sgRefresh(); } catch (e) {}
       }
     }, 3000);
   }
