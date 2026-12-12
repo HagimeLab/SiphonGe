@@ -117,3 +117,43 @@ W-301 配置事务（校验 → 备份 → 应用 → 健康检查 → 失败回
 2. TUN 只在 gvisor + IPv4 + auto-route 组合下验证；IPv6、fake-ip、DNS 接管未测（按计划后置）。
 3. 配置事务未覆盖"订阅 provider 远程拉取期间失败"的路径。
 4. `source` 当前只支持本地文件路径，尚未接 GUI 的上传流（需要先把上传落盘）。
+
+## 8. 轮次 3 执行记录（恢复安全 / 故障注入 / DNS 诊断）
+
+本轮起因：轮次 2 的审核在源码里指出 5 处恢复安全问题。全部按"写 → 回读校验 → 才清日志"重做，
+并补上真实 Windows 故障注入。
+
+| 审核问题 | 修复 | 验证 |
+| --- | --- | --- |
+| P0 TUN 恢复写失败也删日志 | `recoverTunTransactionAt` 改为写失败即保留 journal + `phase=FAILED`；写成功后回读解析，确认 `enable=false` 才允许删日志；删日志失败降级 `rolled_back_journal_stale` | 单测 3 条：写失败保留、回读校验矩阵、删日志失败 |
+| P0 配置恢复无回退也删日志 | 无可信回退（last-good 与备份都不可读）→ 保留 journal、`result=recovery_blocked`、启动不设系统代理、`/status.recovery.blocked=true` | 单测：无回退受阻 / 坏回退受阻 |
+| P1 提交忽略关键持久化错误 | 抽出 `persistCommit`：last-good → 回读 sha256 → active.json → 持久化 COMMITTED → 清日志；last-good 失败=关键失败（不报提交），元数据/COMMITTED/清日志失败分别降级 `committed_incomplete` / `committed_journal_stale` | 单测：提交成功 / last-good 写失败 |
+| P1 回滚误报 + 备份同名 | `restoreSelections` 返回结构化结果（restored/unchanged/failed/unrecoverable），失败组点名并把结果降级 `rolled_back_partial`；备份文件名改用事务 ID | 单测：结构完整性 + 失败组点名 |
+| P1 配置目录 ACL 未收紧 | `ensureConfigDirs`：config 与 backups 与状态目录同等 ACL（SYSTEM/Admins F，Users R），失败直接阻止事务 | 实机：`icacls` 结果 + 事务步骤记录 |
+
+故障注入（真实服务，非 Mock）——`SiphonGe-Windows\build\test-crash-recovery.ps1`：
+
+| 用例 | 动作 | 结果 |
+| --- | --- | --- |
+| kill-core | 强杀内核 pid | PASS：2s 内重启、新 pid、代理 204 |
+| kill-service | 强杀服务 pid | PASS：SCM RESTART 拉起、代理复原后重新接管、204 |
+| kill-config-applying | `fault.point=config-apply-hold 8`，APPLYING 中强杀 | PASS：重启回退 last-good，活动配置 sha256 == last-good，journal 已清，204 |
+| kill-tun-applying | `fault.point=tun-apply-hold 8`，开 TUN 前强杀 | PASS：`tun.state=false`、`siphonmi` 不存在、204 |
+| restart-loop-x3 | sc stop/start ×3 | PASS：三轮均健康、204 |
+| respect-user-proxy-change | 停服后用户改代理为 127.0.0.1:9999 | PASS：运行期接管 17890，退出还原 9999（未用旧快照覆盖） |
+
+证据：`docs\windows\crash-recovery-20261212.json`（6/6 pass，含每例最终状态与事务报告原文）。
+
+DNS 自噬检测（`feat(config): detect tun dns bootstrap conflicts`）：
+
+- 触发条件来自轮次 2 的真实故障：`default-nameserver=10.10.1.246` + `tun.dns-hijack=any:53`。
+- 诊断在配置事务 APPLYING 之前执行：ERROR 阻止应用，WARNING 随报告返回；
+  `GET /config/diagnostics`、`-ctl config-diagnostics` 可随时查；不自动改用户 DNS。
+- 实机（现网配置）：`level=ok, tun_on=false, hijack_any_53=true, findings=null`。
+
+本轮未验证（不声称通过）：
+
+1. 真实断电/蓝屏；在途大流量下强杀。测试是进程级强杀。
+2. 磁盘满或文件被占用导致的**持续**写失败：路径有单测，未在实机复现。
+3. `recovery_blocked` 只验证了单测与状态暴露，未在真实坏配置上启动验证（避免污染现网配置）。
+4. IPv6 TUN、fake-ip、DNS 接管后的崩溃恢复。

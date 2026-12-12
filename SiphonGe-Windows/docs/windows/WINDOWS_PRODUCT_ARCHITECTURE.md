@@ -153,3 +153,47 @@
 - 快照与服务状态都在 ProgramData，但 `tun.state` 仍由内核读写（同一目录），服务负责目录与 ACL。
 - IPC 仍是 AF_UNIX 上的 HTTP；Named Pipes 迁移需要改 Go 网络层，未做。
 - `core\bin\*.exe` 不入库，构建需 Go 1.27+：`SiphonGe-Windows\build\build-core.ps1 [-Core]`。
+
+## 7. 轮次 3：恢复安全不变式与 DNS 诊断
+
+### 7.1 恢复不变式（三条，写进代码注释与测试）
+
+1. **先写后删**：任何恢复动作都先落盘目标状态，再删除事务日志；顺序反了就等于"抹掉证据"。
+2. **写成功不算成功**：写完后必须回读并校验目标状态（TUN 看 `enable=false`，配置看 sha256），
+   校验通过才算恢复完成。
+3. **不可信就不动**：没有可信回退配置、回退文件解析失败、CLI 代理被用户改过——一律保留现状并上报，
+   宁可"未恢复"，也不拿坏数据去改系统网络。
+
+### 7.2 启动语义：`recovery_blocked`
+
+`recoverConfigTransaction` 返回 `(blocked, reason)`。受阻时：
+
+- 事务日志保留（唯一恢复依据），`config.last.json` 记 `result=recovery_blocked`；
+- **不设置系统代理**（把用户指到一个可能坏的端口等于直接断网）；
+- `GET /status` 暴露 `recovery.blocked=true` + 原因，GUI 必须显示异常而不是"运行中"；
+- 服务继续运行，等人工通过 `-apply-config` / `-ctl config-rollback` 介入。
+
+已提交（`COMMITTED`）事务的残留日志只做清理，不回退——配置已验证过，回退反而是破坏。
+
+### 7.3 提交顺序（不可交换）
+
+`last-good 写入` → `回读校验 sha256` → `active.json` → `持久化 COMMITTED` → `清理日志`。
+
+`COMMITTED` 先于清日志：中途崩溃时下次启动看到"已提交 + 日志残留"，只清理不回退。
+
+### 7.4 系统代理的"用户改动保护"
+
+服务只还原"自己写的那份"（`appliedProxy`）或"启动快照本身"。运行期代理被其它程序改过时，
+退出/崩溃恢复都保留现值并记录日志——旧快照不能覆盖用户当前选择。
+
+### 7.5 DNS 引导依赖诊断
+
+`diagnoseConfig` 在配置事务 APPLYING 之前执行，也在 `GET /config/diagnostics` 暴露：
+
+| 级别 | 触发 | 处理 |
+| --- | --- | --- |
+| ERROR | 私网引导 DNS + TUN 开 + 劫持 any:53（引导自噬）；nameserver 指向 dns.listen（自指） | 阻止应用 |
+| WARNING | 只有域名型引导 DNS；TUN 开时私网引导可能不可达；域名型 DoH 无 IP 引导 | 应用但随报告返回 |
+| INFO | TUN 未开时的私网引导；TUN 开但无 dns-hijack；dns.enable=false | 仅提示 |
+
+不自动修改用户 DNS：内网 DNS 在企业环境是正常配置，只给 `suggested_action`。

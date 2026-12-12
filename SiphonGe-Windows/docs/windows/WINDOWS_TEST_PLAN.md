@@ -106,3 +106,52 @@ go test ./cmd/siphonge-svc -run "TestValidate|TestRecoverConfig|TestConfigReport
   系统代理探测恢复 204。
 - 配置：返回 `phase=COMMITTED` 且 `%ProgramData%\SiphonGe\config\last-good.yaml` 与活动配置同 sha256。
 - 配置回滚：返回 `phase=ROLLED_BACK`，活动配置 sha256 与事务前一致，且 `curl -x 127.0.0.1:17890` 为 204。
+
+---
+
+## 9. 轮次 3 用例（已执行）
+
+### 9.1 单元测试（不需要服务在跑）
+
+```powershell
+cd core
+go test ./cmd/siphonge-svc -count=1 -v
+```
+
+必须全绿。本轮新增：TUN 写失败保留日志 / 回读校验矩阵 / 删日志失败降级；
+配置无回退受阻 / 坏回退受阻 / 已提交只清理 / 提交关键失败 / 提交成功 / 选择恢复结构；
+DNS 自噬 ERROR、现网配置无 ERROR、TUN 关闭仅 INFO、域名引导 WARNING、自指 ERROR。
+
+### 9.2 真实故障注入（管理员，会短暂断网代理）
+
+```powershell
+# 结果写到 docs\windows\crash-recovery-<ts>.json
+pwsh -File SiphonGe-Windows\build\test-crash-recovery.ps1
+```
+
+| 用例 | 判定 |
+| --- | --- |
+| kill-core | 内核新 pid、服务仍 RUNNING、`curl -x 127.0.0.1:17890` = 204 |
+| kill-service | SCM 自动拉起、代理重新接管、204 |
+| kill-config-applying | 活动配置 sha256 == `config\last-good.yaml`、`state\config.transaction` 不存在、204 |
+| kill-tun-applying | `state\tun.state` 的 enable=false、`siphonmi` 不存在、204 |
+| restart-loop-x3 | 三轮均 204，无残留代理指向死端口 |
+| respect-user-proxy-change | 运行期 17890；停服后回到用户设置的 127.0.0.1:9999 |
+
+2026-12-12 14:44 实跑：6/6 PASS，证据 `docs\windows\crash-recovery-20261212.json`。
+
+### 9.3 DNS 诊断
+
+```powershell
+& .\core\bin\siphonge-svc.exe -ctl config-diagnostics
+```
+
+判定：现网配置 `level=ok`；把 `default-nameserver` 改成内网地址且 `tun.enable=true` 时
+必须返回 `code=dns_bootstrap_hijack_loop`（ERROR），且 `-apply-config` 在 APPLYING 之前拒绝。
+
+### 9.4 本轮未覆盖
+
+- 真实断电/蓝屏、在途大流量下强杀（只做进程级强杀）；
+- 磁盘满/句柄占用导致的持续写失败（单测覆盖路径，未在实机复现）；
+- `recovery_blocked` 的真实坏配置启动（避免污染现网配置，仅有单测）；
+- IPv6 TUN / DNS 接管后的崩溃恢复。
