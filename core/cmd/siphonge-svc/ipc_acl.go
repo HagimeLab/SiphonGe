@@ -1,3 +1,5 @@
+//go:build windows
+
 package main
 
 // IPC 访问控制（A 方案的第一层）：套接字文件 + 目录的精确 DACL 白名单。
