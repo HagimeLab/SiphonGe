@@ -101,7 +101,22 @@ cargo +stable-x86_64-pc-windows-gnu build --target x86_64-pc-windows-gnu --relea
 | W11 服务不可用时失败关闭 | 通过 | `/host/status` 返回 `running:false` + 具体错误，`/api/configs` 502，界面红字「内核离线」 |
 | W12 外部导航拦截 | 通过 | `nav DENY https://example.com/` + `stayedLocal:true`；无令牌 `POST /host/egress` → 403 |
 
+## 安全状态：原型，未放行（审核结论 2026-12-12）
+
+本原型的技术可行性已由审核方确认为通过，但**不授予产品化放行**，代码不得进入正式发布包。已登记的缺陷（保留在此处，供后续复用前必须修复）：
+
+| 级别 | 位置 | 问题 |
+| --- | --- | --- |
+| P1 | `src/main.rs` 导航白名单 | 用字符串前缀判断，`http://127.0.0.1:5309@evil.example/` 这类带 userinfo 的 URL 可绕过。应改用正式 URL 解析，严格校验 scheme/host/port，禁止 username/password |
+| P1 | `src/server.rs` `/api/*` | 只校验固定标记 `X-Siphon-UI: 1`，不是身份认证；本机其他进程可借宿主注入 Core 的 Bearer。`/api/*` 也必须具备实例授权，并明确"页面访问权限"与"系统控制权限"的边界 |
+| P1 | `src/main.rs` `random_token()` | 用时间戳/PID/内存地址做 FNV 风格混合，不是 CSPRNG。应使用操作系统 CSPRNG（`BCryptGenRandom`）生成 ≥32 字节 |
+| P2 | `src/ctl.rs` | 子进程 stdout/stderr 用管道，但 `try_wait()` 期间未同步读取；输出过大会填满管道导致子进程阻塞 |
+| P2 | `src/server.rs` | 请求体 >16 MiB 采取截断而非明确拒绝；每连接一线程且无并发上限 |
+
+**在这三处 P1 修复并被独立审核之前，不要把这个壳接到真实用户环境或发布包。**
+
 ## 已知限制（验证阶段，非产品形态）
+
 
 - 启动时若父进程按 `STARTUPINFO` 把窗口置为最小化，壳会在页面加载完成时与 2 秒后各抢一次前台（`FindWindowW` + `ShowWindow` + `SetForegroundWindow`）；修复后实测启动即为 1294x858 可见窗口，但**双击 exe** 路径未单独复核。
 - `/host/metrics` 只是骨架，未接真实宿主指标。
