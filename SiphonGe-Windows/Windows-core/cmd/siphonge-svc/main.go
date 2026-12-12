@@ -95,6 +95,13 @@ func main() {
 		opt.ipcPath = ""
 	}
 
+	// 没显式给 -secret 时从配置文件里取：安装器装包时不知道用户的 secret
+	// （config.yaml 是装机后才生成的），不补这一步服务会拿空密钥去问内核，
+	// 内核回 401，waitCorePort 一直失败，readiness 永远是 degraded。
+	if opt.secret == "" && opt.cfg != "" {
+		opt.secret = secretFromConfig(opt.cfg)
+	}
+
 	if opt.ctl != "" {
 		if opt.ipcPath == "" {
 			log.Fatal("-ctl requires an IPC socket (do not pass -ipc none)")
@@ -449,6 +456,24 @@ func (h *handler) setIPCServer(s *ipcServer) bool {
 
 // core 返回访问内核控制面的客户端。
 func (h *handler) core() *coreAPI { return newCoreAPI(opt.api, opt.secret) }
+
+// secretFromConfig 从 Clash 风格配置里取顶层 `secret:` 的值。
+// 只为安装器服务：安装时配置还不存在，无法通过命令行把 secret 传进来。
+func secretFromConfig(path string) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if !strings.HasPrefix(line, "secret:") {
+			continue
+		}
+		v := strings.TrimSpace(strings.TrimPrefix(line, "secret:"))
+		v = strings.Trim(v, `"'`)
+		return strings.TrimSpace(v)
+	}
+	return ""
+}
 
 // waitCorePortLocked 等内核控制面可用，返回它**实际**监听的混合端口。
 // 调用方必须持有 h.mu（这里只用 h.cmd 读取 pid，不阻塞锁的语义）。

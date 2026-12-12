@@ -52,8 +52,11 @@ Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: 
 Name: "startup"; Description: "随 Windows 启动（最小化到托盘）"; GroupDescription: "附加任务："; Flags: unchecked
 
 [Files]
-; 发布目录由 build-all.ps1 生成并校验过，这里只做搬运
-Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; 发布目录由 build-all.ps1 生成并校验过，这里只做搬运。
+; config.yaml 单独处理：装成 config.template.yaml，真正的 config.yaml 由 [Code] 决定
+; —— 已有配置绝不覆盖（升级不丢订阅），没有时才从保留副本或模板生成。
+Source: "{#StageDir}\*"; DestDir: "{app}"; Excludes: "bin\config.yaml"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#StageDir}\bin\config.yaml"; DestDir: "{app}\bin"; DestName: "config.template.yaml"; Flags: ignoreversion
 
 [Dirs]
 ; 根目录与 state\、config\ 保持默认 ACL：SYSTEM / Administrators 全权，Users 只读。
@@ -136,6 +139,8 @@ begin
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
+var
+  cfg, kept, tpl: String;
 begin
   if CurStep = ssPostInstall then
   begin
@@ -144,11 +149,42 @@ begin
     ForceDirectories(ExpandConstant('{commonappdata}\SiphonGe\candidates'));
     ForceDirectories(ExpandConstant('{commonappdata}\SiphonGe\subscriptions'));
     ForceDirectories(ExpandConstant('{commonappdata}\SiphonGe\logs'));
+
+    { 活动配置的取舍：已有就不动（覆盖安装不丢订阅）；
+      没有就先找卸载时保留的副本，最后才用模板 }
+    cfg  := ExpandConstant('{app}\bin\config.yaml');
+    kept := ExpandConstant('{commonappdata}\SiphonGe\config\config.yaml');
+    tpl  := ExpandConstant('{app}\bin\config.template.yaml');
+    if not FileExists(cfg) then
+    begin
+      if FileExists(kept) then
+      begin
+        if not CopyFile(kept, cfg, False) then
+          MsgBox('无法恢复上次保留的配置（' + kept + ' → ' + cfg + '），将从模板开始。', mbInformation, MB_OK);
+      end
+      else if FileExists(tpl) then
+        CopyFile(tpl, cfg, False);
+    end;
   end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  cfg, kept: String;
 begin
+  if CurUninstallStep = usUninstall then
+  begin
+    { 卸载会删整个程序目录，先把用户的活动配置备份到 ProgramData，
+      下次重装由 ssPostInstall 还原 —— 订阅和节点不该因为一次卸载就没了 }
+    cfg  := ExpandConstant('{app}\bin\config.yaml');
+    kept := ExpandConstant('{commonappdata}\SiphonGe\config\config.yaml');
+    if FileExists(cfg) then
+    begin
+      ForceDirectories(ExpandConstant('{commonappdata}\SiphonGe\config'));
+      CopyFile(cfg, kept, False);
+    end;
+  end;
+
   if CurUninstallStep = usPostUninstall then
   begin
     { 删掉服务后如果 %ProgramData% 里还有 tun.state=true，说明 svc 没成功收尾，
