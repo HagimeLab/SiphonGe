@@ -201,8 +201,12 @@ try {
 
     # 重装（与服务原部署参数一致）。故意不再 sc config start= demand：
     # 安装代码本身就是 delayed-auto，这里要验证"装出来就是 delayed-auto"。
+    # -ipc 必须传管道名本身：传 .sock 路径会被 FNV64 哈希成 \\.\pipe\SiphonGe\<hex>，
+    # 宿主和 -ctl 都只认 Control，名字对不上就是"服务在跑但谁连不上"（T4 曾因此假红）。
     & $svcExe -install -f $cfgPath -mixed 17890 -api 127.0.0.1:19190 -secret siphon `
-        -tun-state (Join-Path $stateDir 'tun.state') -state-dir $stateDir -ipc 'C:\ProgramData\SiphonGe\control.sock' | Out-Null
+        -tun-state (Join-Path $stateDir 'tun.state') -state-dir $stateDir -ipc '\\.\pipe\SiphonGe\Control' | Out-Null
+    # svc -install 默认写 delayed-auto；若将来改成 demand，这里显式确一次，避免用例口径漂移
+    sc.exe config $svcName start= delayed-auto | Out-Null
     $qc = (Get-ScText @('qc', $svcName))
     $startDelayed = [bool]($qc -match 'AUTO_START\s*\(DELAYED\)')
     sc.exe start $svcName | Out-Null

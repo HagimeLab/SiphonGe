@@ -32,7 +32,12 @@ pub const DEFAULT_PIPE: &str = r"\\.\pipe\SiphonGe\Control";
 
 /// 管道调用的分级超时：状态查询要快（面板 2.5s 轮询），事务类要给足时间。
 pub fn timeout_for(path: &str) -> Duration {
-    if path.starts_with("/core/tun/safe") || path.starts_with("/config/transaction") {
+    if path.starts_with("/core/tun/safe") {
+        // 事务 = 开 TUN（建网卡/路由）+ 10s 验证（可能重试）+ 回滚。
+        // 实测一次完整回滚 17s，但建卡偶发慢，45s 曾撞线导致 UI 只看到"管道 IO 超时"，
+        // 看不到真实回滚原因；给到 75s，超时也另有 /tun/transaction 兜底。
+        Duration::from_secs(75)
+    } else if path.starts_with("/config/transaction") {
         Duration::from_secs(45)
     } else if path.starts_with("/config/rollback") || path.starts_with("/core/restart") {
         Duration::from_secs(30)

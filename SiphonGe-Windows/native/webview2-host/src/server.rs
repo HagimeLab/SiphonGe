@@ -682,7 +682,30 @@ fn host_route(
             if v["enable"].as_bool() != Some(true) {
                 return json_resp(s, 400, &json!({"message": "安全开启只接受 enable=true"}));
             }
-            pipe_json(s, ctx, "POST", "/core/tun/safe", Some(v))
+            // 事务本身有"开启 + 10s 验证 + 可能回滚"，管道层可能先到超时。
+            // 这时不能只回一句"管道 IO 超时"——用户看不到回滚原因。
+            // 兜底去读一次 /tun/transaction，把真实结果与原因带回去。
+            match ctx.pipe.call("POST", "/core/tun/safe", Some(&v)) {
+                Ok((code, resp)) => json_resp(s, code, &resp),
+                Err(e) => {
+                    let tx = ctx.pipe.call("GET", "/tun/transaction", None).ok();
+                    let tx = tx.map(|(_, b)| b).unwrap_or(Value::Null);
+                    let reason = tx["error"]
+                        .as_str()
+                        .or_else(|| tx["result"].as_str())
+                        .unwrap_or("");
+                    let msg = if reason.is_empty() {
+                        format!("TUN 安全事务无响应：{e}")
+                    } else {
+                        format!("TUN 安全事务未完成（{}）：{}", tx["result"].as_str().unwrap_or("unknown"), reason)
+                    };
+                    json_resp(
+                        s,
+                        502,
+                        &json!({"message": msg, "error": e, "tx": tx, "shell": "webview2-rust"}),
+                    )
+                }
+            }
         }
         ("POST", "/host/sysproxy") => {
             let v = body_json(body);

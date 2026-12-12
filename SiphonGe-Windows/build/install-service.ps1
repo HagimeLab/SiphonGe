@@ -83,6 +83,14 @@ if (Get-Service -Name $svcName -ErrorAction SilentlyContinue) {
     Write-Host '检测到已有服务，先卸载'
     & $svcExe -cleanup 2>$null | Out-Null
     & $svcExe -uninstall
+    # 卸载失败必须中止：继续往下走只会得到"服务已存在，先 -uninstall"，
+    # 但脚本后面照样会打印"服务已安装"，把失败伪装成成功（E2E 实测踩到过）。
+    if ($LASTEXITCODE -ne 0) {
+        throw "卸载旧服务失败（exit=$LASTEXITCODE）。若提示存在未完成的配置事务，先运行 $svcExe -cleanup 或清理 $stateDir\config.transaction 后重试"
+    }
+    if (Get-Service -Name $svcName -ErrorAction SilentlyContinue) {
+        throw '卸载后服务仍存在，请检查 sc query 与残留句柄后重试'
+    }
 }
 
 $svcArgs = @('-install', '-f', $dstCfg, '-mixed', $mixed,
@@ -90,6 +98,7 @@ $svcArgs = @('-install', '-f', $dstCfg, '-mixed', $mixed,
           '-state-dir', $stateDir, '-tun-state', $tunSt, '-ipc', $sock)
 if ($secret) { $svcArgs += @('-secret', $secret) }
 & $svcExe @svcArgs
+if ($LASTEXITCODE -ne 0) { throw "注册服务失败（exit=$LASTEXITCODE），见上面的 svc 输出" }
 
 # 默认手动启动：开机就接管系统代理对普通用户太激进
 if (-not $Auto) { & sc.exe config $svcName start= demand | Out-Null }
