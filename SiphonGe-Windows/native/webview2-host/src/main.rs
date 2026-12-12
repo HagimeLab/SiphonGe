@@ -654,7 +654,7 @@ fn polish_window() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         SetWindowLongW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE, SWP_FRAMECHANGED, SWP_NOMOVE,
         SWP_NOSIZE, SWP_NOZORDER, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
-        WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
+        WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
     };
     let hwnd = find_hwnd();
     if hwnd == 0 {
@@ -672,13 +672,16 @@ fn polish_window() {
 
         // 标准可缩放主窗口：标题栏 + 边框 + 最小/最大化/关闭
         let style = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongW(h, GWL_STYLE);
+        // 注意：WS_CAPTION == WS_BORDER(0x00800000) | WS_DLGFRAME(0x00400000)。
+        // 之前这里写成 & !0x00C0_0000 "清 WS_POPUP"，实际把标题栏本身清掉了，
+        // 结果窗口无边框——既看不到标题也拖不动。WS_POPUP 是 0x8000_0000。
         let want = (style
             | WS_CAPTION as i32
             | WS_SYSMENU as i32
             | WS_THICKFRAME as i32
             | WS_MINIMIZEBOX as i32
             | WS_MAXIMIZEBOX as i32)
-            & !(0x00C0_0000i32); // 清掉 WS_POPUP 位
+            & !(WS_POPUP as i32);
         SetWindowLongW(h, GWL_STYLE, want);
         SetWindowPos(h, std::ptr::null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
 
