@@ -285,6 +285,12 @@ func (h *handler) start() error {
 	//    这时**不能**跳过：跳过就等于把"17890 残留"当成用户的原始设置记进快照，
 	//    下次退出时会"还原"到一个没人监听的端口。
 	saved, savedErr := store.loadSysproxy()
+	if savedErr == nil {
+		if clean, changed := sanitizeDisabledProxy(saved, proxyAddr()); changed {
+			log.Printf("快照里存在禁用态的残留代理字符串（%s），按未设置处理", proxyAddr())
+			saved = clean
+		}
+	}
 	if cur, cerr := h.snapshotUserProxy(60 * time.Second); cerr != nil {
 		log.Printf("警告：开机阶段读不到登录用户的系统代理（%v），跳过残留判定，也不会覆盖旧快照", cerr)
 	} else if sysproxy.IsOurs(cur, proxyAddr()) {
@@ -307,6 +313,12 @@ func (h *handler) start() error {
 
 	// 2. 快照当前状态并落盘（进程被强杀也能在下次启动还原）
 	if cur, err := h.snapshotUserProxy(30 * time.Second); err == nil {
+		if clean, changed := sanitizeDisabledProxy(cur, proxyAddr()); changed {
+			// 禁用态 + 本服务地址 = 我们自己留下的历史字符串，按"未设置"保存，
+			// 免得下次退出时又把 127.0.0.1:17890 写回注册表。
+			log.Printf("系统代理处于禁用态但残留本服务地址（%s），按未设置保存快照", proxyAddr())
+			cur = clean
+		}
 		if sysproxy.IsOurs(cur, proxyAddr()) {
 			// 还原没成功（权限/句柄问题）：绝对不能把"指向我们的代理"当成用户原始配置。
 			log.Printf("当前系统代理仍指向本服务，保留既有快照不覆盖（避免把残留当成用户设置）")
@@ -582,6 +594,19 @@ func (h *handler) waitConsole() {
 }
 
 func proxyAddr() string { return fmt.Sprintf("127.0.0.1:%d", opt.mixed) }
+
+// sanitizeDisabledProxy 清掉"禁用态下仍留着本服务地址"的历史字符串。
+//
+// Windows 关代理只改 ProxyEnable，不会清 ProxyServer，我们或上一版程序写进去的
+// "127.0.0.1:17890" 会一直留在注册表里。它不生效，但会让快照看起来像"用户原本就
+// 用这个代理"，也容易在排障时误导。只在两边都确认是本服务地址时才清，别的值不动。
+func sanitizeDisabledProxy(st sysproxy.State, addr string) (sysproxy.State, bool) {
+	if st.ProxyEnable != 0 || st.ProxyServer != addr {
+		return st, false
+	}
+	st.ProxyServer = ""
+	return st, true
+}
 
 // logDir 是服务与内核日志的统一落点，与状态目录分开：日志可以清，状态不能。
 func logDir() string { return filepath.Join(os.Getenv("ProgramData"), "SiphonGe", "logs") }

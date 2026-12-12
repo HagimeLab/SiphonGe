@@ -8,6 +8,8 @@ import (
 	"go/token"
 	"strings"
 	"testing"
+
+	"github.com/HagimeLab/SiphonGe/internal/sysproxy"
 )
 
 // TestInstallServiceDelayedAutoStartGuard 是"防回退"闸门：
@@ -138,6 +140,32 @@ func TestRepairServiceRejectsUnknownPolicy(t *testing.T) {
 	err := repairService("auto-magic")
 	if err == nil || !strings.Contains(err.Error(), "未知启动策略") {
 		t.Fatalf("期望参数校验错误，实际 %v", err)
+	}
+}
+
+// TestSanitizeDisabledProxy 钉住"禁用态残留字符串不算用户设置"的语义：
+// 只在 enable=0 且地址恰是本服务时才清空 server，别的值一律不动。
+func TestSanitizeDisabledProxy(t *testing.T) {
+	addr := "127.0.0.1:17890"
+
+	ours := sysproxy.State{ProxyEnable: 0, ProxyServer: addr, ProxyOverride: "<local>"}
+	got, changed := sanitizeDisabledProxy(ours, addr)
+	if !changed || got.ProxyServer != "" || got.ProxyEnable != 0 || got.ProxyOverride != "<local>" {
+		t.Fatalf("禁用态 + 本服务地址应清空 server 且保留 override，实际 %+v changed=%v", got, changed)
+	}
+
+	if _, changed := sanitizeDisabledProxy(sysproxy.State{ProxyEnable: 1, ProxyServer: addr}, addr); changed {
+		t.Error("启用态下的本服务地址是正在生效的代理，不能清")
+	}
+
+	other := sysproxy.State{ProxyEnable: 0, ProxyServer: "127.0.0.1:8080"}
+	if got, changed := sanitizeDisabledProxy(other, addr); changed || got.ProxyServer != "127.0.0.1:8080" {
+		t.Errorf("别的代理地址不能被改写，实际 %+v changed=%v", got, changed)
+	}
+
+	bare := sysproxy.State{ProxyEnable: 0, ProxyServer: "127.0.0.1"}
+	if _, changed := sanitizeDisabledProxy(bare, addr); changed {
+		t.Error("地址必须完全一致（含端口）才清理，避免误伤用户自己的 127.0.0.1")
 	}
 }
 

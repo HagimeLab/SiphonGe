@@ -127,10 +127,13 @@ try {
     $null = Wait-SvcState 'RUNNING'
     Start-Sleep -Seconds 3
     $mid = Snapshot 'T3-blocked-running'
-    $ok = ($mid.recover_blocked -eq $true) -and ($mid.proxy_server -ne '127.0.0.1:17890') -and ($mid.readiness -eq 'blocked')
+    # 判定用"是否生效"而不是"字符串是否残留"：Windows 在 ProxyEnable=0 时会保留
+    # 上一次的 ProxyServer 字符串，它并不生效。残留字符串一律只作记录。
+    $proxyNotOurs = -not (($mid.proxy_enable -eq 1) -and ($mid.proxy_server -match '^127\.0\.0\.1:\d+$'))
+    $ok = ($mid.recover_blocked -eq $true) -and $proxyNotOurs -and ($mid.readiness -eq 'blocked')
     Add-Case 'T3 recovery_blocked 启动不接管系统代理' $ok @(
         '停服 → 删除 last-good 与 backups → 写 APPLYING 事务日志 → 启动服务',
-        '断言 recovery.blocked=true、readiness=blocked、系统代理未指向本服务'
+        "断言 recovery.blocked=true、readiness=blocked、代理未启用（enable=$($mid.proxy_enable)，server 残留仅记录）"
     ) $before $mid '否（测试后已恢复现场）'
 
     # 恢复现场
