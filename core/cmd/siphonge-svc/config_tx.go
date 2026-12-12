@@ -53,23 +53,55 @@ const (
 var cfgTxMu sync.Mutex
 
 type configTxReport struct {
-	ID        string    `json:"id"`
-	Phase     string    `json:"phase"`
-	DryRun    bool      `json:"dry_run"`
-	StartedAt string    `json:"started_at"`
-	Source    string    `json:"source"`
-	ActiveAt  string    `json:"active_path"`
-	Backup    string    `json:"backup,omitempty"`
-	SHA256    string    `json:"sha256,omitempty"`
-	Proxies   int       `json:"proxies"`
-	Groups    int       `json:"groups"`
-	Rules     int       `json:"rules"`
+	ID        string `json:"id"`
+	Phase     string `json:"phase"`
+	DryRun    bool   `json:"dry_run"`
+	StartedAt string `json:"started_at"`
+	Source    string `json:"source"`
+	ActiveAt  string `json:"active_path"`
+	Backup    string `json:"backup,omitempty"`
+	SHA256    string `json:"sha256,omitempty"`
+	Proxies   int    `json:"proxies"`
+	Groups    int    `json:"groups"`
+	Rules     int    `json:"rules"`
 	// Selection 是事务开始前各策略组的选择，回滚后要按名字放回去：
 	// 热重载会把 URLTest 的选择重置到默认成员，不恢复的话就是"配置回去了、节点没回去"。
 	Selection map[string]string `json:"selection,omitempty"`
-	Steps     []tunStep         `json:"steps"` // 复用 TUN 事务的步骤结构：名字/是否通过/详情/耗时
-	Result    string            `json:"result"`
-	Error     string            `json:"error,omitempty"`
+	// SelectionRestore 是回滚时还原选择的结构化结果：失败的组必须能被上层看见，
+	// 不能只返回一句"恢复 N 组"就把回滚报成完全成功。
+	SelectionRestore *selectionRestore `json:"selection_restore,omitempty"`
+	Steps            []tunStep         `json:"steps"` // 复用 TUN 事务的步骤结构：名字/是否通过/详情/耗时
+	Result           string            `json:"result"`
+	Error            string            `json:"error,omitempty"`
+}
+
+// selectionRestore 说明回滚后策略组选择的还原情况。
+//
+// Failed 与 Unrecoverable 必须分开：前者是"组还在、但没放回去"（真问题），
+// 后者是"新配置里这个组本来就被删了"（无法恢复，但不是故障）。
+type selectionRestore struct {
+	Total         int      `json:"total"`
+	Restored      int      `json:"restored"`
+	Unchanged     int      `json:"unchanged"`
+	Failed        []string `json:"failed,omitempty"`
+	Unrecoverable []string `json:"unrecoverable,omitempty"`
+	Error         string   `json:"error,omitempty"`
+}
+
+func (r selectionRestore) complete() bool { return r.Error == "" && len(r.Failed) == 0 }
+
+func (r selectionRestore) detail() string {
+	s := fmt.Sprintf("恢复 %d 组，未变 %d 组", r.Restored, r.Unchanged)
+	if len(r.Failed) > 0 {
+		s += fmt.Sprintf("，失败 %d 组(%s)", len(r.Failed), strings.Join(r.Failed, ","))
+	}
+	if len(r.Unrecoverable) > 0 {
+		s += fmt.Sprintf("，新配置已删除 %d 组(%s)", len(r.Unrecoverable), strings.Join(r.Unrecoverable, ","))
+	}
+	if r.Error != "" {
+		s += "，" + r.Error
+	}
+	return s
 }
 
 func (r *configTxReport) step(name string, started time.Time, ok bool, detail string) {
@@ -78,9 +110,11 @@ func (r *configTxReport) step(name string, started time.Time, ok bool, detail st
 
 // cfgShape 只解析事务关心的字段：够用来判断"这份配置是不是一份能跑的配置"。
 type cfgShape struct {
-	MixedPort   int `yaml:"mixed-port"`
-	Port        int `yaml:"port"`
-	Proxies     []struct{ Name string `yaml:"name"` } `yaml:"proxies"`
+	MixedPort int `yaml:"mixed-port"`
+	Port      int `yaml:"port"`
+	Proxies   []struct {
+		Name string `yaml:"name"`
+	} `yaml:"proxies"`
 	ProxyGroups []struct {
 		Name    string   `yaml:"name"`
 		Proxies []string `yaml:"proxies"`
@@ -185,21 +219,35 @@ func (s *stateStore) lastCfgTx() *configTxReport {
 
 // writeConfigMeta 记录"当前活动配置是谁、什么时候、哪个事务"，
 // 出事时运维能一眼看出这份配置从哪来。
-func (s *stateStore) writeConfigMeta(r *configTxReport, path string, b []byte) {
+func (s *stateStore) writeConfigMeta(r *configTxReport, path string, b []byte) error {
 	meta := map[string]any{
-		"path":     path,
-		"sha256":   sha256Hex(b),
-		"bytes":    len(b),
-		"updated":  time.Now().Format(time.RFC3339),
-		"tx":       r.ID,
-		"proxies":  r.Proxies,
-		"groups":   r.Groups,
-		"rules":    r.Rules,
-		"source":   r.Source,
+		"path":       path,
+		"sha256":     sha256Hex(b),
+		"bytes":      len(b),
+		"updated":    time.Now().Format(time.RFC3339),
+		"tx":         r.ID,
+		"proxies":    r.Proxies,
+		"groups":     r.Groups,
+		"rules":      r.Rules,
+		"source":     r.Source,
 		"updated_by": "config-transaction",
 	}
-	out, _ := json.MarshalIndent(meta, "", "  ")
-	_ = s.writeAtomic(s.configMetaPath(), append(out, '\n'))
+	out, err := json.MarshalIndent(meta, "", "  ")
+	if err != nil {
+		return err
+	}
+	return s.writeAtomic(s.configMetaPath(), append(out, '\n'))
+}
+
+// backupFileName 让备份文件名带事务 ID。
+//
+// 只精确到秒的时间戳在"连续两次事务"时会同名，后一次把前一次的备份覆盖掉——
+// 而那份备份可能正是回滚要用的唯一一份旧配置。事务 ID 本身就以时间戳开头，
+// 直接用它就够唯一，不必再拼一遍时间。
+func (r *configTxReport) backupFileName() string {
+	id := strings.TrimPrefix(r.ID, "cfg-")
+	id = strings.NewReplacer(":", "", "\\", "", "/", "").Replace(id)
+	return "config-" + id + ".yaml"
 }
 
 // runConfigTransaction 是配置事务主体。
@@ -218,11 +266,13 @@ func (h *handler) runConfigTransaction(newPath string, verifyWindow time.Duratio
 	if err := store.ensure(); err != nil {
 		return rep, err
 	}
-	for _, d := range []string{store.configDir(), store.configBackups()} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			return rep, fmt.Errorf("创建配置目录失败: %w", err)
-		}
+	// 配置目录与备份目录要在动手之前建好并收紧权限：里面是订阅凭证，
+	// 权限失败必须在改任何网络状态之前就暴露。
+	if err := store.ensureConfigDirs(); err != nil {
+		rep.step("准备:配置目录与权限", time.Now(), false, err.Error())
+		return cfgFail(rep, err)
 	}
+	rep.step("准备:配置目录与权限", time.Now(), true, store.configDir())
 
 	if !dryRun {
 		if err := store.saveCfgTx(rep); err != nil {
@@ -252,7 +302,7 @@ func (h *handler) runConfigTransaction(newPath string, verifyWindow time.Duratio
 		rep.step("准备:备份现网配置", t, false, err.Error())
 		return cfgFail(rep, err)
 	}
-	rep.Backup = filepath.Join(store.configBackups(), "config-"+time.Now().Format("20060102-150405")+".yaml")
+	rep.Backup = filepath.Join(store.configBackups(), rep.backupFileName())
 	if err := store.writeAtomic(rep.Backup, oldBytes); err != nil {
 		rep.step("准备:备份现网配置", t, false, err.Error())
 		return cfgFail(rep, err)
@@ -289,6 +339,9 @@ func (h *handler) runConfigTransaction(newPath string, verifyWindow time.Duratio
 	rep.step("校验:配置语义", t, true,
 		fmt.Sprintf("proxies=%d groups=%d rules=%d", rep.Proxies, rep.Groups, rep.Rules))
 
+	// 3.1 DNS 引导依赖诊断（下一位提交接入）：在 APPLYING 之前挡住引导自噬。
+	_ = newPath
+
 	if dryRun {
 		rep.Phase, rep.Result = cfgPhaseCommitted, "dry_run"
 		rep.step("dry-run:未改动配置", time.Now(), true, "只做读取/备份/校验")
@@ -299,6 +352,7 @@ func (h *handler) runConfigTransaction(newPath string, verifyWindow time.Duratio
 	// 4) 应用：原子替换 + 让内核按新文件重载
 	rep.Phase = cfgPhaseApplying
 	_ = store.saveCfgTx(rep)
+	faultHold("config-apply-hold") // 测试钩子：在这之后被强杀，重启必须回退到 last-good
 	t = time.Now()
 	if err := store.writeAtomic(opt.cfg, newBytes); err != nil {
 		rep.step("应用:写入活动配置", t, false, err.Error())
@@ -315,6 +369,7 @@ func (h *handler) runConfigTransaction(newPath string, verifyWindow time.Duratio
 	// 5) 验证：内核在线、节点可见、经代理真实出网
 	rep.Phase = cfgPhaseVerifying
 	_ = store.saveCfgTx(rep)
+	faultHold("config-verify-hold") // 测试钩子：验证阶段被强杀，重启必须回退
 	port, verr := h.verifyConfigHealthy(verifyWindow)
 	if verr != nil {
 		rep.step("验证:内核+节点+真实出网", time.Now(), false, verr.Error())
@@ -323,14 +378,114 @@ func (h *handler) runConfigTransaction(newPath string, verifyWindow time.Duratio
 	}
 	rep.step("验证:内核+节点+真实出网", time.Now(), true, fmt.Sprintf("mixed_port=%d", port))
 
-	// 6) 提交
+	// 6) 提交：每一项关键持久化都要"写完再验"，任何一步失败都不能报完整成功。
+	//    顺序是 last-good（含回读校验）→ active.json → COMMITTED 状态 → 清日志。
+	//    COMMITTED 状态落盘后再清日志：中途崩溃时日志还在，恢复流程会看到
+	//    "已提交"，只做清理而不会把一份已经验证可用的配置回退掉。
+	out := persistCommit(store, rep, opt.cfg, newBytes)
+	rep.Steps = append(rep.Steps, out.Steps...)
+	if out.Hard != nil {
+		rep.Phase, rep.Result = cfgPhaseFailed, "failed"
+		rep.Error = "应用已验证但提交持久化失败: " + out.Hard.Error()
+		_ = store.saveCfgTx(rep) // 日志保留：下次启动仍按未完成事务收尾
+		store.saveCfgLast(rep)
+		return rep, out.Hard
+	}
 	rep.Phase, rep.Result = cfgPhaseCommitted, "committed"
-	_ = store.writeAtomic(store.configLastGood(), newBytes)
-	store.writeConfigMeta(rep, opt.cfg, newBytes)
-	_ = os.Remove(store.configTxPath())
+	if out.Soft != nil {
+		rep.Result = "committed_incomplete"
+		rep.Error = out.Soft.Error()
+	}
+	if out.JournalStale != nil {
+		rep.Result = "committed_journal_stale"
+		rep.Error = appendErr(rep.Error, "事务日志清理失败: "+out.JournalStale.Error())
+	}
 	store.saveCfgLast(rep)
 	log.Printf("配置事务 %s 已提交：proxies=%d groups=%d rules=%d", rep.ID, rep.Proxies, rep.Groups, rep.Rules)
 	return rep, nil
+}
+
+// commitOutcome 把提交阶段的三类问题分开：关键失败、记录不完整、日志残留。
+// 只有 Hard==nil 才能说"提交完成"。
+type commitOutcome struct {
+	Steps        []tunStep
+	Hard         error // last-good 没写成/校验不过：事务不能算提交
+	Soft         error // 元数据没写成：配置已生效，但记录不完整
+	JournalStale error // 日志没清掉：下次启动会按 COMMITTED 只做清理
+}
+
+// persistCommit 按固定顺序落盘提交产物：
+//
+//	写 last-good → 回读校验 sha256 → 写 active.json → 持久化 COMMITTED → 清日志
+//
+// 顺序不能改：last-good 是下次启动的唯一可信来源，它没写成就清日志，
+// 等于把"未完成的变更"抹掉，下次启动只能盲目相信一份没验证过的配置。
+func persistCommit(st *stateStore, rep *configTxReport, activePath string, newBytes []byte) commitOutcome {
+	var out commitOutcome
+	step := func(name string, started time.Time, ok bool, detail string) {
+		out.Steps = append(out.Steps, tunStep{Name: name, OK: ok, Detail: detail, Ms: time.Since(started).Milliseconds()})
+	}
+
+	t := time.Now()
+	if err := st.writeAtomic(st.configLastGood(), newBytes); err != nil {
+		step("提交:写入 last-good", t, false, err.Error())
+		out.Hard = fmt.Errorf("写入 last-good 失败: %w", err)
+		return out
+	}
+	got, err := os.ReadFile(st.configLastGood())
+	if err != nil {
+		step("提交:回读 last-good", t, false, err.Error())
+		out.Hard = fmt.Errorf("last-good 写入后回读失败: %w", err)
+		return out
+	}
+	if sum := sha256Hex(got); sum != rep.SHA256 {
+		msg := fmt.Sprintf("last-good 校验不一致（期望 %s，实际 %s）", rep.SHA256, sum)
+		step("提交:回读 last-good", t, false, msg)
+		out.Hard = fmt.Errorf("%s", msg)
+		return out
+	}
+	step("提交:写入并校验 last-good", t, true, "sha256 一致")
+
+	t = time.Now()
+	if err := st.writeConfigMeta(rep, activePath, newBytes); err != nil {
+		step("提交:写入活动配置元数据", t, false, err.Error())
+		out.Soft = fmt.Errorf("配置已生效并验证，但元数据写入失败: %w", err)
+		log.Printf("配置事务 %s 元数据写入失败: %v", rep.ID, err)
+	} else {
+		step("提交:写入活动配置元数据", t, true, st.configMetaPath())
+	}
+
+	t = time.Now()
+	if err := st.saveCfgTx(rep); err != nil {
+		step("提交:持久化 COMMITTED", t, false, err.Error())
+		out.Soft = fmt.Errorf("%v；COMMITTED 状态写入失败: %w", errOrNil(out.Soft), err)
+		return out
+	}
+	step("提交:持久化 COMMITTED", t, true, rep.ID)
+
+	t = time.Now()
+	if err := removeFile(st.configTxPath()); err != nil && !os.IsNotExist(err) {
+		step("提交:清理事务日志", t, false, err.Error())
+		out.JournalStale = err
+		log.Printf("配置事务 %s 日志清理失败: %v", rep.ID, err)
+		return out
+	}
+	step("提交:清理事务日志", t, true, "")
+	return out
+}
+
+func errOrNil(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+func appendErr(base, add string) string {
+	if base == "" {
+		return add
+	}
+	return base + "；" + add
 }
 
 func cfgFail(rep *configTxReport, err error) (*configTxReport, error) {
@@ -406,7 +561,12 @@ func rollbackConfig(h *handler, rep *configTxReport, oldBytes []byte, reason str
 	}
 
 	t = time.Now()
-	rep.step("回滚:还原节点选择", t, true, h.restoreSelections(rep.Selection))
+	sr := h.restoreSelections(rep.Selection)
+	rep.SelectionRestore = &sr
+	rep.step("回滚:还原节点选择", t, sr.complete(), sr.detail())
+	if !sr.complete() {
+		log.Printf("配置事务 %s 回滚后策略组选择未完全恢复: %s", rep.ID, sr.detail())
+	}
 
 	t = time.Now()
 	port, verr := h.verifyConfigHealthy(20 * time.Second)
@@ -429,32 +589,51 @@ func rollbackConfig(h *handler, rep *configTxReport, oldBytes []byte, reason str
 	rep.step("回滚:复核代理可用", t, true, fmt.Sprintf("mixed_port=%d", port))
 
 	rep.Phase, rep.Result = cfgPhaseRolledBack, "rolled_back"
-	_ = os.Remove(store.configTxPath())
+	if rep.SelectionRestore != nil && !rep.SelectionRestore.complete() {
+		// 配置与出网都回来了，但用户的组选择没完全回来：如实降级报告，不能算"完全回滚"。
+		rep.Result = "rolled_back_partial"
+		rep.Error = appendErr(reason, "策略组选择未完全恢复: "+rep.SelectionRestore.detail())
+	}
+	if err := removeFile(store.configTxPath()); err != nil && !os.IsNotExist(err) {
+		rep.Result = "rolled_back_journal_stale"
+		rep.Error = appendErr(rep.Error, "事务日志清理失败: "+err.Error())
+		log.Printf("配置回滚成功但事务日志清理失败: %v", err)
+	}
 	store.saveCfgLast(rep)
 	log.Printf("配置事务 %s 已回滚：%s", rep.ID, reason)
 }
 
 // restoreSelections 把事务前的策略组选择按名字放回去；只动仍存在的组。
-func (h *handler) restoreSelections(sel map[string]string) string {
+//
+// 返回结构化结果而不是一句字符串：调用方要能判断"有没有组没恢复"，
+// 并区分"组还在但放不回去"（失败）与"新配置把组删了"（不可恢复）。
+func (h *handler) restoreSelections(sel map[string]string) selectionRestore {
+	res := selectionRestore{Total: len(sel)}
 	if len(sel) == 0 {
-		return "无历史选择可还原"
+		return res
 	}
 	cur, err := h.core().proxySelections()
 	if err != nil {
-		return "读取当前选择失败: " + err.Error()
+		res.Error = "读取当前选择失败: " + err.Error()
+		return res
 	}
-	restored, failed := 0, 0
 	for g, name := range sel {
-		if cur[g] == name {
+		now, exists := cur[g]
+		if !exists {
+			res.Unrecoverable = append(res.Unrecoverable, g)
+			continue
+		}
+		if now == name {
+			res.Unchanged++
 			continue
 		}
 		if err := h.core().selectProxy(g, name); err != nil {
-			failed++
+			res.Failed = append(res.Failed, g)
 			continue
 		}
-		restored++
+		res.Restored++
 	}
-	return fmt.Sprintf("恢复 %d 组，跳过/失败 %d 组", restored, failed)
+	return res
 }
 
 // rollbackToLastGood 供用户/诊断主动回退到上一份"提交过"的配置。
@@ -492,45 +671,104 @@ func (h *handler) rollbackToLastGood() (*configTxReport, error) {
 	}
 	rep.step("回退:验证", t, true, fmt.Sprintf("mixed_port=%d", port))
 	rep.Phase, rep.Result = cfgPhaseCommitted, "rolled_back_to_last_good"
-	store.writeConfigMeta(rep, opt.cfg, b)
+	if err := store.writeConfigMeta(rep, opt.cfg, b); err != nil {
+		rep.Result = "rolled_back_incomplete"
+		rep.Error = "已回退到 last-good 并验证可用，但元数据写入失败: " + err.Error()
+		log.Printf("回退到 last-good 后元数据写入失败: %v", err)
+	}
 	store.saveCfgLast(rep)
 	return rep, nil
 }
 
 // recoverConfigTransaction 在服务启动、内核起来之前收尾未完成的配置事务。
+// 返回 blocked=true 表示"没有可信的回退配置"，启动流程必须把它当成异常状态处理
+// （不设置系统代理、在 /status 里暴露），而不是当成一次普通启动。
+func recoverConfigTransaction() (blocked bool, reason string) {
+	return recoverConfigTransactionAt(store, opt.cfg)
+}
+
+// recoverConfigTransactionAt 是可测试的实现：注入状态目录与活动配置路径。
 //
-// 启动内核之前必须把活动配置换成 last-good：内核只会按文件加载，
-// 如果上次是"文件已替换、内核还没加载成功"时被打断，直接用新文件启动等于
-// 把用户送进一份从未验证过的配置里。
-func recoverConfigTransaction() {
-	rep, err := store.loadCfgTx()
+// 三条底线：
+//   - 已提交（COMMITTED）的事务只需要清日志，绝不回退——那份配置是验证过的；
+//   - 没有可信回退配置时保留事务日志，它是唯一线索；
+//   - 只有"回退内容可解析 + 写入成功 + 回读哈希一致"才允许清日志。
+func recoverConfigTransactionAt(st *stateStore, activePath string) (bool, string) {
+	rep, err := st.loadCfgTx()
 	if err != nil {
-		return
+		return false, ""
 	}
-	log.Printf("发现未完成的配置事务 %s（phase=%s），启动前回退到 last-good", rep.ID, rep.Phase)
-	target := store.configLastGood()
+	log.Printf("发现未完成的配置事务 %s（phase=%s），启动前处理", rep.ID, rep.Phase)
+
+	// 1) 已提交、只是日志没清干净：确认活动配置就是事务提交的那份，仅清理。
+	if rep.Phase == cfgPhaseCommitted {
+		if b, rerr := os.ReadFile(activePath); rerr == nil && (rep.SHA256 == "" || sha256Hex(b) == rep.SHA256) {
+			rep.Result = "committed_cleanup"
+			rep.Error = "服务重启时发现已提交事务的残留日志，活动配置与事务记录一致，仅清理日志"
+			rep.Steps = append(rep.Steps, tunStep{Name: "恢复:清理已提交事务日志", OK: true, Detail: "sha256 一致，未回退"})
+			if err := removeFile(st.configTxPath()); err != nil && !os.IsNotExist(err) {
+				rep.Result = "committed_journal_stale"
+				rep.Error = appendErr(rep.Error, "事务日志清理失败: "+err.Error())
+			}
+			st.saveCfgLast(rep)
+			log.Printf("配置事务 %s 已提交，残留日志已清理（未回退配置）", rep.ID)
+			return false, ""
+		}
+		log.Printf("事务 %s 标为已提交，但活动配置与其 sha256 不一致，按未完成事务处理", rep.ID)
+	}
+
+	// 2) 选可信回退源：last-good 优先，其次本次事务自己的备份。
+	target := st.configLastGood()
 	b, rerr := os.ReadFile(target)
 	if rerr != nil && rep.Backup != "" {
 		target = rep.Backup
 		b, rerr = os.ReadFile(target)
 	}
 	if rerr != nil {
-		log.Printf("没有可用的回退配置（last-good/backup 都不可读），保持现状: %v", rerr)
-		rep.Phase, rep.Result = cfgPhaseFailed, "failed"
-		rep.Error = "服务重启时发现未完成事务，但没有可用回退配置"
-		store.saveCfgLast(rep)
-		_ = os.Remove(store.configTxPath())
-		return
+		return blockConfigRecovery(st, rep, "没有可用回退配置（last-good 与事务备份都不可读）: "+rerr.Error())
 	}
-	if err := store.writeAtomic(opt.cfg, b); err != nil {
-		log.Printf("回退写入活动配置失败: %v", err)
-		return
+	if _, perr := parseConfig(b); perr != nil {
+		// 回退文件本身是坏的：写回去等于用坏配置启动内核。
+		return blockConfigRecovery(st, rep, "回退配置无法解析，拒绝写回: "+perr.Error())
 	}
+
+	// 3) 写回 + 回读校验，两步都过才算回退成功。
+	if werr := st.writeAtomic(activePath, b); werr != nil {
+		return blockConfigRecovery(st, rep, "写回活动配置失败: "+werr.Error())
+	}
+	got, gerr := os.ReadFile(activePath)
+	if gerr != nil || sha256Hex(got) != sha256Hex(b) {
+		cause := "回读失败: " + errText(gerr)
+		if gerr == nil {
+			cause = fmt.Sprintf("回读哈希不一致（期望 %s，实际 %s）", sha256Hex(b), sha256Hex(got))
+		}
+		return blockConfigRecovery(st, rep, "回退写入后校验失败，"+cause)
+	}
+
 	rep.Phase, rep.Result = cfgPhaseRolledBack, "rolled_back"
-	rep.Error = "服务重启时发现未完成事务，已回退到 last-good（内核启动前）"
+	rep.Error = "服务重启时发现未完成事务，已回退到 " + filepath.Base(target) + "（内核启动前，已校验）"
 	rep.Steps = append(rep.Steps, tunStep{Name: "恢复:启动前回退 last-good", OK: true, Detail: target})
-	_ = os.Remove(store.configTxPath())
-	store.saveCfgLast(rep)
+	if err := removeFile(st.configTxPath()); err != nil && !os.IsNotExist(err) {
+		rep.Result = "rolled_back_journal_stale"
+		rep.Error = appendErr(rep.Error, "事务日志清理失败: "+err.Error())
+		log.Printf("配置回退成功但事务日志清理失败: %v", err)
+	}
+	st.saveCfgLast(rep)
+	log.Printf("配置事务 %s 已回退到 %s（启动前）", rep.ID, target)
+	return false, ""
+}
+
+// blockConfigRecovery 进入"恢复受阻"：保留日志作为唯一依据，并让启动流程知道这不是正常启动。
+func blockConfigRecovery(st *stateStore, rep *configTxReport, reason string) (bool, string) {
+	rep.Phase, rep.Result = cfgPhaseFailed, "recovery_blocked"
+	rep.Error = reason
+	rep.Steps = append(rep.Steps, tunStep{Name: "恢复:回退到 last-good", OK: false, Detail: reason})
+	if err := st.saveCfgTx(rep); err != nil {
+		log.Printf("写回受阻事务日志失败（原日志仍在）: %v", err)
+	}
+	st.saveCfgLast(rep)
+	log.Printf("严重：配置恢复受阻，保留事务日志待人工处理: %s", reason)
+	return true, reason
 }
 
 // listConfigBackups 给诊断用：最近 N 个备份。

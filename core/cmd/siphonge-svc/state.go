@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 	"unsafe"
 
@@ -35,6 +36,10 @@ import (
 //	recovery.state         故障恢复计数与最后故障原因
 //	transaction.journal    配置事务日志（阶段 3 使用）
 const stateVersion = 1
+
+// removeFile 是"删状态文件"的唯一入口，抽成变量是为了让测试能注入删除失败：
+// 删除失败的处理路径（保留日志、标记陈旧）必须在真实环境之外也能被验证。
+var removeFile = os.Remove
 
 type stateStore struct {
 	dir string
@@ -84,15 +89,47 @@ func (s *stateStore) ensure() error {
 		log.Printf("非管理员身份运行，跳过状态目录 ACL 收紧: %s", s.dir)
 		return nil
 	}
-	out, err := exec.Command("icacls", s.dir,
+	if err := tightenACL(s.dir); err != nil {
+		// 非管理员前台运行时收紧 ACL 会失败，状态目录仍可用，只是权限不理想。
+		log.Printf("收紧状态目录权限失败（继续运行）: %v", err)
+	}
+	return nil
+}
+
+// tightenACL 把目录权限收敛成 SYSTEM/Administrators 全权 + Users 只读。
+//
+// 之所以连子项一起收紧（(OI)(CI)）：状态目录里的每一个文件都是"能不能安全还原网络"
+// 的依据，只有目录本身安全而文件继承旧权限没有意义。
+func tightenACL(dir string) error {
+	out, err := exec.Command("icacls", dir,
 		"/inheritance:r",
 		"/grant:r", "*S-1-5-18:(OI)(CI)F", // SYSTEM
 		"/grant:r", "*S-1-5-32-544:(OI)(CI)F", // Administrators
 		"/grant:r", "*S-1-5-32-545:(OI)(CI)R", // Users
 	).CombinedOutput()
 	if err != nil {
-		// 非管理员前台运行时收紧 ACL 会失败，状态目录仍可用，只是权限不理想。
-		log.Printf("收紧状态目录权限失败（继续运行）: %v %s", err, string(out))
+		return fmt.Errorf("%v %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// ensureConfigDirs 建配置目录与备份目录，并按状态目录同等标准收紧权限。
+//
+// 配置目录里放的是订阅配置与历史备份——它们含节点凭证、订阅地址和密钥，
+// 保护级别不能低于还原快照。失败必须向上报错：配置事务调用方会在动手改网络
+// 之前拿到错误，而不是在一份"看起来初始化过了"的目录上继续。
+func (s *stateStore) ensureConfigDirs() error {
+	for _, d := range []string{s.configDir(), s.configBackups()} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			return fmt.Errorf("创建配置目录失败: %w", err)
+		}
+	}
+	if !runningElevated() {
+		log.Printf("非管理员身份运行，跳过配置目录 ACL 收紧: %s", s.configDir())
+		return nil
+	}
+	if err := tightenACL(s.configDir()); err != nil {
+		return fmt.Errorf("收紧配置目录权限失败: %w", err)
 	}
 	return nil
 }
@@ -203,7 +240,8 @@ func openEnvelope(data []byte) (payload []byte, legacy bool, err error) {
 	return env.Payload, false, nil
 }
 
-func (s *stateStore) saveSysproxy(st sysproxy.State) error {	b, err := sealJSON(st)
+func (s *stateStore) saveSysproxy(st sysproxy.State) error {
+	b, err := sealJSON(st)
 	if err != nil {
 		return err
 	}

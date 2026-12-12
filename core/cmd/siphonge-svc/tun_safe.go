@@ -233,6 +233,7 @@ func (h *handler) runTunTransaction(confirm time.Duration, dryRun bool) (*tunTxR
 	rep.Phase = txPhaseApplying
 	rep.Deadline = time.Now().Add(confirm).Format(time.RFC3339)
 	_ = store.saveTx(rep)
+	faultHold("tun-apply-hold") // 测试钩子：在开 TUN 之前被强杀，重启必须让 TUN 保持关闭
 
 	t = time.Now()
 	if err := h.core().setTUN(true); err != nil {
@@ -256,7 +257,7 @@ func (h *handler) runTunTransaction(confirm time.Duration, dryRun bool) (*tunTxR
 				fmt.Sprintf("第 %d 次即通过：%s", attempts, detail))
 			rep.Phase = txPhaseCommitted
 			rep.Result = "committed"
-			_ = os.Remove(store.tunTxPath())
+			_ = removeFile(store.tunTxPath())
 			store.saveTxLast(rep)
 			log.Printf("TUN 安全事务 %s 已提交（%d 次探针）：%s", rep.ID, attempts, detail)
 			return rep, nil
@@ -322,7 +323,11 @@ func rollbackTun(h *handler, rep *tunTxReport, reason string) {
 
 	rep.Phase = txPhaseRolledBack
 	rep.Result = "rolled_back"
-	_ = os.Remove(store.tunTxPath())
+	if err := removeFile(store.tunTxPath()); err != nil && !os.IsNotExist(err) {
+		rep.Result = "rolled_back_journal_stale"
+		rep.Error += "；事务日志清理失败: " + err.Error()
+		log.Printf("TUN 回滚成功但事务日志清理失败: %v", err)
+	}
 	store.saveTxLast(rep)
 	log.Printf("TUN 安全事务 %s 已回滚：%s", rep.ID, reason)
 }
@@ -352,21 +357,74 @@ func cmpDetail(err error, enabled bool) string {
 func recoverTunTransaction() { recoverTunTransactionAt(store, opt.tunState) }
 
 // recoverTunTransactionAt 是可测试的实现：注入状态目录与 tun.state 路径。
+//
+// 恢复的唯一正确顺序是"写 → 回读校验 → 才清日志"：
+//   - 写失败：日志必须留着。下次启动还能再试，而此时内核一旦起来就可能读到 enable=true。
+//   - 写成功但内容不对（半写、被别的进程改回 true）：同样算失败，日志继续留。
+//   - 只有回读到 enable=false 才算恢复完成，这时删日志才是安全的。
+//
+// 清日志失败不算恢复失败（状态已经安全），但必须记录，让下一次启动知道"日志是陈旧的"。
 func recoverTunTransactionAt(st *stateStore, tunStatePath string) {
 	rep, err := st.loadTx()
 	if err != nil {
 		return
 	}
 	log.Printf("发现未完成的 TUN 事务 %s（phase=%s），按失败处理并回滚", rep.ID, rep.Phase)
-	if err := st.writeAtomic(tunStatePath, []byte("{\"enable\":false}\n")); err != nil {
-		log.Printf("重置 TUN 状态文件失败: %v", err)
+	markTunRecoveryFailed := func(stage string, cause error) {
+		rep.Phase, rep.Result = txPhaseFailed, "failed"
+		rep.Error = fmt.Sprintf("服务重启时重置 tun.state 失败（%s），保留事务日志待下次启动重试: %v", stage, cause)
+		rep.Steps = append(rep.Steps, tunStep{Name: "恢复:启动前重置 tun.state", OK: false, Detail: rep.Error})
+		// 保留（或重写）事务日志：它现在是唯一的恢复依据。
+		if err := st.saveTx(rep); err != nil {
+			log.Printf("重写 TUN 事务日志失败（原日志仍在）: %v", err)
+		}
+		st.saveTxLast(rep)
+		log.Printf("TUN 恢复未完成（%s）: %v", stage, cause)
 	}
-	rep.Phase = txPhaseRolledBack
-	rep.Result = "rolled_back"
-	rep.Error = "服务重启时发现未完成事务，已按失败回滚（内核启动前已重置 tun.state）"
-	rep.Steps = append(rep.Steps, tunStep{Name: "恢复:启动前重置 tun.state", OK: true, Detail: rep.Error})
-	_ = os.Remove(st.tunTxPath())
+
+	if err := st.writeAtomic(tunStatePath, []byte("{\"enable\":false}\n")); err != nil {
+		markTunRecoveryFailed("写入", err)
+		return
+	}
+	if err := verifyTunDisabled(tunStatePath); err != nil {
+		markTunRecoveryFailed("回读校验", err)
+		return
+	}
+
+	rep.Phase, rep.Result = txPhaseRolledBack, "rolled_back"
+	rep.Error = "服务重启时发现未完成事务，已按失败回滚（内核启动前已重置并校验 tun.state）"
+	rep.Steps = append(rep.Steps, tunStep{Name: "恢复:启动前重置 tun.state", OK: true, Detail: "回读确认 enable=false"})
+	if err := removeFile(st.tunTxPath()); err != nil && !os.IsNotExist(err) {
+		// 状态已经安全，但日志没清掉：标记成陈旧，下次启动会再收尾一次（幂等）。
+		rep.Result = "rolled_back_journal_stale"
+		rep.Error += "；事务日志清理失败: " + err.Error()
+		log.Printf("TUN 恢复成功但事务日志清理失败（下次启动重试）: %v", err)
+	}
 	st.saveTxLast(rep)
+}
+
+// verifyTunDisabled 回读 tun.state 并确认它确实是 enable=false。
+//
+// 只检查"写入函数没报错"是不够的：Windows 上写成功而内容被并发改回、
+// 或写到一半被打断，都表现为"没有错误但状态是错的"。
+func verifyTunDisabled(path string) error {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var ts struct {
+		Enable *bool `json:"enable"`
+	}
+	if err := json.Unmarshal(b, &ts); err != nil {
+		return fmt.Errorf("tun.state 不是合法 JSON: %w", err)
+	}
+	if ts.Enable == nil {
+		return fmt.Errorf("tun.state 缺少 enable 字段")
+	}
+	if *ts.Enable {
+		return fmt.Errorf("tun.state 仍是 enable=true")
+	}
+	return nil
 }
 
 // tunLastReport 给 IPC 用。

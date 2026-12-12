@@ -205,6 +205,14 @@ type handler struct {
 	mode string
 	// stopSelf 由 main 按启动方式注入；nil 表示当前环境不支持自停。
 	stopSelf func()
+
+	// appliedProxy 是本服务最后一次写入系统的代理地址。
+	// 退出/崩溃恢复时只认它：如果用户中途自己改过代理，不能拿旧快照覆盖人家。
+	appliedProxy string
+	// recoverBlocked/recoverReason 表示启动时配置恢复受阻（没有可信回退配置）。
+	// 这种启动不能当正常启动处理：不设置系统代理，并通过 /status 暴露给 GUI。
+	recoverBlocked bool
+	recoverReason  string
 }
 
 func (h *handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<- svc.Status) (bool, uint32) {
@@ -255,7 +263,10 @@ func (h *handler) start() error {
 	recoverTunTransaction()
 
 	// 0.06 配置事务同理：已替换但未验证的配置不能拿来启动内核。
-	recoverConfigTransaction()
+	//      恢复受阻（没有可信回退配置）时保留事务日志，本进程不设置系统代理，
+	//      并通过 /status 报出去——不能把"配置可能坏着"伪装成正常启动。
+	blocked, reason := recoverConfigTransaction()
+	h.recoverBlocked, h.recoverReason = blocked, reason
 
 	// 0.1 先起 IPC 再起内核：GUI 不用等内核就绪就能连上，启动期也能看到进度和错误。
 	//    反过来说，内核起不来时服务会 return err，但 IPC 已经在了——GUI 至少能报"内核不可达"。
@@ -298,9 +309,17 @@ func (h *handler) start() error {
 		port = opt.mixed
 	}
 
+	if h.recoverBlocked {
+		// 内核可能仍然能用（也可能不能用），但此时把系统代理指过去等于赌一把：
+		// 一旦配置是坏的，用户会直接失去上网能力。保持直连，把问题交给 GUI 提示。
+		log.Printf("配置恢复受阻，跳过系统代理设置（原因: %s）", h.recoverReason)
+		return nil
+	}
+
 	if err := sysproxy.Apply(fmt.Sprintf("127.0.0.1:%d", port)); err != nil {
 		return fmt.Errorf("设置系统代理失败: %w", err)
 	}
+	h.appliedProxy = fmt.Sprintf("127.0.0.1:%d", port)
 	log.Printf("系统代理已指向 127.0.0.1:%d，内核 pid=%d", port, h.cmd.Process.Pid)
 
 	// 5. IPC 已在步骤 0 起好了，这里什么都不用做
@@ -469,15 +488,31 @@ func (h *handler) shutdown() {
 }
 
 func (h *handler) restoreProxy() {
-	h.mu.Lock()
-	st, ok := h.orig, h.hasOrig
-	h.mu.Unlock()
-	if !ok {
-		return
-	}
-	if err := sysproxy.Restore(st); err != nil {
+	if err := h.restoreProxyGuarded(); err != nil {
 		log.Printf("还原系统代理失败: %v", err)
 	}
+}
+
+// restoreProxyGuarded 是"带用户改动保护"的还原逻辑，供退出与 IPC 共用。
+func (h *handler) restoreProxyGuarded() error {
+	h.mu.Lock()
+	st, ok, applied := h.orig, h.hasOrig, h.appliedProxy
+	h.mu.Unlock()
+	if !ok {
+		return nil
+	}
+	// 只还原"我们改过、且现在还是我们写的那份"代理设置。
+	// 如果运行期间用户/其它软件自己改了代理（或者本来就把我们覆盖掉了），
+	// 拿启动前的旧快照盖回去就是破坏用户当前配置——宁可不还原，也要保住用户的选择。
+	if applied != "" {
+		if cur, err := sysproxy.Snapshot(); err == nil {
+			if !sysproxy.IsOurs(cur, applied) && !sysproxy.IsOurs(cur, proxyAddr()) && cur != st {
+				log.Printf("系统代理已被其它程序修改（enable=%d server=%q），保留当前设置，不覆盖", cur.ProxyEnable, cur.ProxyServer)
+				return nil
+			}
+		}
+	}
+	return sysproxy.Restore(st)
 }
 
 func (h *handler) waitConsole() {

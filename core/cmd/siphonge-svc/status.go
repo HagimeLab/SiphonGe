@@ -42,6 +42,12 @@ type ipcStatus struct {
 		Dir      string               `json:"dir"`
 		SysProxy sysproxySnapshotInfo `json:"sysproxy_snapshot"`
 	} `json:"state"`
+	// Recovery 说明本次启动是否处于"配置恢复受阻"状态。
+	// blocked=true 时本服务不会设置系统代理，GUI 必须明确提示而不是显示"运行中"。
+	Recovery struct {
+		Blocked bool   `json:"blocked"`
+		Reason  string `json:"reason,omitempty"`
+	} `json:"recovery"`
 }
 
 func (h *handler) status() ipcStatus {
@@ -49,7 +55,9 @@ func (h *handler) status() ipcStatus {
 
 	h.mu.Lock()
 	cmd, stopped, since, mode := h.cmd, h.stopped, h.startedAt, h.mode
+	blocked, reason := h.recoverBlocked, h.recoverReason
 	h.mu.Unlock()
+	st.Recovery.Blocked, st.Recovery.Reason = blocked, reason
 
 	st.Service.Running = !stopped
 	st.Service.PID = os.Getpid()
@@ -83,8 +91,10 @@ func (h *handler) status() ipcStatus {
 		}
 	}
 
-	st.State.Dir = store.dir
-	st.State.SysProxy = store.sysproxySnapshotInfo()
+	if store != nil {
+		st.State.Dir = store.dir
+		st.State.SysProxy = store.sysproxySnapshotInfo()
+	}
 	return st
 }
 
@@ -99,20 +109,15 @@ func (h *handler) applyProxy() error {
 	if err := sysproxy.Apply(proxyAddrOf(port)); err != nil {
 		return err
 	}
+	h.mu.Lock()
+	h.appliedProxy = proxyAddrOf(port)
+	h.mu.Unlock()
 	log.Printf("系统代理已指向 %s（IPC 请求）", proxyAddrOf(port))
 	return nil
 }
 
-// restoreProxyErr 是 restoreProxy 的带错版本，供 IPC 返回失败原因。
-func (h *handler) restoreProxyErr() error {
-	h.mu.Lock()
-	st, ok := h.orig, h.hasOrig
-	h.mu.Unlock()
-	if !ok {
-		return nil
-	}
-	return sysproxy.Restore(st)
-}
+// restoreProxyErr 是 restoreProxyGuarded 的带错版本，供 IPC 返回失败原因。
+func (h *handler) restoreProxyErr() error { return h.restoreProxyGuarded() }
 
 // restartCore 手动重启内核子进程（崩溃自愈之外的手工干预）。
 // 老的 watch 协程会因为"cmd 已经被换掉"而安静退出，不会诱发双重启动。
