@@ -670,8 +670,8 @@ func installService(exe string) error {
 		DisplayName: "SiphonGe Proxy Core",
 		Description: "SiphonGe 代理内核守护进程：崩溃自愈、关机/停服自动还原系统代理",
 		// 产品默认 delayed-auto：开机由 SCM 拉起（不依赖用户登录 GUI），但延后到
-		// 网络栈就绪之后；开机早期"没有活动控制台会话"的代理快照保护已在
-		// snapshotUserProxy 里覆盖，并用真实重启验证过。
+		// 网络栈就绪之后；开机早期"没有活动控制台会话"的代理快照保护已有
+		// snapshotUnavailable 故障注入验证，当前版本的真实重启回归仍待完成。
 		// mgr.CreateService 对 DelayedAutoStart 会走 ChangeServiceConfig2
 		// (SERVICE_CONFIG_DELAYED_AUTO_START_INFO)，不是拿普通 Automatic 冒充。
 		StartType:        mgr.StartAutomatic,
@@ -681,8 +681,20 @@ func installService(exe string) error {
 		return err
 	}
 	defer s.Close()
-	// 失败自动重启（1 分钟内 3 次）
-	_ = s.SetRecoveryActions(recoveryActions(), recoveryResetPeriod)
+	// 失败自动重启（1 分钟内 3 次 restart）。写失败或回读不一致都视为安装失败：
+	// 恢复动作是崩溃自愈的唯一保障，不能"打印安装成功、实际没有"。
+	// 此时服务刚创建、还没有任何人依赖它，直接删掉比留一个半配置的服务更干净。
+	deleteNew := func() error {
+		if derr := s.Delete(); derr != nil {
+			return derr
+		}
+		// Delete 只是标记删除，句柄关闭前服务可能仍以 STOPPED 状态存在。
+		s.Close()
+		return nil
+	}
+	if err := applyAndVerifyRecovery(s, func() (recoveryState, error) { return queryRecovery(s) }, deleteNew); err != nil {
+		return fmt.Errorf("安装失败：%w", err)
+	}
 	return nil
 }
 

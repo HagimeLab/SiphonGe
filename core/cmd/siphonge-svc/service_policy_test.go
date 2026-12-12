@@ -3,13 +3,17 @@
 package main
 
 import (
+	"encoding/json"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"os"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/HagimeLab/SiphonGe/internal/sysproxy"
+	"golang.org/x/sys/windows/svc/mgr"
 )
 
 // TestInstallServiceDelayedAutoStartGuard 是"防回退"闸门：
@@ -157,6 +161,206 @@ func TestRecoveryMatches(t *testing.T) {
 		if recoveryMatches(b, want) {
 			t.Errorf("第 %d 组异常恢复动作被误判为一致", i+1)
 		}
+	}
+}
+
+// fakeRecovery 让"SCM 拒写/回读失败/回读不一致"三种最危险的安装失败
+// 能在普通单测里被真实触发，而不需要一台真的会拒绝写恢复动作的机器。
+type fakeRecovery struct {
+	setErr   error
+	setCalls int
+}
+
+func (f *fakeRecovery) SetRecoveryActions(_ []mgr.RecoveryAction, _ uint32) error {
+	f.setCalls++
+	return f.setErr
+}
+
+func goodRecovery() recoveryState {
+	return recoveryState{ResetPeriodSeconds: 60, Actions: []recoveryAction{
+		{Type: 1, DelayMS: 3000}, {Type: 1, DelayMS: 5000}, {Type: 1, DelayMS: 10000},
+	}}
+}
+
+// TestInstallRecoveryFailureBlocksSuccess 是 P1-1 的闸门：
+// 恢复动作写不进去、读不回来、读回来不一致，三种情况都必须返回错误，
+// 且都要走"删除刚创建的服务"的清理路径——安装不能报成功。
+func TestInstallRecoveryFailureBlocksSuccess(t *testing.T) {
+	cases := []struct {
+		name    string
+		setErr  error
+		readErr error
+		read    *recoveryState
+		wantSub string
+	}{
+		{name: "写入失败", setErr: syscall.ERROR_ACCESS_DENIED, wantSub: "写入失败恢复动作失败"},
+		{name: "回读失败", readErr: syscall.ERROR_ACCESS_DENIED, wantSub: "回读失败恢复动作失败"},
+		{name: "回读不一致", read: &recoveryState{ResetPeriodSeconds: 0, Actions: []recoveryAction{{Type: 1, DelayMS: 3000}}}, wantSub: "回读不一致"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := &fakeRecovery{setErr: c.setErr}
+			cleaned := 0
+			err := applyAndVerifyRecovery(f, func() (recoveryState, error) {
+				if c.readErr != nil {
+					return recoveryState{}, c.readErr
+				}
+				if c.read != nil {
+					return *c.read, nil
+				}
+				return goodRecovery(), nil
+			}, func() error { cleaned++; return nil })
+			if err == nil || !strings.Contains(err.Error(), c.wantSub) {
+				t.Fatalf("期望包含 %q 的失败，实际 %v", c.wantSub, err)
+			}
+			if cleaned != 1 {
+				t.Fatalf("失败后必须清理刚创建的服务，实际清理 %d 次", cleaned)
+			}
+			if !strings.Contains(err.Error(), "已删除") {
+				t.Errorf("清理成功时错误里要说明系统已回滚，实际 %v", err)
+			}
+		})
+	}
+}
+
+// TestInstallRecoveryCleanupFailureReported 删除也失败时，错误必须暴露"半安装"，
+// 不能只报一个笼统失败让用户以为环境干净。
+func TestInstallRecoveryCleanupFailureReported(t *testing.T) {
+	f := &fakeRecovery{setErr: syscall.ERROR_ACCESS_DENIED}
+	err := applyAndVerifyRecovery(f, func() (recoveryState, error) { return goodRecovery(), nil },
+		func() error { return syscall.ERROR_ACCESS_DENIED })
+	if err == nil || !strings.Contains(err.Error(), "半安装状态") {
+		t.Fatalf("清理失败必须报告半安装状态与人工处理指引，实际 %v", err)
+	}
+	if !strings.Contains(err.Error(), "sc delete") {
+		t.Errorf("应给出具体人工处理命令，实际 %v", err)
+	}
+}
+
+// TestInstallRecoverySuccessPath 正常路径：写一次、回读通过、不触发清理。
+func TestInstallRecoverySuccessPath(t *testing.T) {
+	f := &fakeRecovery{}
+	cleaned := 0
+	err := applyAndVerifyRecovery(f, func() (recoveryState, error) { return goodRecovery(), nil },
+		func() error { cleaned++; return nil })
+	if err != nil {
+		t.Fatalf("标准恢复动作不应失败: %v", err)
+	}
+	if f.setCalls != 1 || cleaned != 0 {
+		t.Errorf("写 %d 次、清理 %d 次，期望 1/0", f.setCalls, cleaned)
+	}
+}
+
+// TestInstallServiceAppliesVerifiedRecoveryGuard 解析 main.go，钉住安装路径
+// 不再出现"忽略 SetRecoveryActions 错误"的写法。
+func TestInstallServiceAppliesVerifiedRecoveryGuard(t *testing.T) {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "main.go", nil, 0)
+	if err != nil {
+		t.Fatalf("解析 main.go 失败: %v", err)
+	}
+	var fn *ast.FuncDecl
+	for _, d := range f.Decls {
+		if fd, ok := d.(*ast.FuncDecl); ok && fd.Name.Name == "installService" {
+			fn = fd
+		}
+	}
+	if fn == nil || fn.Body == nil {
+		t.Fatal("main.go 里找不到 installService()")
+	}
+	hasVerify := false
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		if id, ok := n.(*ast.Ident); ok && id.Name == "applyAndVerifyRecovery" {
+			hasVerify = true
+		}
+		return true
+	})
+	if !hasVerify {
+		t.Error("installService 必须调用 applyAndVerifyRecovery 回读验证恢复动作")
+	}
+	bad := false
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		as, ok := n.(*ast.AssignStmt)
+		if !ok || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
+			return true
+		}
+		if id, ok := as.Lhs[0].(*ast.Ident); !ok || id.Name != "_" {
+			return true
+		}
+		if call, ok := as.Rhs[0].(*ast.CallExpr); ok {
+			if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "SetRecoveryActions" {
+				bad = true
+				t.Errorf("%s 仍忽略 SetRecoveryActions 的错误", fset.Position(as.Pos()))
+			}
+		}
+		return true
+	})
+	if bad {
+		t.FailNow()
+	}
+}
+
+// TestRecordServiceHistoryKeepsFullOriginalConfig 历史必须能还原"原来是什么"。
+func TestRecordServiceHistoryKeepsFullOriginalConfig(t *testing.T) {
+	store := newStateStore(t.TempDir())
+	rec := serviceHistoryRecord{
+		At: "2026-12-12T16:00:00+08:00", Action: "repair", Policy: "delayed-auto",
+		OldStart: "DEMAND_START", OldDelayedAuto: false,
+		OldBinaryPath: `"C:\Program Files\SiphonGe\siphonge-svc.exe" -run -state-dir C:\ProgramData\SiphonGe\state -ipc C:\ProgramData\SiphonGe\control.sock`,
+		NewStart:      "AUTO_START (DELAYED)", Result: "ok",
+	}
+	if err := recordServiceHistory(store, rec); err != nil {
+		t.Fatalf("首次写入应成功: %v", err)
+	}
+	if err := recordServiceHistory(store, rec); err != nil {
+		t.Fatalf("追加写入应成功: %v", err)
+	}
+	b, err := os.ReadFile(store.serviceHistoryPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var list []serviceHistoryRecord
+	if err := json.Unmarshal(b, &list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 2 {
+		t.Fatalf("期望 2 条历史，实际 %d", len(list))
+	}
+	if list[0].OldBinaryPath != rec.OldBinaryPath || list[0].OldStart != "DEMAND_START" {
+		t.Errorf("历史未保存完整原始配置: %+v", list[0])
+	}
+}
+
+// TestRecordServiceHistoryRefusesToOverwriteCorruptFile 是 P1-2 的闸门：
+// 历史存在但内容坏了，绝不能被"重开一份空历史"覆盖掉。
+func TestRecordServiceHistoryRefusesToOverwriteCorruptFile(t *testing.T) {
+	dir := t.TempDir()
+	store := newStateStore(dir)
+	corrupt := []byte(`[{"at":"2026-01-01T00:00:00Z","old_start_type":"DEMAND_START"`)
+	if err := os.WriteFile(store.serviceHistoryPath(), corrupt, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err := recordServiceHistory(store, serviceHistoryRecord{At: "x", Action: "repair"})
+	if err == nil || !strings.Contains(err.Error(), "JSON 无效") {
+		t.Fatalf("损坏历史必须拒绝写入，实际 %v", err)
+	}
+	after, _ := os.ReadFile(store.serviceHistoryPath())
+	if string(after) != string(corrupt) {
+		t.Error("拒绝写入时不得改动原文件")
+	}
+}
+
+// TestRecordServiceHistoryReadErrorRefuses 读取失败（此处用目录占位制造 EISDIR）
+// 同样必须中止，不能当成"没有历史"。
+func TestRecordServiceHistoryReadErrorRefuses(t *testing.T) {
+	dir := t.TempDir()
+	store := newStateStore(dir)
+	if err := os.Mkdir(store.serviceHistoryPath(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	err := recordServiceHistory(store, serviceHistoryRecord{At: "x"})
+	if err == nil || !strings.Contains(err.Error(), "拒绝覆盖") {
+		t.Fatalf("历史读取失败必须拒绝迁移，实际 %v", err)
 	}
 }
 

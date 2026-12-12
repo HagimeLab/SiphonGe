@@ -77,13 +77,17 @@ func describeStart(startType uint32, delayed bool) string {
 // 记不下原值就不动手：一旦 SCM 配置被改坏，用户至少能从这份文件里看到
 // 原来是什么、什么时候被谁改的。
 type serviceHistoryRecord struct {
-	At       string `json:"at"`
-	Action   string `json:"action"`
-	Policy   string `json:"target_policy"`
-	OldStart string `json:"old_start_type"`
-	NewStart string `json:"new_start_type,omitempty"`
-	Result   string `json:"result"`
-	Error    string `json:"error,omitempty"`
+	At             string `json:"at"`
+	Action         string `json:"action"`
+	Policy         string `json:"target_policy"`
+	OldStart       string `json:"old_start_type"`
+	OldDelayedAuto bool   `json:"old_delayed_auto_start"`
+	OldBinaryPath  string `json:"old_binary_path_name"`
+	NewStart       string `json:"new_start_type,omitempty"`
+	NewDelayedAuto *bool  `json:"new_delayed_auto_start,omitempty"`
+	NewBinaryPath  string `json:"new_binary_path_name,omitempty"`
+	Result         string `json:"result"`
+	Error          string `json:"error,omitempty"`
 }
 
 // recoveryState 是"回读出来的失败恢复配置"，用于证明 SetRecoveryActions 真的生效。
@@ -146,12 +150,55 @@ func recoveryMatches(got recoveryState, want []mgr.RecoveryAction) bool {
 	return true
 }
 
+// applyAndVerifyRecovery 写恢复动作并回读确认；失败时按调用方给的清理动作收拾现场。
+//
+// 抽出来是为了让"写入失败/回读失败/回读不一致"这三种情况能在没有管理员权限的
+// 单测里被真实覆盖：安装时最怕的就是 SCM 拒写恢复动作却照样打印"安装成功"。
+func applyAndVerifyRecovery(s setRecovery, read func() (recoveryState, error), onFail func() error) error {
+	want := recoveryActions()
+	if err := s.SetRecoveryActions(want, recoveryResetPeriod); err != nil {
+		msg := fmt.Sprintf("写入失败恢复动作失败: %v", err)
+		return appendCleanupResult(fmt.Errorf("%s", msg), onFail)
+	}
+	got, err := read()
+	if err != nil {
+		return appendCleanupResult(fmt.Errorf("回读失败恢复动作失败: %w", err), onFail)
+	}
+	if !recoveryMatches(got, want) {
+		return appendCleanupResult(fmt.Errorf(
+			"失败恢复动作回读不一致：期望 3 条 restart（3s/5s/10s）/重置 %ds，实际 %d 条/重置 %ds",
+			recoveryResetPeriod, len(got.Actions), got.ResetPeriodSeconds), onFail)
+	}
+	return nil
+}
+
+// appendCleanupResult 把"失败后清理现场"的结果拼进错误里：
+// 清理成功说清已回滚，清理失败必须明确告诉用户服务可能处于半装状态。
+func appendCleanupResult(base error, onFail func() error) error {
+	if onFail == nil {
+		return base
+	}
+	if err := onFail(); err != nil {
+		return fmt.Errorf("%w；且清理刚创建的服务失败（可能处于半安装状态，需要人工 sc delete %s）：%v",
+			base, serviceName, err)
+	}
+	return fmt.Errorf("%w；已删除刚创建的服务，系统未被改变", base)
+}
+
+// setRecovery 是 applyAndVerifyRecovery 的最小依赖，便于单测注入写入失败。
+type setRecovery interface {
+	SetRecoveryActions(actions []mgr.RecoveryAction, resetPeriod uint32) error
+}
+
 func (s *stateStore) serviceHistoryPath() string {
 	return filepath.Join(s.dir, "service-history.json")
 }
 
-// recordServiceHistory 追加一条记录（文件是 JSON 数组，读坏了就重开一份，
-// 不因为历史残缺而阻塞修复——但本次记录写不进去必须让调用方失败）。
+// recordServiceHistory 追加一条记录。
+//
+// 读取语义是严格的：文件不存在才允许从空历史开始；文件存在但读不出来，
+// 或者内容不是合法 JSON，一律报错让调用方中止——绝不"读坏了就重开一份"，
+// 那等于用一次失败把之前所有变更记录抹掉。
 func recordServiceHistory(s *stateStore, rec serviceHistoryRecord) error {
 	if s == nil {
 		return fmt.Errorf("状态目录未初始化")
@@ -160,15 +207,23 @@ func recordServiceHistory(s *stateStore, rec serviceHistoryRecord) error {
 		return err
 	}
 	var list []serviceHistoryRecord
-	if b, err := os.ReadFile(s.serviceHistoryPath()); err == nil {
-		_ = json.Unmarshal(b, &list)
+	b, err := os.ReadFile(s.serviceHistoryPath())
+	switch {
+	case err == nil:
+		if jsonErr := json.Unmarshal(b, &list); jsonErr != nil {
+			return fmt.Errorf("服务历史存在但 JSON 无效（%s），拒绝覆盖：%w", s.serviceHistoryPath(), jsonErr)
+		}
+	case os.IsNotExist(err):
+		// 第一次修复：空历史即可
+	default:
+		return fmt.Errorf("读取服务历史失败（%s），拒绝覆盖：%w", s.serviceHistoryPath(), err)
 	}
 	list = append(list, rec)
-	b, err := json.MarshalIndent(list, "", "  ")
+	out, err := json.MarshalIndent(list, "", "  ")
 	if err != nil {
 		return err
 	}
-	return s.writeAtomic(s.serviceHistoryPath(), b)
+	return s.writeAtomic(s.serviceHistoryPath(), out)
 }
 
 // repairService 是唯一允许改动"已存在服务"启动策略的路径。
@@ -212,10 +267,12 @@ func repairService(policy string) error {
 		serviceName, oldDesc, targetDesc, len(oldRec.Actions), oldRec.ResetPeriodSeconds)
 
 	rec := serviceHistoryRecord{
-		At:       time.Now().Format(time.RFC3339),
-		Action:   "repair",
-		Policy:   policy,
-		OldStart: oldDesc,
+		At:             time.Now().Format(time.RFC3339),
+		Action:         "repair",
+		Policy:         policy,
+		OldStart:       oldDesc,
+		OldDelayedAuto: old.DelayedAutoStart,
+		OldBinaryPath:  old.BinaryPathName,
 	}
 	if err := recordServiceHistory(store, rec); err != nil {
 		// 记不下账就不改：宁可不动，也不留下"改过但说不清原来是什么"的状态。
@@ -245,6 +302,9 @@ func repairService(policy string) error {
 			return fmt.Errorf("启动策略回读不一致：期望 %s，实际 %s", targetDesc, gotDesc)
 		}
 		rec.NewStart = describeStart(got.StartType, got.DelayedAutoStart)
+		nd := got.DelayedAutoStart
+		rec.NewDelayedAuto = &nd
+		rec.NewBinaryPath = got.BinaryPathName
 	} else {
 		rec.NewStart = oldDesc
 	}
