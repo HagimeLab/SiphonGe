@@ -426,15 +426,21 @@ type commitOutcome struct {
 
 // persistCommit 按固定顺序落盘提交产物：
 //
-//	写 last-good → 回读校验 sha256 → 写 active.json → 持久化 COMMITTED → 清日志
+//	标记 COMMITTED → 写 last-good → 回读校验 sha256 → 写 active.json
+//	→ 持久化 COMMITTED journal → 清日志
 //
-// 顺序不能改：last-good 是下次启动的唯一可信来源，它没写成就清日志，
+// COMMITTED 必须**先写进 journal 再清日志**，否则下次启动看到的是一份 VERIFYING 的
+// 残留日志，会把一份已经验证通过、正在正常运行的配置当成"未完成事务"回退掉。
+// 顺序同样不能反：last-good 是下次启动的唯一可信来源，它没写成就清日志，
 // 等于把"未完成的变更"抹掉，下次启动只能盲目相信一份没验证过的配置。
 func persistCommit(st *stateStore, rep *configTxReport, activePath string, newBytes []byte) commitOutcome {
 	var out commitOutcome
 	step := func(name string, started time.Time, ok bool, detail string) {
 		out.Steps = append(out.Steps, tunStep{Name: name, OK: ok, Detail: detail, Ms: time.Since(started).Milliseconds()})
 	}
+
+	// 进入提交阶段：内存里的状态先改成 COMMITTED，第 4 步才会把它落进 journal。
+	rep.Phase, rep.Result = cfgPhaseCommitted, "committed"
 
 	t := time.Now()
 	if err := st.writeAtomic(st.configLastGood(), newBytes); err != nil {

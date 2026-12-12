@@ -97,8 +97,24 @@ tun:
 	}
 }
 
-// nameserver 指向自己监听的地址 = 解析回环，必须 ERROR。
+// nameserver 指向自己监听的地址（主机 + 端口都一致）= 解析回环，必须 ERROR。
 func TestDiagnoseSelfReference(t *testing.T) {
+	cfg := `dns:
+  enable: true
+  listen: 127.0.0.1:1053
+  default-nameserver: [223.5.5.5]
+  nameserver: ["127.0.0.1:1053"]
+tun:
+  enable: false
+`
+	d := diagnoseConfig([]byte(cfg), "test.yaml")
+	if d.Level != "error" {
+		t.Fatalf("自指应判 ERROR: %+v", d.Findings)
+	}
+}
+
+// 同一主机、不同端口不是自指：listen 1053，nameserver :53 是另一个服务。
+func TestDiagnoseSelfReferenceDifferentPort(t *testing.T) {
 	cfg := `dns:
   enable: true
   listen: 127.0.0.1:1053
@@ -108,8 +124,115 @@ tun:
   enable: false
 `
 	d := diagnoseConfig([]byte(cfg), "test.yaml")
+	for _, f := range d.Findings {
+		if f.Code == "dns_self_reference" {
+			t.Fatalf("不同端口不应判自指: %+v", f)
+		}
+	}
+}
+
+// 通配监听 + 回环地址 + 同端口：等价于自指。
+func TestDiagnoseSelfReferenceWildcardLoopback(t *testing.T) {
+	cfg := `dns:
+  enable: true
+  listen: 0.0.0.0:1053
+  default-nameserver: [223.5.5.5]
+  nameserver: ["127.0.0.1:1053"]
+tun:
+  enable: false
+`
+	d := diagnoseConfig([]byte(cfg), "test.yaml")
 	if d.Level != "error" {
-		t.Fatalf("自指应判 ERROR: %+v", d.Findings)
+		t.Fatalf("通配监听下的同端口回环应判 ERROR: %+v", d.Findings)
+	}
+}
+
+// 两个引导字段必须各自归因：只改 proxy-server-nameserver 的 Finding 不能标成 default。
+func TestDiagnoseBootstrapFieldAttribution(t *testing.T) {
+	cfg := `dns:
+  enable: true
+  default-nameserver: [223.5.5.5]
+  proxy-server-nameserver: [10.10.1.246]
+  nameserver: [https://223.5.5.5/dns-query]
+tun:
+  enable: true
+  dns-hijack: [any:53]
+`
+	d := diagnoseConfig([]byte(cfg), "test.yaml")
+	if d.Level != "error" {
+		t.Fatalf("proxy-server 内网引导 + 劫持应判 ERROR: %+v", d.Findings)
+	}
+	for _, f := range d.Findings {
+		if f.Code == "dns_bootstrap_hijack_loop" && f.AffectedField != "dns.proxy-server-nameserver" {
+			t.Fatalf("Finding 归因错误，应为 dns.proxy-server-nameserver，实际 %q", f.AffectedField)
+		}
+	}
+}
+
+// 企业内网 DNS：TUN 开但只劫持内网网段，不构成自噬 → WARNING，不误判 ERROR。
+func TestDiagnosePrivateBootstrapTunWithoutHijackIsWarning(t *testing.T) {
+	cfg := `dns:
+  enable: true
+  default-nameserver: [10.10.1.246]
+  nameserver: [10.10.1.246]
+tun:
+  enable: true
+  dns-hijack: ["10.10.0.0/16:53"]
+`
+	d := diagnoseConfig([]byte(cfg), "test.yaml")
+	if d.Level != "warning" {
+		t.Fatalf("应判 WARNING 而非 ERROR: %+v", d.Findings)
+	}
+}
+
+// direct-nameserver 的内网地址在 TUN + any:53 下是"可能不可达"，WARNING 且字段归因正确。
+func TestDiagnoseDirectNameserverRisk(t *testing.T) {
+	cfg := `dns:
+  enable: true
+  default-nameserver: [223.5.5.5]
+  nameserver: [https://223.5.5.5/dns-query]
+  direct-nameserver: [10.10.1.246]
+tun:
+  enable: true
+  dns-hijack: [any:53]
+`
+	d := diagnoseConfig([]byte(cfg), "test.yaml")
+	if d.Level != "warning" {
+		t.Fatalf("direct 内网地址应判 WARNING: %+v", d.Findings)
+	}
+	found := false
+	for _, f := range d.Findings {
+		if f.Code == "dns_direct_private_under_tun" {
+			found = true
+			if f.AffectedField != "dns.direct-nameserver" || f.AffectedValue != "10.10.1.246" {
+				t.Fatalf("direct Finding 归因错误: %+v", f)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("缺少 dns_direct_private_under_tun: %+v", d.Findings)
+	}
+}
+
+// direct-nameserver 用域名但没有 IP 引导 → 依赖链不闭合。
+func TestDiagnoseDirectHostnameWithoutBootstrap(t *testing.T) {
+	cfg := `dns:
+  enable: true
+  default-nameserver: [dns.google]
+  nameserver: [https://dns.google/dns-query]
+  direct-nameserver: [tls://dot.example.com]
+tun:
+  enable: true
+`
+	d := diagnoseConfig([]byte(cfg), "test.yaml")
+	found := false
+	for _, f := range d.Findings {
+		if f.Code == "dns_direct_hostname_without_bootstrap" && f.AffectedField == "dns.direct-nameserver" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("缺少 direct 域名引导告警: %+v", d.Findings)
 	}
 }
 

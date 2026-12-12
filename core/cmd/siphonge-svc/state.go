@@ -96,10 +96,13 @@ func (s *stateStore) ensure() error {
 	return nil
 }
 
-// tightenACL 把目录权限收敛成 SYSTEM/Administrators 全权 + Users 只读。
+// tightenACL 把目录权限收敛成 SYSTEM/Administrators 全权 + Users 只读，
+// 并让**已有子项重新继承**这套权限。
 //
-// 之所以连子项一起收紧（(OI)(CI)）：状态目录里的每一个文件都是"能不能安全还原网络"
-// 的依据，只有目录本身安全而文件继承旧权限没有意义。
+// 这里踩过一个坑，必须记住：不能对文件用 `icacls /T /grant:r "...(OI)(CI)F"`。
+// (OI)(CI) 是"仅继承"标志，落到文件上会生成一条不对该文件生效的 ACE；
+// 再叠加 /inheritance:r，文件就变成"空 DACL"——谁都读不了，包括 Users。
+// 正确做法分两步：目录上设可继承 ACL，然后对子项 /reset 让它们继承下来。
 func tightenACL(dir string) error {
 	out, err := exec.Command("icacls", dir,
 		"/inheritance:r",
@@ -110,14 +113,22 @@ func tightenACL(dir string) error {
 	if err != nil {
 		return fmt.Errorf("%v %s", err, strings.TrimSpace(string(out)))
 	}
+	// 已有子项（旧备份、last-good、active.json）统一重置为继承目录 ACL。
+	// 目录为空时 `dir\*` 匹配不到东西，icacls 返回非零，忽略即可。
+	out, err = exec.Command("icacls", filepath.Join(dir, "*"), "/reset", "/T", "/C").CombinedOutput()
+	if err != nil && !strings.Contains(strings.ToLower(string(out)), "processed 0") {
+		return fmt.Errorf("子项权限重置失败: %v %s", err, strings.TrimSpace(string(out)))
+	}
 	return nil
 }
 
 // ensureConfigDirs 建配置目录与备份目录，并按状态目录同等标准收紧权限。
 //
 // 配置目录里放的是订阅配置与历史备份——它们含节点凭证、订阅地址和密钥，
-// 保护级别不能低于还原快照。失败必须向上报错：配置事务调用方会在动手改网络
-// 之前拿到错误，而不是在一份"看起来初始化过了"的目录上继续。
+// 保护级别不能低于还原快照。config 与 backups 分别收紧：父目录 ACL 正确
+// 不代表子目录里的旧文件也正确。
+// 失败必须向上报错：配置事务调用方会在动手改网络之前拿到错误，
+// 而不是在一份"看起来初始化过了"的目录上继续。
 func (s *stateStore) ensureConfigDirs() error {
 	for _, d := range []string{s.configDir(), s.configBackups()} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
@@ -128,8 +139,20 @@ func (s *stateStore) ensureConfigDirs() error {
 		log.Printf("非管理员身份运行，跳过配置目录 ACL 收紧: %s", s.configDir())
 		return nil
 	}
-	if err := tightenACL(s.configDir()); err != nil {
-		return fmt.Errorf("收紧配置目录权限失败: %w", err)
+	for _, d := range []string{s.configDir(), s.configBackups()} {
+		if err := tightenACL(d); err != nil {
+			return fmt.Errorf("收紧目录权限失败（%s）: %w", d, err)
+		}
+	}
+	// last-good / active.json 由父目录继承即可；这里只做一次可读性自检，
+	// 免得再出现"ACL 收紧成空 DACL、连读都读不了"的静默故障。
+	for _, f := range []string{s.configLastGood(), s.configMetaPath()} {
+		if _, err := os.Stat(f); err != nil {
+			continue
+		}
+		if _, err := os.ReadFile(f); err != nil {
+			return fmt.Errorf("配置文件 ACL 收紧后不可读（%s）: %w", f, err)
+		}
 	}
 	return nil
 }

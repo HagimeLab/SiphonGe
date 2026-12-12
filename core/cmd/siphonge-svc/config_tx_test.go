@@ -253,6 +253,69 @@ func TestPersistCommitSuccess(t *testing.T) {
 	}
 }
 
+// 提交成功但日志清理失败：journal 里必须已经是 COMMITTED，
+// 否则下次启动会把一份验证通过、正在运行的配置当成未完成事务回退。
+func TestPersistCommitJournalIsCommitted(t *testing.T) {
+	st := newStateStore(t.TempDir())
+	_ = os.MkdirAll(st.configDir(), 0o755)
+	active := filepath.Join(t.TempDir(), "config.yaml")
+	newBytes := []byte("mixed-port: 17890\nproxies:\n  - {name: a, type: socks5}\n")
+	_ = os.WriteFile(active, newBytes, 0o644)
+	rep := &configTxReport{ID: "cfg-journal", Phase: cfgPhaseVerifying, SHA256: sha256Hex(newBytes)}
+	if err := st.saveCfgTx(rep); err != nil {
+		t.Fatal(err)
+	}
+
+	oldRemove := removeFile
+	removeFile = func(string) error { return os.ErrPermission }
+	out := persistCommit(st, rep, active, newBytes)
+	removeFile = oldRemove
+	if out.JournalStale == nil {
+		t.Fatalf("清理失败应报告 JournalStale: %+v", out)
+	}
+
+	persisted, err := st.loadCfgTx()
+	if err != nil || persisted == nil {
+		t.Fatalf("日志应保留且可读: %v", err)
+	}
+	if persisted.Phase != cfgPhaseCommitted || persisted.Result != "committed" {
+		t.Fatalf("journal 落盘阶段必须是 COMMITTED/committed，实际 %s/%s", persisted.Phase, persisted.Result)
+	}
+
+	// 重启后按 COMMITTED 只清理，不得回退。
+	blocked, _ := recoverConfigTransactionAt(st, active)
+	if blocked {
+		t.Fatal("COMMITTED 残留日志不应导致恢复受阻")
+	}
+	if b, _ := os.ReadFile(active); string(b) != string(newBytes) {
+		t.Fatal("已验证配置不得因残留日志被回退")
+	}
+}
+
+// 在 COMMITTED 落盘之前崩溃：日志仍是 VERIFYING，last-good 已等于新配置。
+// 恢复会重放 last-good（内容相同），属于安全幂等，但不能丢配置。
+func TestRecoverCrashBeforeCommittedJournal(t *testing.T) {
+	st := newStateStore(t.TempDir())
+	_ = os.MkdirAll(st.configDir(), 0o755)
+	active := filepath.Join(t.TempDir(), "config.yaml")
+	newBytes := []byte("mixed-port: 17890\nproxies:\n  - {name: a, type: socks5}\n")
+	_ = os.WriteFile(active, newBytes, 0o644)
+	_ = st.writeAtomic(st.configLastGood(), newBytes)
+	_ = st.saveCfgTx(&configTxReport{ID: "cfg-crash", Phase: cfgPhaseVerifying, SHA256: sha256Hex(newBytes)})
+
+	blocked, _ := recoverConfigTransactionAt(st, active)
+	if blocked {
+		t.Fatal("last-good 可用时不应受阻")
+	}
+	b, _ := os.ReadFile(active)
+	if sha256Hex(b) != sha256Hex(newBytes) {
+		t.Fatal("重放 last-good 后配置内容不应改变")
+	}
+	if _, err := os.Stat(st.configTxPath()); !os.IsNotExist(err) {
+		t.Fatalf("恢复完成的日志应被清理，err=%v", err)
+	}
+}
+
 func TestSelectionRestoreComplete(t *testing.T) {
 	ok := selectionRestore{Total: 3, Restored: 1, Unchanged: 2}
 	if !ok.complete() {
