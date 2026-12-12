@@ -1,0 +1,1110 @@
+#!/usr/bin/env python3
+"""SiphonGe 控制台宿主（零第三方依赖，托盘复用 .pylibs 里的 PyQt6）。
+
+做四件事：
+
+1. 把 app/webui/ 静态页在 127.0.0.1 上跑起来；
+2. 把 /api/* 反向代理到内核控制面，并在服务端注入 Bearer secret
+   （页面拿不到密钥，也不受 file:// 的 CORS 限制；流式接口原样透传）；
+3. 暴露 /host/*：读取配置/内核 PID，以及用 UAC 启停内核；
+4. 单实例 + 托盘：重复启动只会把已有窗口拉到前面。
+
+用法：
+
+    python app\\webui_host.py             # 托盘 + 打开控制台（Edge 应用窗口）
+    python app\\webui_host.py --browser   # 用默认浏览器打开
+    python app\\webui_host.py --no-tray   # 纯控制台模式（前台跑，Ctrl+C 退出）
+    python app\\webui_host.py --no-open   # 只起服务
+    python app\\webui_host.py --quit      # 让正在跑的实例退出
+
+需要内核二进制在 bin\\siphonge-core.exe，配置在 bin\\config.yaml。
+PyQt6 只从项目自带的 .pylibs 里取；取不到就自动降级成无托盘模式。
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import ctypes
+import errno
+import http.client
+import json
+import mimetypes
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+import webbrowser
+import winreg
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+BIN = ROOT / "bin"
+CONFIG = BIN / "config.yaml"
+CORE_EXE = BIN / "siphonge-core.exe"
+WEBUI = Path(__file__).resolve().parent / "webui"
+PYLIBS = ROOT / ".pylibs"
+
+UI_HEADER = "X-Siphon-UI"
+CREATE_NO_WINDOW = 0x08000000
+SW_SHOW_NORMAL = 1
+MUTEX_NAME = "Local\\SiphonGeConsole"
+ERROR_ALREADY_EXISTS = 183
+TUN_STATE = BIN / "tun.state"
+
+
+# ---------------- 配置读取（与 app/main.py 同口径，只认两行） ----------------
+
+def read_api(cfg: Path) -> tuple[str, int, str]:
+    host, port, secret = "127.0.0.1", 19190, ""
+    if not cfg.exists():
+        return host, port, secret
+    for line in cfg.read_text(encoding="utf-8", errors="replace").splitlines():
+        s = line.strip()
+        if s.startswith("external-controller:"):
+            value = s.split(":", 1)[1].strip().strip("'\"")
+            m = re.match(r"^(.*):(\d+)$", value)
+            if m:
+                host = m.group(1).strip() or "127.0.0.1"
+                port = int(m.group(2))
+            elif value.isdigit():
+                port = int(value)
+        elif s.startswith("secret:"):
+            secret = s.split(":", 1)[1].strip().strip("'\"")
+    return host, port, secret
+
+
+API_HOST, API_PORT, API_SECRET = read_api(CONFIG)
+if API_HOST in ("", "*", "0.0.0.0", "::"):
+    API_HOST = "127.0.0.1"   # 代理端永远打回环
+
+
+def tun_settings(cfg: Path = CONFIG) -> dict:
+    """从配置里取 tun 的 device/mtu/stack。界面写死 1500 而实际 1400 也是"不同步"。"""
+    out = {"device": "", "mtu": 0, "stack": ""}
+    try:
+        lines = cfg.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return out
+    inside = False
+    for line in lines:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip())
+        if indent == 0:
+            inside = line.strip() == "tun:"
+            continue
+        if not inside:
+            continue
+        s = line.strip()
+        for key in ("device", "mtu", "stack"):
+            if s.startswith(key + ":"):
+                value = s.split(":", 1)[1].strip().strip("'\"")
+                out[key] = int(value) if key == "mtu" and value.isdigit() else value
+    return out
+
+
+# ---------------- 内核进程 ----------------
+
+def core_pid() -> int:
+    try:
+        proc = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq siphonge-core.exe", "/FO", "CSV", "/NH"],
+            capture_output=True, timeout=5, creationflags=CREATE_NO_WINDOW,
+        )
+        # 中文 Windows 的 tasklist 输出是 GBK，不能按 UTF-8 解
+        text = (proc.stdout or b"").decode("gbk", errors="replace")
+    except Exception:
+        return 0
+    for line in text.splitlines():
+        parts = [p.strip().strip('"') for p in line.split('","')]
+        if len(parts) >= 2 and parts[0].lower() == "siphonge-core.exe":
+            try:
+                return int(parts[1])
+            except ValueError:
+                return 0
+    return 0
+
+
+class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+    _fields_ = [
+        ("cb", ctypes.c_uint32),
+        ("PageFaultCount", ctypes.c_uint32),
+        ("PeakWorkingSetSize", ctypes.c_size_t),
+        ("WorkingSetSize", ctypes.c_size_t),
+        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+        ("PagefileUsage", ctypes.c_size_t),
+        ("PeakPagefileUsage", ctypes.c_size_t),
+    ]
+
+
+def proc_mem(pid: int) -> dict:
+    """进程真实内存（任务管理器口径）。内核堆 inuse 只有 16-20MB，进程 WS 却有 110MB+，
+    只报堆会让界面看起来"和系统对不上"。"""
+    if not pid:
+        return {}
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.restype = ctypes.c_void_p
+    k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, int(pid))
+    if not handle:
+        return {}
+    try:
+        counters = _PROCESS_MEMORY_COUNTERS()
+        counters.cb = ctypes.sizeof(counters)
+        if not ctypes.windll.psapi.GetProcessMemoryInfo(
+            ctypes.c_void_p(handle), ctypes.byref(counters), counters.cb
+        ):
+            return {}
+        mb = 1048576.0
+        return {
+            "pid": int(pid),
+            "ws": round(counters.WorkingSetSize / mb, 1),
+            "priv": round(counters.PagefileUsage / mb, 1),
+            "peak": round(counters.PeakWorkingSetSize / mb, 1),
+        }
+    finally:
+        ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(handle))
+
+
+_PID_CACHE: dict[str, float | int] = {"t": 0.0, "pid": 0}
+
+
+def cached_core_pid(ttl: float = 15.0) -> int:
+    """tasklist 每次都要起一个进程（~100ms），2 秒轮询一次会把界面 RTT 打成 160ms。
+    这类查询允许 15 秒的陈旧度，启停内核时主动失效。"""
+    now = time.time()
+    if now - float(_PID_CACHE["t"]) < ttl:
+        return int(_PID_CACHE["pid"])
+    pid = core_pid()
+    _PID_CACHE["t"] = now
+    _PID_CACHE["pid"] = pid
+    return pid
+
+
+def invalidate_pid_cache() -> None:
+    _PID_CACHE["t"] = 0.0
+    _PID_CACHE["pid"] = 0
+
+
+def api_alive(timeout: float = 1.2) -> bool:
+    try:
+        conn = http.client.HTTPConnection(API_HOST, API_PORT, timeout=timeout)
+        headers = {}
+        if API_SECRET:
+            headers["Authorization"] = "Bearer " + API_SECRET
+        conn.request("GET", "/version", headers=headers)
+        ok = conn.getresponse().status == 200
+        conn.close()
+        return ok
+    except Exception:
+        return False
+
+
+def _shell_runas(exe: str, params: str, cwd: str | None) -> int:
+    return ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, cwd, SW_SHOW_NORMAL)
+
+
+# ---------------- 系统代理（HKCU + WinINet 刷新） ----------------
+#
+# 内核只在 siphonge-svc 里做了 sysproxy，核心二进制没有对外的开关；
+# 宿主直接改自己的用户级 Internet Settings，等价于"设置 → 代理"，不需要管理员。
+
+INTERNET_SETTINGS = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+SYSPROXY_BAK = BIN / "sysproxy-state.json"
+DEFAULT_DNS = [
+    "dns:",
+    "  enable: true",
+    "  listen: 0.0.0.0:1053",
+    "  enhanced-mode: redir-host",
+    "  nameserver:",
+    "    - udp://223.5.5.5",
+    "    - udp://119.29.29.29",
+    "  fallback:",
+    "    - udp://1.1.1.1",
+]
+DEFAULT_BYPASS = (
+    "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;"
+    "172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;"
+    "192.168.*;<local>"
+)
+
+
+def mixed_port() -> int:
+    """运行时端口来自配置；端口热换绑后内核自己会把系统代理改到新端口。"""
+    try:
+        for line in CONFIG.read_text(encoding="utf-8", errors="replace").splitlines():
+            s = line.strip()
+            if s.startswith("mixed-port:"):
+                return int(s.split(":", 1)[1].strip())
+    except Exception:
+        pass
+    return 7890
+
+
+def _read_inet() -> dict:
+    out = {"enabled": False, "server": "", "override": ""}
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, INTERNET_SETTINGS) as k:
+            out["enabled"] = bool(winreg.QueryValueEx(k, "ProxyEnable")[0])
+            try:
+                out["server"] = winreg.QueryValueEx(k, "ProxyServer")[0] or ""
+            except FileNotFoundError:
+                pass
+            try:
+                out["override"] = winreg.QueryValueEx(k, "ProxyOverride")[0] or ""
+            except FileNotFoundError:
+                pass
+    except FileNotFoundError:
+        pass
+    return out
+
+
+def _refresh_inet() -> None:
+    try:
+        wininet = ctypes.windll.wininet
+        wininet.InternetSetOptionW(None, 39, None, 0)   # SETTINGS_CHANGED
+        wininet.InternetSetOptionW(None, 37, None, 0)   # REFRESH
+    except Exception:
+        pass
+
+
+def _write_inet(enabled: bool, server: str, override: str | None) -> None:
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, INTERNET_SETTINGS, 0, winreg.KEY_SET_VALUE) as k:
+        winreg.SetValueEx(k, "ProxyEnable", 0, winreg.REG_DWORD, 1 if enabled else 0)
+        if server:
+            winreg.SetValueEx(k, "ProxyServer", 0, winreg.REG_SZ, server)
+        if override is not None:
+            winreg.SetValueEx(k, "ProxyOverride", 0, winreg.REG_SZ, override)
+    _refresh_inet()
+
+
+def sysproxy_state() -> dict:
+    cur = _read_inet()
+    port = mixed_port()
+    return {
+        "enabled": cur["enabled"],
+        "server": cur["server"],
+        "override": cur["override"],
+        "port": port,
+        "ours": bool(cur["enabled"] and cur["server"] == f"127.0.0.1:{port}"),
+        "backup": SYSPROXY_BAK.exists(),
+    }
+
+
+def sysproxy_apply(port: int | None = None) -> dict:
+    port = port or mixed_port()
+    if not api_alive(1.5):
+        raise RuntimeError("内核没在监听，先启动内核再开系统代理")
+    cur = _read_inet()
+    if not SYSPROXY_BAK.exists():
+        # 只在第一次接管时留底，重复点击不会把"已被我们改过"的值当原值
+        SYSPROXY_BAK.write_text(json.dumps(cur, ensure_ascii=False), encoding="utf-8")
+    override = cur["override"] or DEFAULT_BYPASS
+    _write_inet(True, f"127.0.0.1:{port}", override)
+    return sysproxy_state()
+
+
+def sysproxy_restore() -> dict:
+    if SYSPROXY_BAK.exists():
+        try:
+            bak = json.loads(SYSPROXY_BAK.read_text(encoding="utf-8"))
+        except Exception:
+            bak = {"enabled": False, "server": "", "override": ""}
+        _write_inet(bool(bak.get("enabled")), bak.get("server") or "", bak.get("override") or "")
+        try:
+            SYSPROXY_BAK.unlink()
+        except OSError:
+            pass
+    else:
+        cur = _read_inet()
+        _write_inet(False, cur["server"], cur["override"])
+    return sysproxy_state()
+
+
+def restore_sysproxy_on_exit() -> None:
+    try:
+        if sysproxy_state().get("ours"):
+            sysproxy_restore()
+    except Exception:
+        pass
+
+
+# ---------------- 订阅导入 ----------------
+#
+# 内核没有"订阅写入"接口，但支持用整份 config.yaml 热重载（PUT /configs）。
+# 导入流程：下载 → 拆块 → 保留本机监听/API/TUN/Sniffer，替换节点/分组/规则/DNS
+# → 用内核自己的 -stats 编译校验 → 备份 → 覆盖配置 → 热重载（失败自动回滚）。
+
+SUB_STATE = BIN / "subscription.json"
+SUB_CANDIDATE = BIN / "config.import.yaml"
+CONFIG_BACKUPS = BIN / "backups"
+MAX_SUB_BYTES = 8 * 1024 * 1024
+REMOTE_KEYS = {"proxies", "proxy-groups", "rules", "proxy-providers", "rule-providers"}
+CONFIG_ORDER = [
+    "mode", "log-level", "mixed-port", "socks-port", "allow-lan",
+    "external-controller", "secret", "tcp-concurrent", "unified-delay", "ipv6",
+    "dns", "tun", "sniffer", "proxies", "proxy-groups",
+    "proxy-providers", "rule-providers", "rules",
+]
+
+
+def _split_blocks(text: str) -> dict[str, list[str]]:
+    """按顶层 key 切 YAML（不解析语义，只认第 0 列的 `key:`）。"""
+    blocks: dict[str, list[str]] = {}
+    key = None
+    buf: list[str] = []
+    for line in text.splitlines():
+        m = re.match(r"^([A-Za-z0-9_.-]+):(\s|$)", line)
+        if m and not line[:1].isspace():
+            if key:
+                blocks[key] = buf
+            key = m.group(1)
+            buf = [line]
+        elif key:
+            buf.append(line)
+    if key:
+        blocks[key] = buf
+    return blocks
+
+
+def _fetch_subscription(url: str) -> str:
+    if not re.match(r"^https?://", url, re.I):
+        raise RuntimeError("订阅地址必须是 http(s) 链接")
+    # 优先用系统自带的 curl.exe：机场走 Cloudflare，Python 的 ssl 偶发 UNEXPECTED_EOF
+    out_path = BIN / "subscription.download"
+    try:
+        proc = subprocess.run(
+            ["curl.exe", "-sS", "-L", "--max-time", "25", "--max-filesize", str(MAX_SUB_BYTES),
+             "-A", "clash-verge/v2.0 (SiphonGe)", "-o", str(out_path), url],
+            capture_output=True, timeout=35, creationflags=CREATE_NO_WINDOW,
+        )
+        if proc.returncode != 0:
+            err = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+            raise RuntimeError("下载失败：" + (err or f"curl 退出码 {proc.returncode}"))
+        raw = out_path.read_bytes()
+    except FileNotFoundError:
+        req = urllib.request.Request(url, headers={"User-Agent": "clash-verge/v2.0 (SiphonGe)"})
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            raw = resp.read(MAX_SUB_BYTES + 1)
+    finally:
+        try:
+            out_path.unlink()
+        except OSError:
+            pass
+
+    if len(raw) > MAX_SUB_BYTES:
+        raise RuntimeError("订阅文件超过 8MB，已拒绝")
+    text = raw.decode("utf-8-sig", errors="replace")
+    if "proxies:" not in text:
+        # 机场常见的 base64 节点列表
+        compact = re.sub(r"\s+", "", text)
+        try:
+            text = base64.b64decode(compact, validate=True).decode("utf-8", errors="replace")
+        except Exception:
+            pass
+    if "proxies:" not in text:
+        raise RuntimeError("返回内容不是 Clash 配置（没有 proxies 段），可能是网页或错误页")
+    return text
+
+
+def _build_import_config(remote_text: str) -> str:
+    local_text = CONFIG.read_text(encoding="utf-8", errors="replace")
+    local = _split_blocks(local_text)
+    remote = _split_blocks(remote_text)
+
+    if "proxies" not in remote or len(remote["proxies"]) < 2:
+        raise RuntimeError("订阅里没有可用节点")
+    if "proxy-groups" not in remote:
+        raise RuntimeError("订阅里没有 proxy-groups")
+
+    # DNS 保留本机 redir-host 配置：这版内核在 TUN + fake-ip 下解析"代理服务器域名"会
+    # 自己绕进 dns-hijack 死循环（proxy-server-nameserver 无应答 / invalid DNS response）。
+    # 如果当前配置已经被上一次导入写成 fake-ip，就回到内置的 redir-host 基线。
+    if any(re.match(r"^\s+enhanced-mode:\s*redir-host", ln) for ln in local.get("dns", [])):
+        pass
+    else:
+        local["dns"] = list(DEFAULT_DNS)
+
+    out: list[str] = [
+        "# 由 SiphonGe 控制台导入生成：本机监听/API/TUN/Sniffer 保留，节点与规则来自订阅",
+        "# 原配置在 bin/backups/ 下有备份，改参数请直接编辑本文件或重新导入",
+    ]
+    for key in CONFIG_ORDER:
+        if key in REMOTE_KEYS and key in remote:
+            block = remote[key]
+        elif key in local:
+            block = local[key]
+        elif key == "tcp-concurrent" or key == "unified-delay":
+            block = [f"{key}: true"]
+        else:
+            continue
+        if key in ("proxies", "proxy-groups", "rules", "dns", "proxy-providers", "rule-providers"):
+            out.append("")
+        out.extend(block)
+    return "\n".join(out).rstrip() + "\n"
+
+
+def _validate_config(path: Path) -> tuple[bool, str, int]:
+    """用内核自己的解析器做一次 dry-run（-stats 不建网卡、不占端口）。"""
+    try:
+        proc = subprocess.run(
+            [str(CORE_EXE), "-f", str(path), "-stats"],
+            cwd=str(BIN), capture_output=True, timeout=40, creationflags=CREATE_NO_WINDOW,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "内核校验超时（40s）", 0
+    out = (proc.stdout or b"").decode("utf-8", errors="replace")
+    err = (proc.stderr or b"").decode("utf-8", errors="replace")
+    text = (out + "\n" + err).strip()
+    m = re.search(r"节点\s+(\d+)", text)
+    nodes = int(m.group(1)) if m else 0
+    if proc.returncode != 0 or nodes <= 0:
+        first = next((ln for ln in text.splitlines() if ln.strip()), "未知错误")
+        return False, first[:300], nodes
+    return True, text.splitlines()[0][:300] if text else "ok", nodes
+
+
+def _api_json(method: str, path: str, payload: dict | None = None, timeout: float = 15):
+    headers = {"Content-Type": "application/json"}
+    if API_SECRET:
+        headers["Authorization"] = "Bearer " + API_SECRET
+    body = None if payload is None else json.dumps(payload).encode()
+    conn = http.client.HTTPConnection(API_HOST, API_PORT, timeout=timeout)
+    try:
+        conn.request(method, path, body=body, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read()
+        status = resp.status
+    finally:
+        conn.close()
+    data = None
+    if raw:
+        try:
+            data = json.loads(raw.decode())
+        except Exception:
+            data = None
+    return status, data
+
+
+def _kernel_reload() -> None:
+    """PUT /configs 让内核按当前路径重新读配置（不重启进程，TUN 不断）。"""
+    status, _ = _api_json("PUT", "/configs", {})
+    if status not in (200, 204):
+        raise RuntimeError(f"内核热重载返回 HTTP {status}")
+
+
+def _snapshot_config() -> Path:
+    CONFIG_BACKUPS.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    dst = CONFIG_BACKUPS / f"config-{stamp}.yaml"
+    shutil.copy2(CONFIG, dst)
+    olds = sorted(CONFIG_BACKUPS.glob("config-*.yaml"))
+    for old in olds[:-10]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+    return dst
+
+
+def subscription_state() -> dict:
+    if SUB_STATE.exists():
+        try:
+            data = json.loads(SUB_STATE.read_text(encoding="utf-8"))
+            data["configured"] = True
+            return data
+        except Exception:
+            pass
+    return {"configured": False, "url": "", "importedAt": "", "nodes": 0}
+
+
+def import_subscription(url: str) -> dict:
+    url = (url or "").strip()
+    if not url:
+        state = subscription_state()
+        url = state.get("url") or ""
+    if not url:
+        raise RuntimeError("请填写订阅链接")
+
+    # 下载时把内核切到 direct：否则 TUN 会把机场域名也按规则送进"可能已经挂掉"的节点，
+    # 导致连订阅本身都下不下来。拿完立刻切回去。
+    restore_mode = None
+    if core_pid() > 0 and api_alive(1.5):
+        _, cfg = _api_json("GET", "/configs", timeout=5)
+        if cfg and cfg.get("mode") in ("rule", "global"):
+            status, _ = _api_json("PATCH", "/configs", {"mode": "direct"}, timeout=5)
+            if status in (200, 204):
+                restore_mode = cfg["mode"]
+                time.sleep(0.4)
+    try:
+        remote_text = _fetch_subscription(url)
+    finally:
+        if restore_mode:
+            _api_json("PATCH", "/configs", {"mode": restore_mode}, timeout=5)
+    merged = _build_import_config(remote_text)
+    SUB_CANDIDATE.write_text(merged, encoding="utf-8")
+
+    ok, message, nodes = _validate_config(SUB_CANDIDATE)
+    if not ok:
+        try:
+            SUB_CANDIDATE.unlink()
+        except OSError:
+            pass
+        raise RuntimeError("配置校验失败：" + message)
+
+    backup = _snapshot_config()
+    shutil.copy2(SUB_CANDIDATE, CONFIG)
+    try:
+        SUB_CANDIDATE.unlink()
+    except OSError:
+        pass
+
+    # 内核在跑就热重载；失败则回滚配置并恢复旧配置
+    reloaded = False
+    if core_pid() > 0 and api_alive(2.0):
+        try:
+            _kernel_reload()
+            reloaded = True
+        except Exception as e:
+            shutil.copy2(backup, CONFIG)
+            try:
+                _kernel_reload()
+            except Exception:
+                pass
+            raise RuntimeError(f"热重载失败，已回滚到导入前的配置：{e}")
+
+    result = {
+        "ok": True,
+        "url": url,
+        "importedAt": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "nodes": nodes,
+        "backup": str(backup),
+        "reloaded": reloaded,
+        "message": message,
+    }
+    SUB_STATE.write_text(json.dumps({k: result[k] for k in ("url", "importedAt", "nodes")},
+                                    ensure_ascii=False, indent=2), encoding="utf-8")
+    return result
+
+
+
+def start_core() -> int:
+    if not CORE_EXE.exists():
+        raise RuntimeError(f"缺少内核二进制：{CORE_EXE}")
+    if not CONFIG.exists():
+        raise RuntimeError(f"缺少配置：{CONFIG}")
+    # -tun-state 让 TUN 的起停状态落盘：在界面关掉 WinTun 后，下次启动不会被 -tun 强行打开
+    params = f'-f "{CONFIG}" -tun -tun-log -tun-state "{TUN_STATE}" -api 127.0.0.1:{API_PORT}'
+    rc = _shell_runas(str(CORE_EXE), params, str(CORE_EXE.parent))
+    if rc <= 32:
+        raise RuntimeError(f"提权启动失败（ShellExecuteW={rc}），UAC 可能被拒绝")
+    invalidate_pid_cache()
+    deadline = time.time() + 25
+    while time.time() < deadline:
+        if api_alive():
+            return core_pid()
+        time.sleep(0.4)
+    raise RuntimeError(
+        "内核 25 秒内没有就绪：常见原因是 UAC 被拒绝、端口被占用，或 bin\\wintun.dll 缺失"
+    )
+
+
+def stop_core() -> None:
+    # 先把系统代理摘掉，避免内核停了以后浏览器还在往死端口打
+    restore_sysproxy_on_exit()
+    rc = _shell_runas("taskkill", "/F /IM siphonge-core.exe", None)
+    if rc <= 32:
+        raise RuntimeError(f"提权停止失败（ShellExecuteW={rc}）")
+    invalidate_pid_cache()
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        if core_pid() == 0:
+            return
+        time.sleep(0.25)
+
+
+# ---------------- HTTP ----------------
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.0"   # 关闭 keep-alive：流式响应直接以连接结束为边界
+    server_version = "SiphonGeConsole/1.0"
+
+    # ---- 工具 ----
+
+    def log_message(self, fmt, *args):  # 静音逐请求日志，避免刷屏
+        return
+
+    def _json(self, code: int, payload: dict) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _trusted(self) -> bool:
+        host = (self.headers.get("Host") or "").lower()
+        if not (host.startswith("127.0.0.1") or host.startswith("localhost")):
+            return False
+        return self.headers.get(UI_HEADER) == "1"
+
+    def _body(self) -> bytes | None:
+        n = int(self.headers.get("Content-Length") or 0)
+        return self.rfile.read(n) if n > 0 else None
+
+    # ---- 路由 ----
+
+    def do_GET(self):
+        self._route("GET")
+
+    def do_POST(self):
+        self._route("POST")
+
+    def do_PUT(self):
+        self._route("PUT")
+
+    def do_PATCH(self):
+        self._route("PATCH")
+
+    def do_DELETE(self):
+        self._route("DELETE")
+
+    def _route(self, method: str):
+        path = urllib.parse.urlsplit(self.path).path
+        if path.startswith("/api/"):
+            if not self._trusted():
+                return self._json(403, {"message": "缺少本地 UI 标头"})
+            return self._proxy(method)
+        if path.startswith("/host/"):
+            if not self._trusted():
+                return self._json(403, {"message": "缺少本地 UI 标头"})
+            return self._host(method, path)
+        if method != "GET":
+            return self._json(405, {"message": "method not allowed"})
+        return self._static(path)
+
+    # ---- 静态 ----
+
+    def _static(self, path: str):
+        rel = "index.html" if path in ("/", "") else path.lstrip("/")
+        target = (WEBUI / rel).resolve()
+        if not str(target).startswith(str(WEBUI.resolve())) or not target.is_file():
+            return self._json(404, {"message": "not found"})
+        ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+        if ctype.startswith("text/") or ctype in ("application/javascript", "application/json"):
+            ctype += "; charset=utf-8"
+        data = target.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    # ---- 内核反向代理（流式透传） ----
+
+    def _proxy(self, method: str):
+        target = self.path[4:] or "/"
+        if not target.startswith("/"):
+            target = "/" + target
+        body = self._body()
+        headers = {"Accept": "application/json"}
+        if body is not None:
+            headers["Content-Type"] = self.headers.get("Content-Type") or "application/json"
+        if API_SECRET:
+            headers["Authorization"] = "Bearer " + API_SECRET
+
+        conn = http.client.HTTPConnection(API_HOST, API_PORT, timeout=120)
+        try:
+            conn.request(method, target, body=body, headers=headers)
+            resp = conn.getresponse()
+        except OSError as e:
+            conn.close()
+            return self._json(502, {"message": f"内核未运行或不可达（{API_HOST}:{API_PORT}）：{e}"})
+
+        self.send_response(resp.status)
+        self.send_header("Content-Type", resp.getheader("Content-Type") or "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:
+            while True:
+                # read1 才会"有多少先给多少"；read(n) 会等满 n 字节，流式接口会一直卡住
+                chunk = resp.read1(4096)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            # 界面刷新/切页会主动断掉长轮询（traffic/logs），这是正常现象：
+            # 之前只吞了 BrokenPipe/Reset，Windows 的 10053 会刷满 traceback 并拖慢日志
+            pass
+        finally:
+            conn.close()
+
+    # ---- 宿主能力 ----
+
+    def _host(self, method: str, path: str):
+        if path == "/host/ping" and method == "GET":
+            return self._json(200, {"app": "siphon-console", "pid": os.getpid()})
+
+        if path == "/host/info" and method == "GET":
+            return self._json(200, {
+                "version": "v1.19.0-SiphonGe",
+                "configName": CONFIG.name,
+                "configPath": str(CONFIG),
+                "kernelPath": str(CORE_EXE),
+                "apiAddr": f"{API_HOST}:{API_PORT}",
+                "secretSet": bool(API_SECRET),
+                "corePid": core_pid(),
+                "python": sys.version.split()[0],
+                "tun": tun_settings(),
+            })
+
+        if path == "/host/status" and method == "GET":
+            pid = core_pid()
+            return self._json(200, {"running": pid > 0, "pid": pid, "apiAlive": api_alive(0.6)})
+
+        if path == "/host/metrics" and method == "GET":
+            pid = cached_core_pid()
+            return self._json(200, {
+                "core": proc_mem(pid),
+                "host": proc_mem(os.getpid()),
+                "ts": int(time.time() * 1000),
+            })
+
+        if path == "/host/sysproxy" and method == "GET":
+            return self._json(200, sysproxy_state())
+
+        if path == "/host/sysproxy" and method == "POST":
+            try:
+                raw = self._body()
+                body = json.loads(raw.decode() or "{}") if raw else {}
+            except Exception:
+                body = {}
+            try:
+                if body.get("enable"):
+                    return self._json(200, sysproxy_apply(int(body.get("port") or 0) or None))
+                return self._json(200, sysproxy_restore())
+            except Exception as e:
+                return self._json(500, {"message": str(e)})
+
+        if path == "/host/subscription" and method == "GET":
+            return self._json(200, subscription_state())
+
+        if path == "/host/subscription/import" and method == "POST":
+            try:
+                raw = self._body()
+                body = json.loads(raw.decode() or "{}") if raw else {}
+            except Exception:
+                body = {}
+            try:
+                return self._json(200, import_subscription(str(body.get("url") or "")))
+            except Exception as e:
+                return self._json(500, {"message": str(e)})
+
+        if path == "/host/kernel/start" and method == "POST":
+            try:
+                return self._json(200, {"running": True, "pid": start_core()})
+            except Exception as e:
+                return self._json(500, {"message": str(e)})
+
+        if path == "/host/kernel/stop" and method == "POST":
+            try:
+                stop_core()
+                return self._json(200, {"running": False, "pid": 0})
+            except Exception as e:
+                return self._json(500, {"message": str(e)})
+
+        if path == "/host/kernel/restart" and method == "POST":
+            try:
+                if core_pid():
+                    stop_core()
+                pid = start_core()
+                return self._json(200, {"running": pid > 0, "pid": pid})
+            except Exception as e:
+                return self._json(500, {"message": str(e)})
+
+        if path == "/host/quit" and method == "POST":
+            self._json(200, {"ok": True})
+
+            def bye():
+                time.sleep(0.3)
+                restore_sysproxy_on_exit()
+                os._exit(0)
+
+            threading.Thread(target=bye, daemon=True).start()
+            return
+
+        return self._json(404, {"message": "unknown host endpoint"})
+
+
+# ---------------- 单实例 ----------------
+
+_mutex_handle = None
+
+
+def claim_single_instance() -> bool:
+    """拿命名互斥量；返回 True 表示自己是第一个实例。"""
+    global _mutex_handle
+    try:
+        handle = ctypes.windll.kernel32.CreateMutexW(None, False, MUTEX_NAME)
+        if not handle:
+            return True
+        if ctypes.windll.kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
+            return False
+        _mutex_handle = handle
+        return True
+    except Exception:
+        return True
+
+
+def console_url(port: int) -> str:
+    return f"http://127.0.0.1:{port}/"
+
+
+def instance_alive(port: int) -> bool:
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1.0)
+        conn.request("GET", "/host/ping", headers={UI_HEADER: "1"})
+        ok = conn.getresponse().status == 200
+        conn.close()
+        return ok
+    except Exception:
+        return False
+
+
+# ---------------- 启动 ----------------
+
+def find_edge() -> str | None:
+    for p in (
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    ):
+        if Path(p).exists():
+            return p
+    return None
+
+
+def open_console(url: str, prefer_browser: bool) -> None:
+    if not prefer_browser:
+        edge = find_edge()
+        if edge:
+            subprocess.Popen([edge, f"--app={url}", "--window-size=1320,880"])
+            return
+    webbrowser.open(url)
+
+
+class QuietServer(ThreadingHTTPServer):
+    """界面刷新会不断断开长轮询，默认实现会把整段 traceback 打到控制台。
+
+    这些断连不是错误（WinError 10053/10054 属正常收尾），长跑时刷屏既占磁盘
+    也让真正的异常淹没在噪声里，所以这里只记一行摘要。
+    """
+
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):  # noqa: D401 - 覆盖标准钩子
+        import sys as _sys
+
+        exc = _sys.exc_info()[1]
+        if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+            return
+        super().handle_error(request, client_address)
+
+
+def make_server(port: int) -> ThreadingHTTPServer:
+    srv = QuietServer(("127.0.0.1", port), Handler)
+    srv.daemon_threads = True
+    return srv
+
+
+def load_qt():
+    """托盘依赖 .pylibs 里的 PyQt6；没有就返回 None，不阻断控制台。"""
+    if PYLIBS.is_dir() and str(PYLIBS) not in sys.path:
+        sys.path.insert(0, str(PYLIBS))
+    try:
+        from PyQt6.QtCore import Qt, QTimer
+        from PyQt6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPen, QPixmap
+        from PyQt6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
+    except Exception:
+        return None
+    return {
+        "Qt": Qt, "QTimer": QTimer, "QAction": QAction, "QColor": QColor,
+        "QFont": QFont, "QIcon": QIcon, "QPainter": QPainter, "QPen": QPen,
+        "QPixmap": QPixmap, "QApplication": QApplication, "QMenu": QMenu,
+        "QSystemTrayIcon": QSystemTrayIcon,
+    }
+
+
+def build_icon(qt) -> "QIcon":
+    pm = qt["QPixmap"](64, 64)
+    pm.fill(qt["QColor"](0, 0, 0, 0))
+    p = qt["QPainter"](pm)
+    p.setRenderHint(qt["QPainter"].RenderHint.Antialiasing)
+    p.setBrush(qt["QColor"]("#0B0B0B"))
+    p.setPen(qt["QPen"](qt["QColor"]("#3F3F46"), 3))
+    p.drawRoundedRect(3, 3, 58, 58, 18, 18)
+    p.setPen(qt["QColor"]("#FFFFFF"))
+    f = qt["QFont"]("Consolas", 30)
+    f.setBold(True)
+    p.setFont(f)
+    p.drawText(pm.rect(), 0x84, "S")   # AlignCenter
+    p.end()
+    return qt["QIcon"](pm)
+
+
+def run_tray(qt, srv: ThreadingHTTPServer, url: str, args) -> int:
+    app = qt["QApplication"](sys.argv[:1])
+    app.setQuitOnLastWindowClosed(False)
+
+    tray = qt["QSystemTrayIcon"](build_icon(qt), app)
+    tray.setToolTip("SiphonGe 控制台")
+
+    menu = qt["QMenu"]()
+    act_open = qt["QAction"]("打开控制台", menu)
+    act_start = qt["QAction"]("启动内核", menu)
+    act_stop = qt["QAction"]("停止内核", menu)
+    act_restart = qt["QAction"]("重启内核", menu)
+    act_quit = qt["QAction"]("退出（不停内核）", menu)
+    for a in (act_open, act_start, act_stop, act_restart):
+        menu.addAction(a)
+    menu.addSeparator()
+    menu.addAction(act_quit)
+
+    def run_bg(fn, ok_msg, err_title):
+        def job():
+            try:
+                fn()
+                tray.showMessage("SiphonGe", ok_msg, qt["QSystemTrayIcon"].MessageIcon.Information, 4000)
+            except Exception as e:
+                tray.showMessage("SiphonGe", str(e), qt["QSystemTrayIcon"].MessageIcon.Warning, 6000)
+        threading.Thread(target=job, daemon=True).start()
+
+    act_open.triggered.connect(lambda: open_console(url, args.browser))
+    act_start.triggered.connect(lambda: run_bg(start_core, "内核已启动", "启动失败"))
+    act_stop.triggered.connect(lambda: run_bg(stop_core, "内核已停止", "停止失败"))
+    act_restart.triggered.connect(lambda: run_bg(lambda: (core_pid() and stop_core(), start_core()), "内核已重启", "重启失败"))
+    act_quit.triggered.connect(app.quit)
+
+    tray.setContextMenu(menu)
+    tray.activated.connect(lambda reason: reason == qt["QSystemTrayIcon"].ActivationReason.Trigger and open_console(url, args.browser))
+    tray.show()
+
+    if not args.no_open:
+        qt["QTimer"].singleShot(600, lambda: open_console(url, args.browser))
+
+    # 内核状态进托盘提示，不用打开窗口也知道在不在跑
+    def refresh_tip():
+        pid = core_pid()
+        tray.setToolTip(f"SiphonGe 控制台\n内核：{'运行中 pid=%d' % pid if pid else '未运行'}")
+
+    timer = qt["QTimer"]()
+    timer.timeout.connect(refresh_tip)
+    timer.start(5000)
+    refresh_tip()
+
+    rc = app.exec()
+    srv.shutdown()
+    return rc
+
+
+def _ensure_std_streams() -> None:
+    """pythonw 下 sys.stdout 是 None，任何 print 都会抛 AttributeError；重定向到日志文件。"""
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    try:
+        log = Path(os.environ.get("TEMP", str(ROOT))) / "siphon-console.log"
+        f = open(log, "a", encoding="utf-8", buffering=1)
+    except Exception:
+        f = open(os.devnull, "w", encoding="utf-8")
+    if sys.stdout is None:
+        sys.stdout = f
+    if sys.stderr is None:
+        sys.stderr = f
+
+
+def main() -> int:
+    _ensure_std_streams()
+    ap = argparse.ArgumentParser(description="SiphonGe 控制台宿主")
+    ap.add_argument("--port", type=int, default=17999)
+    ap.add_argument("--browser", action="store_true", help="用默认浏览器打开（默认走 Edge 应用窗口）")
+    ap.add_argument("--no-open", action="store_true", help="只起服务，不自动打开窗口")
+    ap.add_argument("--no-tray", action="store_true", help="不建托盘，前台运行（Ctrl+C 退出）")
+    ap.add_argument("--quit", action="store_true", help="让正在运行的实例退出")
+    args = ap.parse_args()
+
+    url = console_url(args.port)
+
+    if args.quit:
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", args.port, timeout=2)
+            conn.request("POST", "/host/quit", headers={UI_HEADER: "1", "Content-Length": "0"})
+            print("已请求退出" if conn.getresponse().status == 200 else "没有实例在运行")
+        except Exception:
+            print("没有实例在运行")
+        return 0
+
+    if not claim_single_instance():
+        # 已有实例：把它的窗口拉到前面就退出
+        if args.no_open or not instance_alive(args.port):
+            print("控制台已在运行（端口 %d）" % args.port)
+        else:
+            open_console(url, args.browser)
+        return 0
+
+    try:
+        srv = make_server(args.port)
+    except OSError as e:
+        if e.errno in (errno.EADDRINUSE, 10048):
+            if not args.no_open:
+                open_console(url, args.browser)
+            print(f"端口 {args.port} 已被占用，直接复用已有控制台")
+            return 0
+        raise
+
+    print(f"SiphonGe Console  {url}")
+    print(f"  config : {CONFIG}")
+    print(f"  kernel : {API_HOST}:{API_PORT}  secret={'set' if API_SECRET else 'empty'}")
+    print(f"  core   : {'running pid=%d' % core_pid() if core_pid() else 'not running'}")
+
+    # 托盘与前台都靠这个线程收请求；主线程只负责消息循环
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    if not args.no_tray:
+        qt = load_qt()
+        if qt is not None:
+            try:
+                return run_tray(qt, srv, url, args)
+            finally:
+                restore_sysproxy_on_exit()
+        print("  tray   : 未找到 .pylibs/PyQt6，降级为前台模式")
+
+    print("Ctrl+C 退出（不会停内核）")
+    if not args.no_open:
+        threading.Timer(0.6, lambda: open_console(url, args.browser)).start()
+    try:
+        while True:
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        print("\nbye")
+    finally:
+        restore_sysproxy_on_exit()
+        srv.shutdown()
+        srv.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

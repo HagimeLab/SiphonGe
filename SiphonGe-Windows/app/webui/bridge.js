@@ -1,0 +1,1534 @@
+/* bridge.js — 把设计稿的演示状态接到 SiphonGe 内核控制面。
+ *
+ * 数据来源（全部经本地宿主代理，同源、无需 CORS，secret 不下发到页面）：
+ *   GET  /api/configs           模式 / 端口 / allow-lan / tun 状态
+ *   GET  /api/proxies           策略组 + 节点 + 延迟 history
+ *   GET  /api/connections       活跃连接（track.Default 快照）
+ *   GET  /api/rules             编译后的规则表（只读）
+ *   GET  /api/memory            堆内存 / retained / 协程数
+ *   GET  /api/traffic           每秒增量（chunked NDJSON，不是 SSE）
+ *   GET  /api/logs?level=info   日志（NDJSON，先回放环形缓冲）
+ *   GET  /api/providers/proxies | /api/providers/rules
+ *   GET  /host/info|status      配置文件、内核 PID
+ *   POST /host/kernel/{start,stop,restart}
+ *   GET|POST /host/sysproxy     读/写 Windows 系统代理（注册表 + WinINet 刷新）
+ *
+ * 内核没有的能力（订阅写入、规则编辑、IP 情报）一律明确提示，
+ * 不做"看起来成功"的假动作。
+ */
+(function () {
+  'use strict';
+
+  if (!window.lucide) window.lucide = { createIcons: function () {} };
+  var hasChart = function () { return typeof window.Chart !== 'undefined'; };
+
+  var UI = {
+    online: false,
+    info: null,
+    lastUp: 0,
+    lastDown: 0,
+    lastRenderAt: {},
+    dashboardSig: '',
+    logDirty: false,
+    connTimerBusy: false,
+    coreTimerBusy: false,
+    subscription: null,
+    streams: [],
+    // 同步健康度：界面所有"陈旧感"都能追溯到这两个值
+    lastOkAt: 0,
+    rtt: 0,
+    fails: 0,
+    tickBusy: false,
+    tickTimer: null,
+    totalConns: 0,
+    proc: null
+  };
+
+  // 首帧不要闪一下演示数据：先落到"正在连接内核"，真实数据回来再填
+  state.groups = [{ id: 'boot', name: '正在连接内核…', type: 'Direct', activeNodeId: 'BOOT', pinned: false, nodes: ['BOOT'] }];
+  state.nodes = [{ id: 'BOOT', name: '等待 siphonge-core 控制面就绪', region: '', protocol: '—', udp: false, alive: false, latency: '—', load: 0, traffic: '—', provider: '', dialerProxy: '' }];
+  state.connections = [];
+  state.proxyProviders = [];
+  state.ruleProviders = [];
+  state.profiles = [];
+  state.logs = [];
+  state.rules = [];
+  state.downloadSpeed = 0;
+  state.uploadSpeed = 0;
+  state.trafficHistory = new Array(12).fill(0);
+  state.trafficLabels = new Array(12).fill('--:--');
+  state.memory.inuseMB = 0;
+  state.memory.sysMB = 0;
+  state.memory.retained = 0;
+  state.memory.goroutines = 0;
+  state.sysProxyEnabled = false;
+  state.tunEnabled = false;
+
+  // ---------------- HTTP ----------------
+
+  // 内核/宿主都可能卡住（写循环、提权进程没起）。没有超时的 fetch 会让轮询永久挂死：
+  // 上一次请求不返回 → busy 永远为 true → 界面此后不再更新，看起来就是"不同步"。
+  function timedFetch(url, init, ms) {
+    var ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    var timer = null;
+    if (ctrl) {
+      init.signal = ctrl.signal;
+      timer = setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, ms || 5000);
+    }
+    return fetch(url, init).then(function (res) {
+      if (timer) clearTimeout(timer);
+      return res;
+    }, function (err) {
+      if (timer) clearTimeout(timer);
+      if (err && (err.name === 'AbortError')) throw new Error('请求超时（' + ((ms || 5000) / 1000) + 's）');
+      throw err;
+    });
+  }
+
+  function req(path, opts) {
+    opts = opts || {};
+    var init = {
+      method: opts.method || 'GET',
+      headers: { 'X-Siphon-UI': '1' },
+      cache: 'no-store'
+    };
+    if (opts.body !== undefined) {
+      init.headers['Content-Type'] = 'application/json';
+      init.body = JSON.stringify(opts.body);
+    }
+    return timedFetch('/api' + path, init, opts.timeout || 5000).then(function (res) {
+      if (res.status === 204) return null;
+      return res.text().then(function (text) {
+        var data = null;
+        try { data = text ? JSON.parse(text) : null; } catch (e) { data = null; }
+        if (!res.ok) {
+          var msg = (data && (data.message || data.error)) || ('HTTP ' + res.status);
+          throw new Error(msg);
+        }
+        return data;
+      });
+    });
+  }
+
+  function host(path, method, body) {
+    var init = { method: method || 'GET', headers: { 'X-Siphon-UI': '1' }, cache: 'no-store' };
+    if (body !== undefined) {
+      init.headers['Content-Type'] = 'application/json';
+      init.body = JSON.stringify(body);
+    }
+    return timedFetch('/host' + path, init, 6000).then(function (res) {
+      return res.text().then(function (t) {
+        var d = null;
+        try { d = t ? JSON.parse(t) : null; } catch (e) { d = null; }
+        if (!res.ok) throw new Error((d && d.message) || ('HTTP ' + res.status));
+        return d;
+      });
+    });
+  }
+
+  function fail(e) {
+    showToast(String(e && e.message ? e.message : e), 'warn');
+  }
+
+  // ---------------- 格式化 ----------------
+
+  function fmtBytes(n) {
+    n = Number(n) || 0;
+    var u = ['B', 'KB', 'MB', 'GB', 'TB'];
+    var i = 0;
+    while (n >= 1024 && i < u.length - 1) { n /= 1024; i += 1; }
+    return (i === 0 ? Math.round(n) : n.toFixed(n >= 100 ? 0 : 1)) + ' ' + u[i];
+  }
+
+  function fmtSpeed(bps) { return fmtBytes(bps) + '/s'; }
+
+  function clock() { return new Date().toTimeString().slice(0, 8); }
+
+  // ---------------- 数据映射 ----------------
+
+  function applyConfigs(cfg) {
+    if (!cfg) return;
+    state.mode = cfg.mode || 'rule';
+    state.tunEnabled = !!(cfg.tun && cfg.tun.enable);
+    // 系统代理不由内核控制面提供，状态以宿主 /host/sysproxy 为准（loadSysProxy 轮询）
+    state.settings.mixedPort = cfg['mixed-port'] || cfg.port || 0;
+    state.settings.bindAddress = cfg['bind-address'] || '127.0.0.1';
+    state.settings.allowLan = !!cfg['allow-lan'];
+    state.settings.ipv6 = !!cfg.ipv6;
+    if (cfg.tun && cfg.tun.device) state.settings.tun.device = cfg.tun.device;
+    if (cfg['log-level']) state.settings.logLevel = cfg['log-level'];
+  }
+
+  function applyMemory(m) {
+    if (!m) return;
+    state.memory.inuseMB = m.inuse || 0;
+    state.memory.sysMB = m.sys || 0;
+    state.memory.retained = m.retained || 0;
+    state.memory.goroutines = m.goroutines || 0;
+  }
+
+  function syncProxies(payload) {
+    var proxies = (payload && payload.proxies) || {};
+    var groups = [];
+    var nodes = [];
+    var byId = {};
+
+    Object.keys(proxies).forEach(function (name) {
+      var p = proxies[name] || {};
+      var all = Array.isArray(p.all) ? p.all : [];
+      if (all.length) {
+        groups.push({
+          id: name,
+          name: name,
+          type: p.type || 'Selector',
+          activeNodeId: p.now || all[0],
+          pinned: p.type === 'Selector' || p.type === 'Relay',
+          nodes: all.slice()
+        });
+        return;
+      }
+      if (name === 'DIRECT' || name === 'REJECT') return;
+      var hist = Array.isArray(p.history) ? p.history : [];
+      var last = hist.length ? hist[hist.length - 1] : null;
+      var delay = last && Number(last.delay) ? Number(last.delay) : 0;
+      var node = {
+        id: name,
+        name: name,
+        region: '',
+        protocol: String(p.type || '').toLowerCase(),
+        udp: !!p.udp,
+        alive: delay > 0,
+        latency: delay > 0 ? delay : '—',
+        load: 0,
+        traffic: '—',
+        provider: '',
+        dialerProxy: ''
+      };
+      nodes.push(node);
+      byId[name] = node;
+    });
+
+    // 交互入口：DIRECT 永远在，保证 getNode() 不会拿到 undefined
+    var direct = { id: 'DIRECT', name: 'DIRECT · 本地直连', region: 'CN', protocol: 'Direct', udp: true, alive: true, latency: 1, load: 0, traffic: '—', provider: '', dialerProxy: '' };
+    nodes.push(direct);
+    byId.DIRECT = direct;
+
+    // 组成员可能嵌套（组里套组），补占位节点，避免策略组面板空掉
+    groups.forEach(function (g) {
+      g.nodes.forEach(function (m) {
+        if (byId[m]) return;
+        var np = proxies[m] || {};
+        var placeholder = {
+          id: m, name: m, region: '',
+          protocol: String(np.type || 'group').toLowerCase(),
+          // 嵌套组没有自己的延迟，给 0 会让「媒体解锁 / 漏网之鱼」显示 0ms 假数据
+          udp: !!np.udp, alive: false, latency: '—', load: 0,
+          traffic: '—', provider: '', dialerProxy: ''
+        };
+        nodes.push(placeholder);
+        byId[m] = placeholder;
+      });
+    });
+
+    if (!groups.length) {
+      groups.push({ id: 'DIRECT', name: 'DIRECT', type: 'Direct', activeNodeId: 'DIRECT', pinned: false, nodes: ['DIRECT'] });
+    }
+
+    state.nodes = nodes;
+    state.groups = groups;
+    if (!groups.some(function (g) { return g.id === state.selectedGroupId; })) {
+      // 默认落在主选择组上：机场配置里通常是「🚀节点选择」这种 Selector，
+      // 落到 url-test 组上点节点只会改自动测速的代理，用户会以为没生效
+      var primary = groups.filter(function (g) { return g.type === 'Selector' && /节点选择|proxy|select/i.test(g.name); })[0] ||
+        groups.filter(function (g) { return g.type === 'Selector'; })[0] ||
+        groups[0];
+      state.selectedGroupId = primary.id;
+    }
+  }
+
+  function mapConnections(raw) {
+    var items = (raw && raw.connections) || [];
+    return items.slice(0, 300).map(function (c) {
+      var md = c.metadata || {};
+      var hostName = md.host || md.destinationIP || '—';
+      var port = md.destinationPort;
+      var chains = Array.isArray(c.chains) && c.chains.length ? c.chains : ['DIRECT'];
+      var srcIp = md.sourceIP || '';
+      var inbound = /^198\.(18|19)\./.test(srcIp) ? 'TUN' : 'Mixed';
+      var start = c.start ? new Date(c.start) : null;
+      var secs = start ? Math.max(0, Math.floor((Date.now() - start.getTime()) / 1000)) : 0;
+      var mm = String(Math.floor(secs / 60)).padStart(2, '0');
+      var ss = String(secs % 60).padStart(2, '0');
+      return {
+        id: c.id,
+        host: hostName,
+        network: String(md.network || 'tcp').toLowerCase(),
+        inbound: inbound,
+        chains: chains,
+        node: chains[chains.length - 1],
+        down: fmtSpeed(c.downloadSpeed || 0),
+        up: fmtSpeed(c.uploadSpeed || 0),
+        rule: c.rule || '—',
+        rulePayload: c.rulePayload || '',
+        duration: mm + 'm ' + ss + 's',
+        total: fmtBytes((c.upload || 0) + (c.download || 0)),
+        src: srcIp ? srcIp + ':' + (md.sourcePort || '') : '—',
+        dst: md.destinationIP ? md.destinationIP + ':' + (port || '') : hostName + (port ? ':' + port : ''),
+        dialerProxy: c.dialerProxy || ''
+      };
+    });
+  }
+
+  function syncRules(payload) {
+    var items = (payload && payload.rules) || [];
+    state.rules = items.map(function (r, i) {
+      return {
+        id: i + 1,
+        type: r.type || 'MATCH',
+        payload: r.payload === undefined ? '' : String(r.payload),
+        policy: r.proxy || 'DIRECT',
+        hits: 0,
+        enabled: true
+      };
+    });
+  }
+
+  function syncProviders(px, ru) {
+    var p = (px && px.providers) || {};
+    state.proxyProviders = Object.keys(p).map(function (k) {
+      var it = p[k] || {};
+      return {
+        name: k,
+        type: String(it.vehicleType || it.type || 'HTTP').toLowerCase(),
+        count: it.count || 0,
+        updated: shortTime(it.updatedAt),
+        filter: '',
+        status: it.lastError ? 'error' : 'ready',
+        error: it.lastError || ''
+      };
+    });
+    var r = (ru && ru.providers) || {};
+    state.ruleProviders = Object.keys(r).map(function (k) {
+      var it = r[k] || {};
+      return {
+        name: k,
+        behavior: it.behavior || '—',
+        format: it.format || '—',
+        count: it.count || 0,
+        updated: shortTime(it.updatedAt),
+        error: it.lastError || ''
+      };
+    });
+    // 顶栏下拉与订阅页的"配置"列表以 provider 为准
+    state.profiles = state.proxyProviders.map(function (pv, i) {
+      return {
+        id: 'pv' + i,
+        name: pv.name,
+        url: '',
+        nodeCount: pv.count,
+        usedGB: 0,
+        totalGB: 1,
+        expire: '',
+        updated: pv.updated,
+        interval: '',
+        crc32: ''
+      };
+    });
+  }
+
+  function shortTime(iso) {
+    if (!iso) return '—';
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return '—';
+    var now = new Date();
+    if (d.toDateString() === now.toDateString()) {
+      return d.toTimeString().slice(0, 5);
+    }
+    return (d.getMonth() + 1) + '/' + d.getDate() + ' ' + d.toTimeString().slice(0, 5);
+  }
+
+  // ---------------- 就地绘制（避免整页重绘把图表打回原形） ----------------
+
+  // index.html 里的实例是 `let trafficChartInstance`，顶层 let 不会挂到 window 上，
+  // 所以之前 `window.trafficChartInstance` 永远是 undefined —— paintTraffic 直接跳过，
+  // 图表数据在变、canvas 一次都没重绘（实测像素数恒定 8782）。这里按画布反查实例。
+  function chartOf() {
+    if (!hasChart()) return null;
+    var c = document.getElementById('trafficChart');
+    if (!c) return null;
+    try {
+      return window.Chart.getChart(c) || window.trafficChartInstance || null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function rateParts(bps) {
+    var n = Number(bps) || 0;
+    if (n < 1024) return { v: Math.round(n).toString(), u: 'B/s' };
+    if (n < 1048576) return { v: (n / 1024).toFixed(1), u: 'KB/s' };
+    return { v: (n / 1048576).toFixed(2), u: 'MB/s' };
+  }
+
+  function kpiHtml(bps) {
+    var p = rateParts(bps);
+    return p.v + ' <span class="text-xs font-normal text-zinc-500">' + p.u + '</span>';
+  }
+
+  function paintTraffic() {
+    if (state.currentView !== 'dashboard') return;
+    var kd = document.getElementById('kpiDown');
+    var ku = document.getElementById('kpiUp');
+    if (kd) kd.innerHTML = kpiHtml(UI.lastDown);
+    if (ku) ku.innerHTML = kpiHtml(UI.lastUp);
+
+    var ch = chartOf();
+    if (!ch) return;
+    // 整页重绘会换掉 canvas，历史数组也得重新挂上去
+    ch.data.datasets[0].data = state.trafficHistory;
+    ch.data.labels = state.trafficLabels;
+    ch.update('none');
+  }
+
+  function paintKpis() {
+    paintTraffic();
+    paintMemory();
+    paintConnCount();
+    paintDashboardLive();
+  }
+
+  function paintMemory() {
+    var el = document.getElementById('kpiMem');
+    if (!el) return;
+    var procMB = UI.proc && UI.proc.core ? Number(UI.proc.core.ws) : 0;
+    var heap = Number(state.memory.inuseMB) || 0;
+    var shown = procMB > 0 ? procMB : heap;
+    el.innerHTML = shown + ' <span class="text-xs font-normal text-zinc-500">MB</span>';
+    // 口径写清楚：KPI 是进程工作集（任务管理器口径），堆只是 Go 运行时的一小块
+    el.title = '内核进程工作集 ' + (procMB || '—') + ' MB · 私有 ' +
+      ((UI.proc && UI.proc.core && UI.proc.core.priv) || '—') + ' MB\n' +
+      'Go 堆 inuse ' + heap + ' MB · sys ' + state.memory.sysMB + ' MB · goroutines ' + state.memory.goroutines;
+  }
+
+  // 顶栏的同步徽标：显示最近一次成功拉取的数据年龄和往返耗时，而不是没意义的 retained
+  function paintSyncChip() {
+    var badge = document.getElementById('svcStatusBadge');
+    if (!badge) return;
+    if (!UI.online) {
+      badge.textContent = '内核离线';
+      badge.className = 'hidden lg:inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-mono border bg-rose-500/10 text-rose-300 border-rose-500/25';
+      return;
+    }
+    var age = UI.lastOkAt ? Math.round((Date.now() - UI.lastOkAt) / 1000) : -1;
+    var stale = age < 0 || age > Math.max(8, Math.ceil(currentInterval() / 1000) * 3);
+    badge.textContent = stale ? ('内核在线 · 数据滞后 ' + age + 's') : ('内核在线 · ' + UI.rtt + 'ms');
+    badge.className = 'hidden lg:inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-mono border ' +
+      (stale
+        ? 'bg-amber-400/10 text-amber-300 border-amber-400/25'
+        : 'bg-white/[0.04] text-zinc-400 border-white/[0.07]');
+    badge.title = '最近一次成功同步：' + (UI.lastOkAt ? new Date(UI.lastOkAt).toTimeString().slice(0, 8) : '—') +
+      ' · 轮询间隔 ' + currentInterval() + 'ms · 失败次数 ' + UI.fails;
+  }
+
+  // 策略组/节点名/延迟就地刷新，避免每 15 秒整页重建把图表、滚动、悬停全打掉
+  function paintDashboardLive() {
+    if (state.currentView !== 'dashboard') return;
+    var g0 = state.groups[0];
+    if (g0) {
+      var primary = getNode(g0.activeNodeId);
+      if (primary) {
+        var nm = document.getElementById('dashNodeName');
+        if (nm) nm.textContent = primary.name;
+        var lat = document.getElementById('dashLatencyValue');
+        if (lat) lat.textContent = latencyText(primary.latency) + (latencyText(primary.latency) === '—' ? '' : ' ms');
+      }
+    }
+    state.groups.forEach(function (g) {
+      var node = getNode(g.activeNodeId);
+      if (!node) return;
+      var row = document.querySelector('[data-glat="' + cssEsc(g.id) + '"]');
+      if (row) {
+        var t = latencyText(node.latency);
+        row.textContent = t === '—' ? '—' : t + 'ms';
+      }
+      var nameEl = document.querySelector('[data-gnode="' + cssEsc(g.id) + '"]');
+      if (nameEl) nameEl.textContent = node.name;
+      var dot = document.querySelector('[data-gdot="' + cssEsc(g.id) + '"]');
+      if (dot) {
+        dot.className = 'w-1.5 h-1.5 rounded-full shrink-0 ' + latencyDotClass(node.latency);
+      }
+    });
+  }
+
+  function latencyText(v) {
+    return (v === '—' || v === null || v === undefined || v === '') ? '—' : String(v);
+  }
+
+  function cssEsc(s) {
+    return String(s).replace(/"/g, '\\"');
+  }
+
+  function pushTrafficPoint(downMB) {
+    state.downloadSpeed = Math.round(downMB * 100) / 100;
+    state.uploadSpeed = Math.round((UI.lastUp / 1048576) * 100) / 100;
+    state.trafficHistory.shift();
+    state.trafficHistory.push(state.downloadSpeed);
+    state.trafficLabels.shift();
+    // 之前用 slice(3,8)，取到的是「分:秒」（54:32），不是时钟
+    state.trafficLabels.push(new Date().toTimeString().slice(0, 8));
+  }
+
+  // ---------------- 对模板的接管 ----------------
+
+  var _syncChrome = window.syncChrome;
+  window.syncChrome = function () {
+    _syncChrome();
+    ensurePowerButton();
+    paintSyncChip();
+    var ver = document.querySelector('#coreVersionBadge span:last-child');
+    if (ver) ver.textContent = state.svc.version;
+    var lbl = document.getElementById('sgPowerLabel');
+    if (lbl) lbl.textContent = UI.online ? '停止内核' : '启动内核';
+    paintSettingsChrome();
+  };
+
+  // 设置页正在输入时不整页重绘，只把这几个真实值补上
+  function paintSettingsChrome() {
+    if (state.currentView !== 'settings') return;
+    var main = document.getElementById('mainContent');
+    if (!main) return;
+    main.querySelectorAll('p').forEach(function (p) {
+      if (p.textContent.trim().indexOf('IPC:') === 0) p.textContent = 'IPC: ' + state.svc.ipcPath;
+    });
+    main.querySelectorAll('span').forEach(function (s) {
+      var t = s.textContent.trim();
+      if (/^PID\s/.test(t) && String(s.className).indexOf('emerald') >= 0) {
+        s.textContent = 'PID ' + (state.svc.corePid || '—');
+      }
+    });
+    var btn = main.querySelector('#settingsRestartCoreBtn');
+    if (btn) btn.textContent = '重启内核（PID ' + (state.svc.corePid || '—') + '）';
+    var api = main.querySelector('#setApiAddr');
+    if (api && document.activeElement !== api) api.value = state.settings.apiAddr;
+  }
+
+  // 头栏插一个内核电源键：设计稿里没有启停入口，但这是唯一必须有的原生动作
+  function ensurePowerButton() {
+    if (document.getElementById('sgPowerBtn')) return;
+    var bar = document.querySelector('#topHeader .ml-auto');
+    if (!bar) return;
+    var btn = document.createElement('button');
+    btn.id = 'sgPowerBtn';
+    btn.title = '启动 / 停止 siphonge-core（UAC 提权）';
+    btn.className = 'px-2.5 py-1.5 rounded-xl bg-[#141414] border border-white/[0.12] hover:border-white/30 text-[11px] font-mono text-zinc-200 flex items-center gap-1.5 transition';
+    btn.innerHTML = '<i data-lucide="power" class="w-3.5 h-3.5"></i><span id="sgPowerLabel">' +
+      (UI.online ? '停止内核' : '启动内核') + '</span>';
+    bar.insertBefore(btn, bar.firstChild);
+    if (window.lucide) window.lucide.createIcons();
+  }
+
+  // 下拉里的"配置"来自 proxy-providers；不做假的按量/到期数据
+  window.syncProfileDropdown = function () {
+    var cnt = document.getElementById('activeProfileCount');
+    if (cnt) cnt.textContent = String(state.nodes.filter(function (n) { return n.id !== 'DIRECT'; }).length);
+    var box = document.getElementById('profileDropdownItems');
+    if (!box) return;
+    var rows = [{
+      name: state.activeProfile,
+      meta: '内核配置文件',
+      count: state.nodes.length,
+      active: true,
+      provider: ''
+    }].concat(state.proxyProviders.map(function (p) {
+      return {
+        name: p.name,
+        meta: p.type.toUpperCase() + ' · ' + p.count + ' 节点 · ' + p.updated,
+        count: p.count,
+        active: false,
+        provider: p.name
+      };
+    }));
+    box.innerHTML = rows.map(function (p) {
+      return '' +
+        '<button data-provider="' + p.provider + '" class="profile-option w-full text-left p-2.5 rounded-xl border transition ' +
+        (p.active
+          ? 'bg-white/[0.1] border-white/30 text-white'
+          : 'bg-[#0B0B0B]/70 border-white/[0.06] text-zinc-300 hover:bg-white/[0.06] hover:border-white/15') + '">' +
+        '<div class="flex items-center justify-between gap-2">' +
+        '<div class="flex items-center gap-2 min-w-0">' +
+        '<span class="w-1.5 h-1.5 rounded-full ' + (p.active ? 'bg-emerald-400' : 'bg-zinc-600') + ' shrink-0"></span>' +
+        '<span class="text-xs font-mono font-semibold truncate">' + esc(p.name) + '</span></div>' +
+        '<span class="shrink-0 px-1.5 py-0.5 rounded-md text-[10px] font-mono ' +
+        (p.active ? 'bg-white text-black font-semibold' : 'bg-white/[0.06] text-zinc-400') + '">' + p.count + ' 节点</span></div>' +
+        '<div class="mt-2 text-[10px] font-mono text-zinc-500 truncate">' + esc(p.meta) + '</div>' +
+        '</button>';
+    }).join('');
+    box.querySelectorAll('[data-provider]').forEach(function (el) {
+      el.addEventListener('click', function () {
+        document.getElementById('profileDropdownMenu').classList.add('hidden');
+        if (!el.dataset.provider) return;
+        refreshProvider(el.dataset.provider);
+      });
+    });
+  };
+
+  // 订阅页：可导入（宿主下载 + 合并 + 用内核 -stats 校验 + 热重载，失败回滚）
+  window.renderProfilesBody = function (container, tabHeader) {
+    tabHeader = tabHeader || '';
+    var confPath = (UI.info && UI.info.configPath) || 'bin/config.yaml';
+    var sub = UI.subscription || {};
+    var subMeta = sub.configured
+      ? ('上次导入 ' + esc(sub.importedAt || '—') + ' · ' + (sub.nodes || 0) + ' 个节点')
+      : '还没有导入订阅：填链接后会把节点/分组/规则并进配置，本机端口与 TUN 保持不变';
+    container.innerHTML = '' +
+      '<div class="space-y-5 pt-4 max-w-5xl mx-auto">' + tabHeader +
+      '<div class="hero-card rounded-3xl p-5 sm:p-6 shadow-xl">' +
+      '<div class="flex flex-wrap items-center justify-between gap-3">' +
+      '<div><h2 class="text-sm sm:text-base font-bold text-white">订阅导入</h2>' +
+      '<p class="text-[11px] text-zinc-400 mt-1 leading-relaxed">下载订阅 → 保留本机监听/API/TUN/Sniffer → 替换节点、分组、规则、DNS → ' +
+      '用内核自身解析器校验 → 备份到 <span class="font-mono text-zinc-200">bin/backups</span> → 热重载。失败自动回滚。</p></div>' +
+      '<button id="headerReloadBtnInline" class="px-3.5 py-2 rounded-xl bg-white/[0.08] hover:bg-white/[0.16] text-xs text-zinc-100">热重载配置</button>' +
+      '</div>' +
+      '<div class="mt-4 flex flex-col sm:flex-row gap-2">' +
+      '<input id="subImportUrl" spellcheck="false" placeholder="https://…/api/v1/pq/…" value="' + esc(sub.url || '') + '" ' +
+      'class="flex-1 bg-[#080808] border border-white/[0.12] rounded-xl px-3 py-2.5 text-xs font-mono text-white focus:outline-none focus:border-white/30 placeholder:text-zinc-600" />' +
+      '<button id="subImportBtn" class="px-4 py-2.5 rounded-xl bg-white text-black text-xs font-semibold hover:bg-zinc-200 transition">导入并热重载</button>' +
+      (sub.configured ? '<button id="subRefreshBtn" class="px-4 py-2.5 rounded-xl bg-white/[0.08] hover:bg-white/[0.16] text-xs text-zinc-100 transition">重新拉取</button>' : '') +
+      '</div>' +
+      '<div class="mt-3 text-[11px] font-mono text-zinc-500">' + subMeta + '</div>' +
+      '<div class="mt-1 text-[11px] font-mono text-zinc-600">当前配置：' + esc(confPath) + '</div>' +
+      '</div>' +
+
+      '<div class="rounded-3xl bg-[#111111] border border-white/[0.08] p-5">' +
+      '<div class="flex items-center justify-between mb-3">' +
+      '<h3 class="text-sm font-semibold text-white">Proxy Providers</h3>' +
+      '<span class="text-[11px] font-mono text-zinc-500">GET /providers/proxies · ' + state.proxyProviders.length + ' 个</span></div>' +
+      (state.proxyProviders.length ? '<div class="grid grid-cols-1 md:grid-cols-2 gap-3">' +
+        state.proxyProviders.map(function (pv) {
+          return '<div class="rounded-2xl bg-[#0B0B0B] border border-white/[0.06] px-4 py-3 flex items-center justify-between gap-3">' +
+            '<div class="min-w-0"><div class="text-xs font-mono font-semibold text-white truncate">' + esc(pv.name) +
+            ' <span class="text-zinc-500 font-normal">(' + pv.type + ')</span></div>' +
+            '<div class="text-[11px] font-mono ' + (pv.error ? 'text-rose-400' : 'text-zinc-500') + ' mt-0.5 truncate">' +
+            (pv.error ? esc(pv.error) : pv.count + ' 节点 · ' + pv.updated) + '</div></div>' +
+            '<button data-refresh-provider="' + esc(pv.name) + '" class="shrink-0 px-3 py-1 rounded-lg bg-white/[0.07] hover:bg-white hover:text-black text-[11px] font-medium text-zinc-200 transition">更新</button>' +
+            '</div>';
+        }).join('') + '</div>'
+        : '<div class="py-8 text-center text-xs text-zinc-500">没有配置 proxy-providers（节点写死在 proxies 里）</div>') +
+      '</div>' +
+
+      '<div class="rounded-3xl bg-[#111111] border border-white/[0.08] p-5">' +
+      '<div class="flex items-center justify-between mb-3">' +
+      '<h3 class="text-sm font-semibold text-white">Rule Providers</h3>' +
+      '<span class="text-[11px] font-mono text-zinc-500">GET /providers/rules · ' + state.ruleProviders.length + ' 个</span></div>' +
+      (state.ruleProviders.length ? '<div class="grid grid-cols-1 md:grid-cols-3 gap-3">' +
+        state.ruleProviders.map(function (rp) {
+          return '<div class="rounded-xl bg-[#0B0B0B] border border-white/[0.07] p-3.5 flex items-center justify-between gap-2">' +
+            '<div class="min-w-0"><div class="flex items-center gap-1.5">' +
+            '<span class="text-xs font-mono font-semibold text-white truncate">' + esc(rp.name) + '</span>' +
+            '<span class="px-1.5 py-0.5 rounded bg-white/[0.07] text-[10px] font-mono text-zinc-300">' + rp.format + '</span></div>' +
+            '<div class="text-[11px] font-mono text-zinc-500 mt-1">' + rp.behavior + ' · ' + rp.count + ' 条 · ' + rp.updated + '</div></div>' +
+            '<button data-refresh-ruleprov="' + esc(rp.name) + '" class="shrink-0 px-2.5 py-1.5 rounded-lg bg-white/[0.07] hover:bg-white hover:text-black text-[11px] font-medium text-zinc-200 transition">更新</button>' +
+            '</div>';
+        }).join('') + '</div>'
+        : '<div class="py-8 text-center text-xs text-zinc-500">没有配置 rule-providers</div>') +
+      '</div></div>';
+
+    var reloadBtn = document.getElementById('headerReloadBtnInline');
+    if (reloadBtn) reloadBtn.addEventListener('click', function () { reloadConfig('手动热重载'); });
+  };
+
+  // 内核不提供 IP 情报，出口 IP 卡改为明确"未接入"，不编造
+  window.getIpDetectionData = function () {
+    return {
+      ip: '未接入',
+      asn: '控制面没有 IP 情报接口',
+      domain: '',
+      range: '',
+      humanPct: 0,
+      botPct: 0,
+      source: '—',
+      sourceTone: 'amber',
+      attr: '—',
+      attrTone: 'amber',
+      purity: 0,
+      purityLabel: '—',
+      geo: [['—', '需要外部 IP 情报服务']]
+    };
+  };
+
+  var _triggerHotReload = window.triggerHotReload;
+  window.triggerHotReload = function (reason) {
+    reloadConfig(reason || '热重载');
+  };
+
+  // 图表初始化失败不能让整页渲染中断；初始化完再把实例挂到 window 供别处查
+  var _initCharts = window.initDashboardCharts;
+  window.initDashboardCharts = function () {
+    if (!hasChart()) return;
+    if (!document.getElementById('trafficChart')) return;
+    try {
+      _initCharts();
+    } catch (e) { /* 图表失败不阻塞页面 */ }
+    var ch = chartOf();
+    if (ch) {
+      window.trafficChartInstance = ch;
+      ch.data.datasets[0].data = state.trafficHistory;
+      ch.data.labels = state.trafficLabels;
+      ch.update('none');
+    }
+  };
+
+  // 未测速的节点显示"未知"而不是 0 ms / 红灯
+  var _latencyDot = window.latencyDotClass;
+  window.latencyDotClass = function (ms) {
+    if (ms === '—' || !ms) return 'bg-zinc-500';
+    return _latencyDot(ms);
+  };
+
+  var _renderSettings = window.renderSettings;
+  window.renderSettings = function (container) {
+    _renderSettings(container);
+    try {
+      // 没有 siphonge-svc 守护进程，这一栏实际是内核 HTTP 控制面，别照抄设计稿的服务叙事
+      container.querySelectorAll('h2').forEach(function (h) {
+        if (h.textContent.trim() === 'siphonge-svc 守护进程') h.textContent = '内核控制面（HTTP）';
+      });
+      var lock = function (id, note) {
+        var el = container.querySelector('#' + id);
+        if (!el) return;
+        el.readOnly = true;
+        el.classList.add('opacity-70', 'cursor-not-allowed');
+        if (note) el.title = note;
+      };
+      lock('setTunDevice', '启动参数 -tun-name，需重启内核');
+      lock('setTunIp', '启动参数 -tun-ip，需重启内核');
+      lock('setTunMtu', '启动参数 -tun-mtu，需重启内核');
+      lock('setTunFakeRange', '启动参数 -tun-fakeip-range，需重启内核');
+      lock('setApiAddr', '控制面监听地址，需重启内核');
+      lock('setApiSecret', '密钥来自 config.yaml，需重启内核');
+      lock('setDoh', '由 config.yaml 的 dns 段决定，控制面不支持热改');
+
+      var doh = container.querySelector('#setDoh');
+      if (doh) { doh.value = ''; doh.placeholder = '由 config.yaml 的 dns 段决定（不支持热改）'; }
+      var secret = container.querySelector('#setApiSecret');
+      if (secret && state.settings.secret) secret.placeholder = '已在 config.yaml 中设置（不回显）';
+      var tunDev = container.querySelector('#setTunDevice');
+      if (tunDev && state.settings.tun.device) tunDev.value = state.settings.tun.device;
+      paintSettingsChrome();
+    } catch (e) { /* 装饰性修正失败不影响主体 */ }
+  };
+
+  window.runLatencyTest = function (groupName) {
+    var g = state.groups.filter(function (x) { return x.name === groupName; })[0] ||
+      state.groups.filter(function (x) { return x.id === state.selectedGroupId; })[0] ||
+      state.groups[0];
+    if (!g) return;
+
+    // 内核的 /group/{name}/delay 只返回 0（桩），真正能测的是 /proxies/{node}/delay?url=
+    var members = (g.nodes || []).filter(function (name) {
+      return state.nodes.some(function (n) { return n.name === name && n.protocol && n.protocol !== 'selector' && n.protocol !== 'urltest' && n.protocol !== 'direct'; });
+    });
+    if (!members.length) {
+      showToast('这个组里没有可测的节点', 'warn');
+      return;
+    }
+    showToast('正在测速 ' + members.length + ' 个节点…');
+    var target = encodeURIComponent('http://cp.cloudflare.com/generate_204');
+    var idx = 0;
+    var ok = 0;
+    var done = 0;
+
+    function one() {
+      if (idx >= members.length) return Promise.resolve();
+      var name = members[idx++];
+      var node = state.nodes.filter(function (n) { return n.name === name; })[0];
+      return req('/proxies/' + encodeURIComponent(name) + '/delay?timeout=5000&url=' + target)
+        .then(function (r) {
+          var d = Number(r && r.delay) || 0;
+          if (node) { node.latency = d > 0 ? d : '—'; node.alive = d > 0; }
+          if (d > 0) ok += 1;
+        })
+        .catch(function () {
+          if (node) { node.latency = '—'; node.alive = false; }
+        })
+        .then(function () {
+          done += 1;
+          if (done === members.length || done % 12 === 0) renderKeepScroll();
+          return one();
+        });
+    }
+
+    var workers = [];
+    for (var i = 0; i < Math.min(6, members.length); i += 1) workers.push(one());
+    Promise.all(workers).then(function () {
+      showToast('测速完成：' + ok + '/' + members.length + ' 个节点可达', 'success');
+      renderKeepScroll();
+    }).catch(fail);
+  };
+
+  // ---------------- 动作 ----------------
+
+  function reloadConfig(reason) {
+    showToast(reason + ' …');
+    req('/configs', { method: 'PUT', body: {} }).then(function () {
+      return refreshCore(true);
+    }).then(function () {
+      state.settings.lastUpdated = '今天 ' + new Date().toTimeString().slice(0, 5);
+      showToast(reason + '完成（快照原子切换，不断流）', 'success');
+    }).catch(function (e) {
+      showToast('重载失败：' + e.message, 'warn');
+    });
+  }
+
+  function refreshProvider(name) {
+    req('/providers/proxies/' + encodeURIComponent(name), { method: 'PUT', body: {} })
+      .then(function () {
+        showToast('Provider ' + name + ' 已刷新', 'success');
+        return loadProviders();
+      })
+      .then(function () { renderCurrentView(); })
+      .catch(fail);
+  }
+
+  function refreshRuleProvider(name) {
+    req('/providers/rules/' + encodeURIComponent(name), { method: 'PUT', body: {} })
+      .then(function () {
+        showToast('Rule provider ' + name + ' 已刷新', 'success');
+        return loadProviders();
+      })
+      .then(function () { renderCurrentView(); })
+      .catch(fail);
+  }
+
+  function loadSubscription() {
+    return host('/subscription').then(function (s) {
+      if (s) UI.subscription = s;
+    }).catch(function () {});
+  }
+
+  function importSubscription(url) {
+    var btn = document.getElementById('subImportBtn');
+    if (!url) {
+      showToast('先填订阅链接', 'warn');
+      return Promise.resolve();
+    }
+    if (btn) { btn.disabled = true; btn.textContent = '导入中…'; }
+    showToast('正在下载并校验订阅…（约 10-30 秒）');
+    return host('/subscription/import', 'POST', { url: url })
+      .then(function (r) {
+        UI.subscription = r;
+        showToast('已导入 ' + r.nodes + ' 个节点' + (r.reloaded ? '，配置已热重载' : '，重启内核后生效'), 'success');
+        return Promise.all([refreshCore(true), loadProviders(), loadRules()]);
+      })
+      .then(function () {
+        if (state.currentView === 'proxies' && state.proxiesTab === 'profiles') renderCurrentView();
+      })
+      .catch(function (e) {
+        showToast('导入失败：' + e.message, 'warn');
+      })
+      .then(function () {
+        if (btn) { btn.disabled = false; btn.textContent = '导入并热重载'; }
+      });
+  }
+
+  var UNSUPPORTED = {
+    subscription: '订阅请用上方链接导入；导入后节点与分组直接来自订阅',
+    ruleEdit: '规则由 config.yaml 决定，控制面只读（改完热重载即可生效）',
+    restartRequired: '该参数需要重启内核（启动参数），不能热改',
+    ipv6: 'IPv6 接管需要重建网卡，请改启动参数后重启内核'
+  };
+
+  // ---------------- 轮询 ----------------
+  //
+  // 一条 tick 里并发拉 配置 / 节点 / 堆 / 连接 / 进程内存，成功后统一就地刷新。
+  // 旧实现是四个独立 setInterval，各自 busy 锁、各自失败、各自节奏：
+  // 任意一个挂住（fetch 没超时）就永久冻结，界面于是"显示和内核不同步"。
+
+  function currentInterval() {
+    if (!navigator.onLine) return 8000;
+    if (UI.fails > 0) return Math.min(15000, 2500 * Math.pow(2, Math.min(UI.fails, 3)));
+    // 后台标签页的定时器会被浏览器节流，主动放慢，回到前台立刻补一次
+    return document.hidden ? 8000 : 2500;
+  }
+
+  function schedule() {
+    if (UI.tickTimer) clearTimeout(UI.tickTimer);
+    UI.tickTimer = setTimeout(function () { tick(false); }, currentInterval());
+  }
+
+  function applyConnections(raw, now) {
+    if (!raw) return;
+    var down = Number(raw.downloadTotal || 0);
+    var up = Number(raw.uploadTotal || 0);
+    // 内核的 /traffic 是"连接关闭时才累加"的批式计数，长连接期间恒 0；
+    // 这里用 /connections 的累计字节做差分，才有真实的实时速率。
+    if (UI.prevTotals && now > UI.prevTotals.t) {
+      var dt = (now - UI.prevTotals.t) / 1000;
+      if (dt >= 1) {
+        UI.lastDown = Math.max(0, (down - UI.prevTotals.down) / dt);
+        UI.lastUp = Math.max(0, (up - UI.prevTotals.up) / dt);
+        pushTrafficPoint(UI.lastDown / 1048576);
+      }
+    }
+    UI.prevTotals = { t: now, down: down, up: up };
+    UI.totalConns = (raw.connections || []).length;
+    state.connections = mapConnections(raw);
+  }
+
+  function tick(force) {
+    // 已在飞：把同一个 promise 交回去。以前直接 resolve，动作后的 .then(render)
+    // 会拿旧 state 渲染，看起来像"点了没生效"。
+    if (UI.tickBusy) return UI.tickPromise || Promise.resolve();
+    UI.tickBusy = true;
+    var t0 = (window.performance && performance.now) ? performance.now() : Date.now();
+    var now = Date.now();
+    var p = Promise.all([
+      req('/configs'),
+      req('/proxies').catch(function () { return null; }),
+      req('/memory').catch(function () { return null; }),
+      req('/connections').catch(function () { return null; }),
+      host('/metrics').catch(function () { return null; })
+    ]).then(function (r) {
+      var wasOnline = UI.online;
+      applyConfigs(r[0]);
+      if (r[1]) syncProxies(r[1]);
+      if (r[2]) applyMemory(r[2]);
+      applyConnections(r[3], now);
+      if (r[4] && r[4].core) UI.proc = r[4];
+
+      UI.online = true;
+      UI.fails = 0;
+      state.svc.coreReachable = true;
+      state.svc.running = true;
+      UI.rtt = Math.max(1, Math.round(((window.performance && performance.now) ? performance.now() : Date.now()) - t0));
+      UI.lastOkAt = Date.now();
+      if (!wasOnline && UI.info) state.svc.version = UI.info.version || state.svc.version;
+
+      maybeRender(force);
+      paintKpis();
+      paintSyncChip();
+      if (state.currentView === 'network' && state.networkTab === 'connections') {
+        if (Date.now() - (UI.lastRenderAt.conns || 0) > 2000) {
+          UI.lastRenderAt.conns = Date.now();
+          renderKeepScroll();
+        }
+      }
+    }).catch(function (e) {
+      UI.fails += 1;
+      var was = UI.online;
+      UI.online = false;
+      goOffline();
+      if (was) showToast('内核不可达：' + (e && e.message ? e.message : e), 'warn');
+      maybeRender(force);
+      paintSyncChip();
+    }).then(function () {
+      UI.tickBusy = false;
+      schedule();
+    });
+    UI.tickPromise = p;
+    return p;
+  }
+
+  // 动作（切节点/改模式/重启内核）之后要的是一次"立刻、同步完成"的刷新：
+  // 若有请求在飞，先等它落地，再补一次，避免用动作前的快照渲染
+  function refreshCore(force) {
+    if (!UI.tickBusy) return tick(force);
+    return (UI.tickPromise || Promise.resolve()).then(function () { return tick(force); });
+  }
+
+  function refreshConnections() {
+    return tick(false);
+  }
+
+  // 离线时不能继续展示上一次的演示/历史节点，否则会被当成"正在代理"
+  function goOffline() {
+    state.svc.coreReachable = false;
+    state.svc.running = false;
+    state.tunEnabled = false;
+    state.connections = [];
+    state.proxyProviders = [];
+    state.ruleProviders = [];
+    state.profiles = [];
+    state.memory.inuseMB = 0;
+    state.memory.sysMB = 0;
+    state.memory.retained = 0;
+    state.memory.goroutines = 0;
+    UI.proc = null;
+    UI.lastDown = 0;
+    UI.lastUp = 0;
+    UI.totalConns = 0;
+    state.downloadSpeed = 0;
+    state.uploadSpeed = 0;
+    state.groups = [{
+      id: 'offline', name: '内核未运行', type: 'Direct',
+      activeNodeId: 'OFFLINE', pinned: false, nodes: ['OFFLINE']
+    }];
+    state.nodes = [{
+      id: 'OFFLINE', name: '启动内核后加载节点', region: '', protocol: '—',
+      udp: false, alive: false, latency: '—', load: 0, traffic: '—', provider: '', dialerProxy: ''
+    }];
+  }
+
+  function paintConnCount() {
+    if (state.currentView !== 'dashboard') return;
+    var el = document.getElementById('kpiConns');
+    if (el) {
+      // 表格只渲染前 300 条，KPI 显示内核报的真实总数
+      var total = (typeof UI.totalConns === 'number') ? UI.totalConns : state.connections.length;
+      el.innerHTML = total + ' <span class="text-xs font-normal text-zinc-500">条</span>';
+    }
+  }
+
+  function loadProviders() {
+    return Promise.all([
+      req('/providers/proxies').catch(function () { return null; }),
+      req('/providers/rules').catch(function () { return null; })
+    ]).then(function (r) {
+      syncProviders(r[0], r[1]);
+      syncProfileDropdown();
+    });
+  }
+
+  function loadRules() {
+    return req('/rules').then(function (r) {
+      syncRules(r);
+      if (state.currentView === 'network' && state.networkTab === 'rules') renderCurrentView();
+    }).catch(function () {});
+  }
+
+  function loadHostInfo() {
+    return host('/info').then(function (info) {
+      UI.info = info;
+      state.activeProfile = info.configName || 'config.yaml';
+      state.settings.apiAddr = info.apiAddr || state.settings.apiAddr;
+      state.settings.secret = info.secretSet ? '••••••••' : '';
+      state.svc.version = info.version || state.svc.version;
+      state.svc.ipcPath = (info.apiAddr || '127.0.0.1:19190') + ' · ' + (info.secretSet ? 'secret 已注入' : '无鉴权');
+      state.svc.mode = 'http-control-plane';
+      state.svc.pid = info.corePid || state.svc.pid;
+      if (info.corePid) state.svc.corePid = info.corePid;
+      // 设置页的 TUN 参数以 config.yaml 为准，不要再写死 1500
+      if (info.tun) {
+        if (info.tun.device) state.settings.tun.device = info.tun.device;
+        if (info.tun.mtu) state.settings.tun.mtu = info.tun.mtu;
+        if (info.tun.stack) state.settings.tun.stack = info.tun.stack;
+      }
+      return info;
+    }).catch(function () { return null; });
+  }
+
+  function loadHostStatus() {
+    return host('/status').then(function (s) {
+      if (!s) return;
+      state.svc.running = !!s.running;
+      if (s.pid) {
+        state.svc.corePid = s.pid;
+        state.svc.pid = s.pid;
+      } else {
+        state.svc.pid = 0;
+      }
+    }).catch(function () {});
+  }
+
+  // 系统代理状态来自宿主读的真实注册表，不猜
+  function loadSysProxy() {
+    return host('/sysproxy').then(function (p) {
+      if (!p) return;
+      UI.sysProxy = p;
+      var want = !!p.ours;
+      if (state.sysProxyEnabled !== want) {
+        state.sysProxyEnabled = want;
+        maybeRender(true);
+      }
+    }).catch(function () {});
+  }
+
+  function toggleSysProxy() {
+    var enable = !state.sysProxyEnabled;
+    if (enable && !UI.online) {
+      showToast('先启动内核，再开系统代理', 'warn');
+      return;
+    }
+    host('/sysproxy', 'POST', { enable: enable }).then(function (p) {
+      UI.sysProxy = p;
+      state.sysProxyEnabled = !!p.ours;
+      showToast(enable ? ('系统代理已指向 127.0.0.1:' + p.port) : '系统代理已恢复原值', 'success');
+      maybeRender(true);
+    }).catch(function (e) {
+      showToast(e.message, 'warn');
+    });
+  }
+
+  // ---------------- 渲染节奏 ----------------
+
+  function maybeRender(force) {
+    var v = state.currentView;
+    if (v === 'settings') return;                    // 输入中不重绘
+    if (document.activeElement && document.activeElement.id === 'subImportUrl') return;
+    var now = Date.now();
+    var last = UI.lastRenderAt[v] || 0;
+    if (v === 'dashboard') {
+      var sig = state.groups.map(function (g) { return g.id + ':' + g.activeNodeId; }).join('|') +
+        '|' + state.mode + '|' + state.tunEnabled + '|' + state.sysProxyEnabled + '|' + UI.online + '|' + state.nodes.length;
+      var aged = now - last > 30000;
+      if (!force && sig === UI.dashboardSig && !aged) {
+        paintKpis();
+        return;
+      }
+      UI.dashboardSig = sig;
+    } else if (!force && (document.hidden || now - last < 5000)) {
+      return;
+    }
+    UI.lastRenderAt[v] = now;
+    syncChrome();
+    // 其它页面保留滚动位置；之前每 2.5s 重建一次 DOM，列表会被弹回顶部
+    if (v === 'dashboard') renderCurrentView();
+    else renderKeepScroll();
+  }
+
+  function renderKeepScroll() {
+    var main = document.getElementById('mainContent');
+    var top = main ? main.scrollTop : 0;
+    renderCurrentView();
+    if (main) main.scrollTop = top;
+  }
+
+  // ---------------- 点击接管（捕获阶段，先于模板自身的 mock handler） ----------------
+
+  function esc(s) {
+    return String(s === undefined || s === null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+
+  document.addEventListener('click', function (ev) {
+    var el = ev.target.closest(
+      '[data-inline-mode],[data-select-node],[data-kill-conn],[data-refresh-provider],[data-refresh-ruleprov],' +
+      '#sgPowerBtn,#dashTunCard,#setTunEnableBtn,#dashSysProxyCard,#closeAllConnsBtn,#clearGroupPinBtn,' +
+      '#dashRePingBtn,#proxiesTestAllBtn,#settingsRestartCoreBtn,#saveSettingsBtn,#updateSubBtn,#subImportBtn,#subRefreshBtn,' +
+      '#saveTunBtn,#setAllowLanBtn,#setIpv6Btn,#setTunFakeIpBtn,#setTunDnsBypassBtn,' +
+      '#drawerCloseConnBtn,[data-toggle-rule],[data-del-rule],[data-use-profile],[data-del-profile],' +
+      '#dropdownRefreshAllBtn'
+    );
+    if (!el) return;
+
+    var stop = function () { ev.stopPropagation(); ev.preventDefault(); };
+
+    if (el.id === 'sgPowerBtn') {
+      stop();
+      var act = UI.online ? 'stop' : 'start';
+      showToast(act === 'stop' ? '正在停止内核…' : '正在启动内核（会弹一次 UAC）…');
+      host('/kernel/' + act, 'POST', {}).then(function () {
+        setTimeout(function () {
+          refreshCore(true);
+          loadHostStatus();
+        }, act === 'start' ? 900 : 400);
+      }).catch(fail);
+      return;
+    }
+
+    if (el.matches('[data-inline-mode]')) {
+      stop();
+      var mode = el.dataset.inlineMode;
+      req('/configs', { method: 'PATCH', body: { mode: mode } })
+        .then(function () { state.mode = mode; showToast('PATCH /configs → mode=' + mode, 'success'); renderCurrentView(); })
+        .catch(fail);
+      return;
+    }
+
+    if (el.id === 'dashTunCard' || el.id === 'setTunEnableBtn') {
+      stop();
+      // 内核的 PATCH /configs 不支持热改 tun：发了也会被忽略，界面先翻再被 2.5s 后的
+      // 轮询翻回来——这正是"点了没反应/状态对不上"的来源。这里如实说明，不做假动作。
+      showToast('WinTun 由内核启动参数 -tun 决定：要关闭请先「停止内核」', 'warn');
+      return;
+    }
+
+    if (el.id === 'dashSysProxyCard') {
+      stop();
+      toggleSysProxy();
+      return;
+    }
+
+    if (el.matches('[data-select-node]')) {
+      stop();
+      var g = state.groups.filter(function (x) { return x.id === state.selectedGroupId; })[0] || state.groups[0];
+      var name = el.dataset.selectNode;
+      req('/proxies/' + encodeURIComponent(g.name), { method: 'PUT', body: { name: name } })
+        .then(function () {
+          g.activeNodeId = name;
+          showToast('已切换 ' + g.name + ' → ' + name, 'success');
+          return refreshCore(true);
+        })
+        .then(function () { renderCurrentView(); })
+        .catch(fail);
+      return;
+    }
+
+    if (el.id === 'clearGroupPinBtn') {
+      stop();
+      var gp = state.groups.filter(function (x) { return x.id === state.selectedGroupId; })[0];
+      if (!gp) return;
+      req('/proxies/' + encodeURIComponent(gp.name), { method: 'DELETE' })
+        .then(function () { showToast('已恢复自动选路', 'success'); return refreshCore(true); })
+        .then(function () { renderCurrentView(); })
+        .catch(fail);
+      return;
+    }
+
+    if (el.id === 'dashRePingBtn' || el.id === 'proxiesTestAllBtn') {
+      stop();
+      var gid = el.id === 'proxiesTestAllBtn'
+        ? (state.groups.filter(function (x) { return x.id === state.selectedGroupId; })[0] || {}).name
+        : (state.groups[0] || {}).name;
+      runLatencyTest(gid);
+      return;
+    }
+
+    if (el.matches('[data-kill-conn]')) {
+      stop();
+      var cid = el.dataset.killConn;
+      req('/connections/' + encodeURIComponent(cid), { method: 'DELETE' })
+        .then(function () {
+          state.connections = state.connections.filter(function (c) { return c.id !== cid; });
+          showToast('连接已断开', 'success');
+          renderKeepScroll();
+        })
+        .catch(fail);
+      return;
+    }
+
+    if (el.id === 'closeAllConnsBtn') {
+      stop();
+      req('/connections', { method: 'DELETE' })
+        .then(function () {
+          state.connections = [];
+          showToast('DELETE /connections → 已断开全部连接', 'warn');
+          renderKeepScroll();
+        })
+        .catch(fail);
+      return;
+    }
+
+    if (el.id === 'drawerCloseConnBtn') {
+      var sid = state.selectedConnId;
+      if (!sid) return;
+      stop();
+      req('/connections/' + encodeURIComponent(sid), { method: 'DELETE' })
+        .then(function () {
+          state.connections = state.connections.filter(function (c) { return c.id !== sid; });
+          closeConnDrawer();
+          showToast('连接已断开', 'success');
+        })
+        .catch(fail);
+      return;
+    }
+
+    if (el.matches('[data-refresh-provider]')) {
+      stop();
+      refreshProvider(el.dataset.refreshProvider);
+      return;
+    }
+
+    if (el.id === 'subImportBtn' || el.id === 'updateSubBtn' || el.id === 'subRefreshBtn' || el.id === 'dropdownRefreshAllBtn') {
+      stop();
+      if (el.id === 'dropdownRefreshAllBtn') {
+        var menu = document.getElementById('profileDropdownMenu');
+        if (menu) menu.classList.add('hidden');
+      }
+      var input = document.getElementById('subImportUrl');
+      var url = input ? input.value.trim() : '';
+      if (!url) url = (UI.subscription && UI.subscription.url) || '';
+      if (!url) {
+        showToast('先填订阅链接', 'warn');
+        return;
+      }
+      importSubscription(url);
+      return;
+    }
+
+    if (el.matches('[data-refresh-ruleprov]')) {
+      stop();
+      refreshRuleProvider(el.dataset.refreshRuleprov);
+      return;
+    }
+
+    if (el.id === 'settingsRestartCoreBtn') {
+      stop();
+      showToast('正在重启内核（会弹一次 UAC）…');
+      host('/kernel/restart', 'POST', {}).then(function (r) {
+        showToast('内核已重启' + (r && r.pid ? ' (PID ' + r.pid + ')' : ''), 'success');
+        setTimeout(function () { refreshCore(true); loadHostStatus(); }, 1200);
+      }).catch(fail);
+      return;
+    }
+
+    if (el.id === 'saveSettingsBtn') {
+      stop();
+      var body = {
+        'mixed-port': Number((document.getElementById('setMixedPort') || {}).value) || state.settings.mixedPort,
+        'bind-address': ((document.getElementById('setBindAddr') || {}).value || '').trim() || '127.0.0.1',
+        'allow-lan': !!state.settings.allowLan
+      };
+      req('/configs', { method: 'PATCH', body: body })
+        .then(function () {
+          showToast('监听已热换绑至 ' + (state.settings.allowLan ? (body['bind-address'] || '0.0.0.0') : '127.0.0.1') + ':' + body['mixed-port'], 'success');
+          return refreshCore(true);
+        })
+        .then(function () { renderCurrentView(); })
+        .catch(fail);
+      return;
+    }
+
+    if (el.id === 'setAllowLanBtn') {
+      stop();
+      state.settings.allowLan = !state.settings.allowLan;
+      req('/configs', { method: 'PATCH', body: { 'allow-lan': state.settings.allowLan } })
+        .then(function () {
+          showToast('allow-lan=' + state.settings.allowLan, 'success');
+          return refreshCore(true);
+        })
+        .then(function () { renderCurrentView(); })
+        .catch(function (e) { state.settings.allowLan = !state.settings.allowLan; fail(e); });
+      return;
+    }
+
+    if (el.id === 'updateSubBtn') {
+      stop();
+      reloadConfig('PUT /configs');
+      return;
+    }
+
+    if (el.id === 'saveTunBtn') {
+      stop();
+      showToast('网卡名 / MTU / 网段是启动参数，当前宿主只从配置启动；改启动参数后请重启内核', 'warn');
+      return;
+    }
+
+    if (el.id === 'setTunFakeIpBtn' || el.id === 'setTunDnsBypassBtn') {
+      stop();
+      showToast(UNSUPPORTED.restartRequired, 'warn');
+      return;
+    }
+
+    if (el.id === 'setIpv6Btn') {
+      stop();
+      showToast(UNSUPPORTED.ipv6, 'warn');
+      return;
+    }
+
+    if (el.matches('[data-toggle-rule],[data-del-rule]')) {
+      stop();
+      showToast(UNSUPPORTED.ruleEdit, 'warn');
+      return;
+    }
+
+    if (el.matches('[data-use-profile],[data-del-profile]')) {
+      stop();
+      showToast(UNSUPPORTED.subscription, 'warn');
+      return;
+    }
+  }, true);
+
+  // 表单类：订阅导入接真实接口，规则表单按设计稿保持只读
+  document.addEventListener('submit', function (ev) {
+    var form = ev.target;
+    if (form.id === 'importUrlForm') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      var box = document.getElementById('subUrlInput');
+      importSubscription(box ? box.value.trim() : '');
+      return;
+    }
+    if (form.id === 'addRuleForm') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      showToast(UNSUPPORTED.ruleEdit, 'warn');
+    }
+  }, true);
+
+  // ---------------- 流 ----------------
+
+  function startStream(path, onLine) {
+    var ctrl = new AbortController();
+    UI.streams.push(ctrl);
+    (function loop() {
+      if (ctrl.signal.aborted) return;
+      fetch('/api' + path, { headers: { 'X-Siphon-UI': '1' }, signal: ctrl.signal, cache: 'no-store' })
+        .then(function (res) {
+          if (!res.ok || !res.body) throw new Error('stream ' + res.status);
+          var reader = res.body.getReader();
+          var dec = new TextDecoder();
+          var buf = '';
+          function pump() {
+            return reader.read().then(function (r) {
+              if (r.done) throw new Error('stream closed');
+              buf += dec.decode(r.value, { stream: true });
+              var idx;
+              while ((idx = buf.indexOf('\n')) >= 0) {
+                var line = buf.slice(0, idx).trim();
+                buf = buf.slice(idx + 1);
+                if (!line) continue;
+                try { onLine(JSON.parse(line)); } catch (e) { /* 忽略半行 */ }
+              }
+              return pump();
+            });
+          }
+          return pump();
+        })
+        .catch(function () {
+          if (ctrl.signal.aborted) return;
+          setTimeout(loop, 1500);
+        });
+    })();
+  }
+
+  function onTraffic(d) {
+    UI.lastUp = Number(d.up) || 0;
+    UI.lastDown = Number(d.down) || 0;
+    pushTrafficPoint(UI.lastDown / 1048576);
+    paintTraffic();
+  }
+
+  function onLog(e) {
+    var lvl = String((e && e.type) || 'info').toUpperCase();
+    if (lvl === 'WARNING') lvl = 'WARN';
+    var t = e && e.time ? new Date(e.time) : new Date();
+    state.logs.unshift({
+      time: isNaN(t.getTime()) ? clock() : t.toTimeString().slice(0, 8),
+      level: lvl,
+      msg: String((e && e.payload) || '')
+    });
+    if (state.logs.length > 300) state.logs.length = 300;
+    if (state.currentView === 'network' && state.networkTab === 'logs') {
+      if (Date.now() - (UI.lastRenderAt.logs || 0) > 1000) {
+        UI.lastRenderAt.logs = Date.now();
+        var main = document.getElementById('mainContent');
+        var stick = main ? (main.scrollTop <= 40) : true;
+        renderCurrentView();
+        if (main && !stick) main.scrollTop = 0;
+      }
+    }
+  }
+
+  // ---------------- 启动 ----------------
+
+  // ?view=proxies&tab=rules 之类的深链，方便直接开某一页（托盘/快捷方式会用到）
+  function applyDeepLink() {
+    var q = new URLSearchParams(location.search);
+    var view = q.get('view');
+    var tab = q.get('tab');
+    if (view === 'dashboard' || view === 'proxies' || view === 'network' || view === 'settings') {
+      state.currentView = view;
+    }
+    if (view === 'logs' || view === 'connections' || view === 'rules') {
+      state.currentView = 'network';
+      state.networkTab = view;
+    }
+    if (view === 'profiles' || view === 'nodes') {
+      state.currentView = 'proxies';
+      state.proxiesTab = view;
+    }
+    if (tab === 'rules' || tab === 'logs' || tab === 'connections') {
+      state.currentView = 'network';
+      state.networkTab = tab;
+    }
+    if (tab === 'profiles' || tab === 'nodes') {
+      state.currentView = 'proxies';
+      state.proxiesTab = tab;
+    }
+    syncChrome();
+    renderCurrentView();
+  }
+
+  function start() {
+    // 直接双击打开 HTML 时没有宿主：同源策略挡掉 127.0.0.1 的 API，必须明确引导
+    if (location.protocol === 'file:') {
+      document.body.insertAdjacentHTML('beforeend', '' +
+        '<div style="position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,.74);display:flex;align-items:center;justify-content:center;padding:24px;font-family:Inter,system-ui,sans-serif">' +
+        '<div style="max-width:560px;background:#111;border:1px solid rgba(255,255,255,.12);border-radius:20px;padding:28px 30px;color:#e4e4e7">' +
+        '<div style="font:600 11px/1 ui-monospace,Consolas,monospace;letter-spacing:.14em;color:#fbbf24">FILE:// 模式</div>' +
+        '<h2 style="margin:10px 0 8px;font-size:18px;font-weight:700;color:#fff">这份页面需要本地宿主才能连内核</h2>' +
+        '<p style="margin:0 0 14px;font-size:12.5px;line-height:1.7;color:#a1a1aa">直接打开 HTML 时页面读不到 127.0.0.1 的控制面（同源策略），也不会带本地 UI 标头。请改用宿主启动：</p>' +
+        '<pre style="margin:0 0 14px;padding:12px 14px;background:#080808;border:1px solid rgba(255,255,255,.08);border-radius:12px;font:12px/1.6 ui-monospace,Consolas,monospace;color:#d4d4d8;overflow:auto">cd SiphonGe-Windows\npython app\\webui_host.py</pre>' +
+        '<p style="margin:0;font-size:11.5px;color:#71717a">会自动打开 http://127.0.0.1:17999/ 并建托盘图标；内核启停也在那里的「启动内核」。</p>' +
+        '</div></div>');
+      return;
+    }
+
+    // 先清掉演示数据，避免与真实数据混在一起
+    state.logs = [];
+    state.connections = [];
+    // 60 点 × 2.5s ≈ 2.5 分钟窗口：12 点只有 30 秒，看着像"卡住了"
+    state.trafficHistory = new Array(60).fill(0);
+    state.trafficLabels = [];
+    for (var li = 59; li >= 0; li -= 1) {
+      state.trafficLabels.push(new Date(Date.now() - li * 2500).toTimeString().slice(0, 8));
+    }
+    state.settings.tun.device = 'siphonmi';
+    state.settings.tun.mtu = 1500;
+    state.settings.tun.fakeIpEnabled = false;   // 宿主不传 -tun-fakeip，默认关
+    state.settings.tun.dnsBypass = false;       // 同上
+    state.settings.lastUpdated = '今天 ' + new Date().toTimeString().slice(0, 5);
+    ensurePowerButton();
+
+    Promise.all([loadHostInfo(), loadHostStatus(), loadSysProxy(), loadSubscription()]).then(function () {
+      return tick(true);
+    }).then(function () {
+      if (UI.online) {
+        loadRules();
+        loadProviders();
+        startStream('/logs?level=debug', onLog);
+      }
+      applyDeepLink();
+      paintKpis();
+      paintSyncChip();
+    });
+
+    // 自适应间隔 + 回到前台/恢复网络立刻补一次：后台节流是"画面停住"的常见来源
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden) tick(false);
+    });
+    window.addEventListener('focus', function () { tick(false); });
+    window.addEventListener('online', function () { tick(true); });
+    window.addEventListener('offline', function () { paintSyncChip(); });
+
+    setInterval(function () { loadHostStatus(); loadSysProxy(); }, 5000);
+    setInterval(function () {
+      if (state.currentView === 'network' && state.networkTab === 'rules') loadRules();
+      if (state.currentView === 'proxies' && state.proxiesTab === 'profiles') loadProviders();
+    }, 12000);
+  }
+
+  window.SG = {
+    start: start,
+    req: req,
+    tick: function () { paintKpis(); },
+    // 现场诊断：控制台执行 SG.debug() 就能看到同步链路是否健康
+    debug: function () {
+      return {
+        online: UI.online,
+        lastOkAgeMs: UI.lastOkAt ? Date.now() - UI.lastOkAt : null,
+        lastOkAt: UI.lastOkAt ? new Date(UI.lastOkAt).toTimeString().slice(0, 8) : null,
+        rttMs: UI.rtt,
+        fails: UI.fails,
+        intervalMs: currentInterval(),
+        busy: UI.tickBusy,
+        downBps: Math.round(UI.lastDown),
+        upBps: Math.round(UI.lastUp),
+        conns: UI.totalConns,
+        chart: !!chartOf(),
+        chartPoints: state.trafficHistory.length,
+        chartTail: state.trafficHistory.slice(-5),
+        procMB: UI.proc && UI.proc.core ? UI.proc.core.ws : null,
+        heapInuseMB: state.memory.inuseMB,
+        groups: state.groups.length,
+        nodes: state.nodes.length
+      };
+    }
+  };
+
+  window.addEventListener('DOMContentLoaded', function () {
+    try { start(); } catch (e) { showToast('初始化失败：' + e.message, 'warn'); }
+  });
+})();

@@ -8,6 +8,16 @@ SiphonGe-Windows/build/*.spec
 SiphonGe-Windows/bin/*.exe
 SiphonGe-Windows/bin/*.dll
 
+# 本机运行时产物 / 私有数据：入库会泄露订阅地址与节点口令
+SiphonGe-Windows/bin/config.yaml
+SiphonGe-Windows/bin/subscription.json
+SiphonGe-Windows/bin/sysproxy-state.json
+SiphonGe-Windows/bin/tun.state
+SiphonGe-Windows/bin/backups/
+
+# 监控采样数据（CSV 是压测现场记录，体积随时间增长）
+SiphonGe-Windows/docs/monitor/
+
 # Android
 SiphonGe-Android/.gradle/
 SiphonGe-Android/build/

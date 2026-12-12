@@ -1,0 +1,2153 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SiphonGe — 桌面端控制台</title>
+  <script src="vendor/tailwind-3.4.17.js"></script>
+  <script src="vendor/chart.umd.min.js"></script>
+  <script src="vendor/lucide.min.js"></script>
+  <!-- 字体只做预加载：断网时不会阻塞首屏（此前 Google Fonts 超时会让页面空白 16s） -->
+  <link rel="preload" as="style" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" onload="this.onload=null;this.rel='stylesheet'" />
+  <style>
+    :root {
+      --bg-app: #080808;
+      --bg-surface: #111111;
+      --border-hairline: rgba(255, 255, 255, 0.09);
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background-color: var(--bg-app);
+      color: #F4F4F5;
+      margin: 0;
+      padding: 0;
+      min-height: 100vh;
+      overflow-x: hidden;
+    }
+
+    .font-mono {
+      font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+    }
+
+    .mono-grid-bg {
+      background-color: #080808;
+      background-image: radial-gradient(rgba(255, 255, 255, 0.055) 1px, transparent 1px);
+      background-size: 24px 24px;
+    }
+
+    ::-webkit-scrollbar { width: 5px; height: 5px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.16); border-radius: 999px; }
+    ::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.28); }
+
+    .nav-btn { transition: all 0.16s cubic-bezier(0.2, 0.8, 0.2, 1); }
+    .card-lift { transition: transform 0.18s ease, border-color 0.18s ease; }
+    .card-lift:hover { transform: translateY(-1px); }
+
+    .toggle-track {
+      width: 34px;
+      height: 18px;
+      border-radius: 999px;
+      background: #27272A;
+      position: relative;
+      transition: background 0.2s ease;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .toggle-track.active { background: #FFFFFF; }
+    .toggle-thumb {
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      background: #A1A1AA;
+      position: absolute;
+      top: 3px;
+      left: 3px;
+      transition: transform 0.2s cubic-bezier(0.2, 0.8, 0.2, 1), background 0.2s ease;
+    }
+    .toggle-track.active .toggle-thumb {
+      transform: translateX(16px);
+      background: #09090B;
+    }
+
+    @keyframes pulse-dot {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.4; transform: scale(0.85); }
+    }
+    .live-dot { animation: pulse-dot 2s infinite; }
+
+    @keyframes spin-slow {
+      from { transform: rotate(0deg); }
+      to { transform: rotate(360deg); }
+    }
+    .spinning { animation: spin-slow 0.8s linear infinite; }
+
+    @keyframes viewFadeIn {
+      from { opacity: 0; transform: translateY(4px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+    .view-enter { animation: viewFadeIn 0.18s ease-out; }
+
+    body.theme-light {
+      background-color: #F3F3F5 !important;
+      background-image: radial-gradient(rgba(0, 0, 0, 0.06) 1px, transparent 1px) !important;
+      color: #09090B !important;
+    }
+    body.theme-light #desktopSidebar,
+    body.theme-light #topHeader {
+      background-color: rgba(250, 250, 250, 0.92) !important;
+      border-color: rgba(0, 0, 0, 0.08) !important;
+      color: #09090B !important;
+    }
+    body.theme-light .bg-\[\#111111\],
+    body.theme-light .bg-\[\#121212\],
+    body.theme-light .bg-\[\#141414\],
+    body.theme-light .bg-\[\#151515\],
+    body.theme-light .bg-\[\#171717\],
+    body.theme-light .bg-\[\#18181B\],
+    body.theme-light .bg-\[\#1C1C20\],
+    body.theme-light .bg-\[\#0B0B0B\],
+    body.theme-light .bg-\[\#0C0C0C\],
+    body.theme-light .bg-\[\#0F0F0F\],
+    body.theme-light .bg-\[\#080808\] {
+      background-color: #FFFFFF !important;
+      border-color: rgba(0, 0, 0, 0.09) !important;
+      color: #09090B !important;
+    }
+    .hero-card {
+      background: linear-gradient(145deg, #17171A 0%, #101012 100%);
+      color: #FAFAFA;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+    }
+    body.theme-light .hero-card {
+      background: #FFFFFF !important;
+      color: #09090B !important;
+      border: 1px solid rgba(0, 0, 0, 0.1) !important;
+    }
+    body.theme-light .hero-card .hero-cta-primary {
+      background-color: #09090B !important;
+      color: #FFFFFF !important;
+    }
+    body.theme-light .hero-card .hero-cta-secondary {
+      background-color: rgba(0, 0, 0, 0.06) !important;
+      color: #09090B !important;
+    }
+    body.theme-light .text-white,
+    body.theme-light .text-zinc-100,
+    body.theme-light .text-zinc-200 {
+      color: #09090B !important;
+    }
+    body.theme-light .text-zinc-300,
+    body.theme-light .text-zinc-400 {
+      color: #52525B !important;
+    }
+    body.theme-light .border-white\/\[0\.06\],
+    body.theme-light .border-white\/\[0\.07\],
+    body.theme-light .border-white\/\[0\.08\],
+    body.theme-light .border-white\/\[0\.09\],
+    body.theme-light .border-white\/\[0\.1\],
+    body.theme-light .border-white\/\[0\.12\],
+    body.theme-light .border-white\/\[0\.14\] {
+      border-color: rgba(0, 0, 0, 0.09) !important;
+    }
+    body.theme-light .divide-white\/\[0\.05\] > :not([hidden]) ~ :not([hidden]),
+    body.theme-light .divide-white\/\[0\.06\] > :not([hidden]) ~ :not([hidden]) {
+      border-color: rgba(0, 0, 0, 0.07) !important;
+    }
+    body.theme-light .bg-white\/\[0\.05\],
+    body.theme-light .bg-white\/\[0\.06\],
+    body.theme-light .bg-white\/\[0\.07\],
+    body.theme-light .bg-white\/\[0\.08\] {
+      background-color: rgba(0, 0, 0, 0.05) !important;
+    }
+    body.theme-light #desktopNav .nav-btn.bg-white,
+    body.theme-light #brandLogoBtn {
+      background-color: #09090B !important;
+      color: #FFFFFF !important;
+    }
+    body.theme-light .toggle-track { background: #D4D4D8 !important; }
+    body.theme-light .toggle-track.active { background: #09090B !important; }
+    body.theme-light .toggle-track.active .toggle-thumb { background: #FFFFFF !important; }
+  </style>
+</head>
+<body class="mono-grid-bg text-zinc-100 antialiased selection:bg-white selection:text-black">
+
+  <div id="appShell" class="min-h-screen flex flex-col md:flex-row max-w-[1460px] mx-auto">
+
+    <!-- Left Slim Sidebar (Desktop) -->
+    <aside id="desktopSidebar" class="flex flex-col items-center justify-between w-[68px] py-5 border-r border-white/[0.08] bg-[#0A0A0A]/90 shrink-0 select-none">
+      <div class="flex flex-col items-center gap-6 w-full">
+        <button id="brandLogoBtn" title="SiphonGe 控制台" class="w-10 h-10 rounded-xl border border-white/20 bg-white text-black flex items-center justify-center font-bold text-base tracking-tighter hover:bg-zinc-200 transition">
+          S.
+        </button>
+
+        <nav id="desktopNav" class="flex flex-col items-center gap-2.5 w-full px-3">
+          <button data-view="dashboard" title="概览 (Overview)" class="nav-btn w-10 h-10 rounded-xl flex items-center justify-center">
+            <i data-lucide="layout-dashboard" class="w-[18px] h-[18px]"></i>
+          </button>
+          <button data-view="proxies" title="节点与订阅 (Proxies & Profiles)" class="nav-btn w-10 h-10 rounded-xl flex items-center justify-center">
+            <i data-lucide="globe" class="w-[18px] h-[18px]"></i>
+          </button>
+          <button data-view="network" title="连接 · 规则 · 日志 (Activity)" class="nav-btn w-10 h-10 rounded-xl flex items-center justify-center">
+            <i data-lucide="activity" class="w-[18px] h-[18px]"></i>
+          </button>
+          <button data-view="settings" title="内核与 WinTun 设置 (Settings)" class="nav-btn w-10 h-10 rounded-xl flex items-center justify-center">
+            <i data-lucide="settings" class="w-[18px] h-[18px]"></i>
+          </button>
+        </nav>
+      </div>
+
+      <div class="flex flex-col items-center gap-2.5">
+        <button id="liveStreamToggleBtn" title="暂停/恢复实时数据流" class="w-9 h-9 rounded-xl bg-[#141414] border border-white/[0.1] flex items-center justify-center text-white hover:bg-[#1E1E1E] transition">
+          <i data-lucide="radio" class="w-4 h-4"></i>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Content Column -->
+    <div id="mainColumn" class="flex-1 flex flex-col min-w-0 min-h-0 relative">
+
+      <!-- Top Header Bar -->
+      <header id="topHeader" class="px-4 sm:px-6 pt-3.5 pb-3 flex items-center justify-between gap-3 border-b border-white/[0.07] bg-[#0A0A0A]/85 backdrop-blur-md shrink-0 flex-wrap">
+        <div class="flex items-center gap-2.5 min-w-0">
+          <h1 id="pageTitle" class="text-lg sm:text-xl font-semibold tracking-tight text-white truncate">Overview</h1>
+          <span id="coreVersionBadge" class="hidden sm:inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[11px] font-mono bg-white/[0.06] text-zinc-300 border border-white/[0.08]">
+            <span id="coreHealthDot" class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
+            <span>v1.19.0-SiphonGe</span>
+          </span>
+          <span id="svcStatusBadge" class="hidden lg:inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-mono bg-white/[0.04] text-zinc-400 border border-white/[0.07]" title="siphonge-svc 守护进程与 AF_UNIX IPC 状态">
+            svc:active · retained 0
+          </span>
+        </div>
+
+        <div class="flex items-center gap-2 ml-auto">
+          <!-- Hot Reload Button (PUT /configs) -->
+          <button id="headerHotReloadBtn" title="热重载当前配置 (PUT /configs · 8-17ms 不断流)" class="px-2.5 py-1.5 rounded-xl bg-[#141414] border border-white/[0.12] hover:border-white/30 text-[11px] font-mono text-zinc-200 flex items-center gap-1.5 transition">
+            <i id="headerReloadIcon" data-lucide="rotate-cw" class="w-3.5 h-3.5"></i>
+            <span class="hidden md:inline">热重载</span>
+          </button>
+
+          <!-- Profile Switcher -->
+          <div class="relative">
+            <button id="profileDropdownBtn" class="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[#141414] border border-white/[0.12] hover:border-white/30 text-[11px] text-zinc-100 transition shadow-sm">
+              <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0"></span>
+              <span id="activeProfileName" class="font-mono font-medium max-w-[130px] truncate">Main-Profile.yaml</span>
+              <span id="activeProfileCount" class="px-1.5 py-0.2 rounded-md bg-white/[0.08] text-[10px] font-mono text-zinc-400">48</span>
+              <i data-lucide="chevron-down" class="w-3.5 h-3.5 text-zinc-400"></i>
+            </button>
+            <div id="profileDropdownMenu" class="hidden absolute right-0 mt-2 w-72 rounded-2xl bg-[#121212]/95 backdrop-blur-xl border border-white/[0.14] shadow-[0_20px_50px_rgba(0,0,0,0.85)] p-2 z-40">
+              <div class="flex items-center justify-between px-2 py-1.5 mb-1">
+                <span class="text-[10px] font-mono uppercase tracking-wider text-zinc-500">订阅配置 Profiles</span>
+                <button id="dropdownRefreshAllBtn" title="更新全部订阅并热重载" class="text-[10px] font-mono text-zinc-400 hover:text-white flex items-center gap-1 px-1.5 py-0.5 rounded-md hover:bg-white/[0.06] transition">
+                  <i data-lucide="refresh-cw" class="w-2.5 h-2.5"></i>
+                  <span>更新</span>
+                </button>
+              </div>
+              <div id="profileDropdownItems" class="space-y-1.5"></div>
+              <div class="border-t border-white/[0.08] mt-2 pt-2">
+                <button id="dropdownGoImportBtn" class="w-full py-2 px-3 rounded-xl bg-white/[0.07] hover:bg-white hover:text-black text-xs font-medium text-zinc-100 flex items-center justify-center gap-1.5 transition">
+                  <i data-lucide="plus" class="w-3.5 h-3.5"></i>
+                  <span>导入新订阅 / Provider</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <!-- Dynamic View Container -->
+      <main id="mainContent" class="flex-1 px-6 pb-8 overflow-y-auto min-h-0"></main>
+
+    </div>
+  </div>
+
+  <!-- Connection Inspector Slide-Over Drawer -->
+  <div id="connDrawerOverlay" class="hidden fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex justify-end">
+    <div id="connDrawer" class="w-full max-w-md bg-[#0F0F0F] border-l border-white/[0.12] h-full p-6 flex flex-col justify-between overflow-y-auto">
+      <div>
+        <div class="flex items-center justify-between pb-4 border-b border-white/[0.08]">
+          <div>
+            <p class="text-[11px] uppercase tracking-wider text-zinc-500">连接详情 (track.Default)</p>
+            <h3 id="drawerHost" class="text-base font-semibold text-white font-mono mt-0.5">api.github.com</h3>
+          </div>
+          <button id="closeDrawerBtn" class="w-8 h-8 rounded-lg bg-white/[0.07] hover:bg-white/[0.14] flex items-center justify-center text-zinc-300">
+            <i data-lucide="x" class="w-4 h-4"></i>
+          </button>
+        </div>
+        <div id="drawerBody" class="mt-5 space-y-3 text-xs"></div>
+      </div>
+      <div class="pt-5 border-t border-white/[0.08] flex gap-2.5">
+        <button id="drawerCloseConnBtn" class="flex-1 py-2.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/25 text-xs font-medium transition">
+          断开此连接 (DELETE)
+        </button>
+        <button id="drawerDismissBtn" class="px-4 py-2.5 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] text-zinc-200 text-xs font-medium transition">
+          关闭
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Add Rule Modal (Edits YAML rules & triggers hot reload) -->
+  <div id="addRuleModal" class="hidden fixed inset-0 bg-black/75 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+    <div class="w-full max-w-md rounded-2xl bg-[#121212] border border-white/[0.14] p-6 shadow-2xl">
+      <div class="flex items-center justify-between mb-4">
+        <div>
+          <h3 class="text-base font-semibold text-white">插入分流规则并热重载</h3>
+          <p class="text-[11px] text-zinc-500 mt-0.5">写入当前 YAML 规则表后调用 PUT /configs（不断流切换）</p>
+        </div>
+        <button id="closeRuleModalBtn" class="w-7 h-7 rounded-lg bg-white/[0.07] hover:bg-white/[0.14] flex items-center justify-center text-zinc-400">
+          <i data-lucide="x" class="w-4 h-4"></i>
+        </button>
+      </div>
+      <form id="addRuleForm" class="space-y-4">
+        <div>
+          <label class="block text-xs text-zinc-400 mb-1.5">规则类型</label>
+          <select id="newRuleType" class="w-full bg-[#090909] border border-white/[0.12] rounded-xl px-3 py-2 text-xs text-zinc-100 focus:border-white/50 focus:outline-none">
+            <option value="DOMAIN-SUFFIX">DOMAIN-SUFFIX (域名后缀)</option>
+            <option value="DOMAIN-KEYWORD">DOMAIN-KEYWORD (域名关键字)</option>
+            <option value="GEOSITE">GEOSITE (geosite.dat 分类)</option>
+            <option value="RULE-SET">RULE-SET (rule-provider 集合)</option>
+            <option value="IP-CIDR">IP-CIDR (IP 段)</option>
+            <option value="GEOIP">GEOIP (geoip.dat 国家代码)</option>
+            <option value="DST-PORT">DST-PORT (目标端口/范围)</option>
+          </select>
+        </div>
+        <div>
+          <label class="block text-xs text-zinc-400 mb-1.5">匹配内容</label>
+          <input id="newRulePayload" type="text" required placeholder="例如：cursor.sh / openai / 192.168.0.0/16" class="w-full bg-[#090909] border border-white/[0.12] rounded-xl px-3 py-2 text-xs text-zinc-100 font-mono focus:border-white/50 focus:outline-none" />
+        </div>
+        <div>
+          <label class="block text-xs text-zinc-400 mb-1.5">目标策略</label>
+          <select id="newRulePolicy" class="w-full bg-[#090909] border border-white/[0.12] rounded-xl px-3 py-2 text-xs text-zinc-100 focus:border-white/50 focus:outline-none">
+            <option value="AI / Dev">AI / Dev</option>
+            <option value="Auto Select">Auto Select</option>
+            <option value="Streaming">Streaming</option>
+            <option value="DIRECT">DIRECT (直连)</option>
+            <option value="REJECT">REJECT (拦截)</option>
+          </select>
+        </div>
+        <div class="pt-2 flex justify-end gap-2">
+          <button type="button" id="cancelRuleModalBtn" class="px-4 py-2 rounded-xl bg-white/[0.07] hover:bg-white/[0.12] text-xs text-zinc-300">取消</button>
+          <button type="submit" class="px-4 py-2 rounded-xl bg-white hover:bg-zinc-200 text-xs font-semibold text-black">写入并热重载</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toastContainer" class="fixed bottom-16 md:bottom-5 right-5 z-50 flex flex-col gap-2 pointer-events-none"></div>
+
+  <script>
+    // ==========================================
+    // Application State (Aligned with SiphonGe Core & siphonge-svc)
+    // ==========================================
+    const state = {
+      currentView: 'dashboard',
+      theme: 'dark',           // 'dark' | 'light'
+      mode: 'rule',            // SiphonGe normalizeMode: 'rule' | 'global' | 'direct'
+      tunEnabled: true,
+      sysProxyEnabled: true,
+      liveStream: true,
+      searchQuery: '',
+      activeProfile: 'Main-Profile.yaml',
+      selectedGroupId: 'auto',
+      proxiesTab: 'nodes',     // 'nodes' | 'profiles'
+      networkTab: 'connections', // 'connections' | 'rules' | 'logs'
+      profileImportTab: 'url',
+      ruleFilterType: 'ALL',
+      connFilterPolicy: 'ALL',
+      logFilterLevel: 'ALL',
+      selectedConnId: null,
+      ipMasked: false,
+      asnExpanded: true,
+      ipTesting: false,
+
+      // SiphonGe Service & Core Telemetry (GET /status + GET /memory)
+      svc: {
+        running: true,
+        pid: 4812,
+        mode: 'windows-service',
+        ipcPath: 'C:\\ProgramData\\SiphonGe\\control.sock',
+        coreRunning: true,
+        coreReachable: true,
+        corePid: 11248,
+        version: 'v1.19.0-SiphonGe',
+        restarts: 0
+      },
+      memory: {
+        inuseMB: 38,
+        sysMB: 64,
+        retained: 0,
+        goroutines: 25
+      },
+
+      trafficHistory: [4.2, 5.8, 4.9, 7.6, 8.1, 10.4, 13.2, 11.8, 15.6, 18.6, 16.2, 17.9],
+      trafficLabels: ['14:14', '14:15', '14:16', '14:17', '14:18', '14:19', '14:20', '14:21', '14:22', '14:23', '14:24', '14:25'],
+      downloadSpeed: 18.6,
+      uploadSpeed: 2.4,
+
+      profiles: [
+        { id: 'p1', name: 'Main-Profile.yaml', url: 'https://sub.siphonge.example/api/v1/subscribe?token=8a9f...', nodeCount: 48, usedGB: 142, totalGB: 500, expire: '2027-06-30', updated: '14:10', interval: '12h', crc32: '0x9f2a18c4' },
+        { id: 'p2', name: 'Work-Bypass.yaml', url: 'https://corp-vpn.internal/profiles/dev.yaml', nodeCount: 24, usedGB: 38, totalGB: 200, expire: '2027-12-31', updated: '昨天', interval: '24h', crc32: '0x4b12e901' },
+        { id: 'p3', name: 'Streaming-Plus.yaml', url: 'https://cdn.streamline.net/sub/clash-meta.yaml', nodeCount: 62, usedGB: 310, totalGB: 1000, expire: '2027-03-15', updated: '3 天前', interval: '6h', crc32: '0x7c80d31a' }
+      ],
+
+      // proxy-providers (GET /providers/proxies)
+      proxyProviders: [
+        { name: 'airport-main', type: 'http', count: 32, updated: '14:10', filter: '^(?!.*过期).*$', status: 'ready' },
+        { name: 'home-nodes', type: 'file', count: 16, updated: '昨天', filter: '', status: 'ready' }
+      ],
+
+      // rule-providers (GET /providers/rules)
+      ruleProviders: [
+        { name: 'reject-ads', behavior: 'domain', format: 'mrs', count: 42810, updated: '14:00' },
+        { name: 'cn-cidr', behavior: 'ipcidr', format: 'mrs', count: 19242, updated: '14:00' },
+        { name: 'ai-services', behavior: 'classical', format: 'yaml', count: 148, updated: '昨天' }
+      ],
+
+      // Groups: URLTest / Selector / Fallback / LoadBalance + pinned flag (DELETE /proxies/{name})
+      groups: [
+        { id: 'auto', name: 'Auto Select', type: 'URLTest', activeNodeId: 'hk-01', pinned: false, nodes: ['hk-01', 'hk-02', 'jp-01', 'jp-02', 'sg-01', 'us-01'] },
+        { id: 'stream', name: 'Streaming', type: 'Selector', activeNodeId: 'jp-01', pinned: true, nodes: ['jp-01', 'hk-01', 'sg-01', 'tw-01', 'us-02'] },
+        { id: 'ai', name: 'AI / Dev', type: 'Fallback', activeNodeId: 'us-01', pinned: false, nodes: ['us-01', 'us-02', 'jp-02', 'sg-01'] },
+        { id: 'direct', name: 'Direct', type: 'Direct', activeNodeId: 'direct-0', pinned: false, nodes: ['direct-0'] }
+      ],
+
+      // Nodes aligned with SiphonGe outbound protocols & UDP / dialer-proxy / provider metadata
+      nodes: [
+        { id: 'hk-01', name: 'HK-01 · IEPL 专线', region: 'HK', protocol: 'vless+reality+vision', udp: true, alive: true, latency: 28, load: 34, traffic: '12.4 GB', provider: 'airport-main' },
+        { id: 'hk-02', name: 'HK-02 · BGP 优化', region: 'HK', protocol: 'trojan', udp: true, alive: true, latency: 36, load: 52, traffic: '8.1 GB', provider: 'airport-main' },
+        { id: 'jp-01', name: 'JP-01 · Tokyo 东京', region: 'JP', protocol: 'hysteria2 (bbr)', udp: true, alive: true, latency: 45, load: 28, traffic: '19.6 GB', provider: 'airport-main' },
+        { id: 'jp-02', name: 'JP-02 · Osaka 大阪', region: 'JP', protocol: 'vless+xhttp (xmux)', udp: true, alive: true, latency: 54, load: 41, traffic: '5.3 GB', provider: 'home-nodes' },
+        { id: 'sg-01', name: 'SG-01 · Marina 狮城', region: 'SG', protocol: 'ss2022', udp: true, alive: true, latency: 68, load: 22, traffic: '4.7 GB', provider: 'airport-main' },
+        { id: 'tw-01', name: 'TW-01 · Taipei 台北', region: 'TW', protocol: 'tuic v5 (0-rtt)', udp: true, alive: true, latency: 49, load: 61, traffic: '3.2 GB', provider: 'airport-main' },
+        { id: 'us-01', name: 'US-01 · Silicon 硅谷', region: 'US', protocol: 'vless+reality', udp: true, alive: true, latency: 112, load: 19, traffic: '14.8 GB', dialerProxy: 'HK-01 · IEPL', provider: 'home-nodes' },
+        { id: 'us-02', name: 'US-02 · Los Angeles', region: 'US', protocol: 'vmess+mux.cool', udp: true, alive: true, latency: 138, load: 45, traffic: '6.9 GB', provider: 'airport-main' },
+        { id: 'direct-0', name: 'DIRECT · 本地直连', region: 'CN', protocol: 'Direct', udp: true, alive: true, latency: 2, load: 5, traffic: '42.0 GB', provider: '' }
+      ],
+
+      rules: [
+        { id: 1, type: 'GEOSITE', payload: 'openai', policy: 'AI / Dev', hits: 1420, enabled: true },
+        { id: 2, type: 'DOMAIN-SUFFIX', payload: 'claude.ai', policy: 'AI / Dev', hits: 865, enabled: true },
+        { id: 3, type: 'DOMAIN-SUFFIX', payload: 'github.com', policy: 'Auto Select', hits: 3190, enabled: true },
+        { id: 4, type: 'DOMAIN-KEYWORD', payload: 'youtube', policy: 'Streaming', hits: 2540, enabled: true },
+        { id: 5, type: 'RULE-SET', payload: 'reject-ads', policy: 'REJECT', hits: 4820, enabled: true },
+        { id: 6, type: 'GEOIP', payload: 'CN', policy: 'DIRECT', hits: 18420, enabled: true },
+        { id: 7, type: 'RULE-SET', payload: 'cn-cidr', policy: 'DIRECT', hits: 9410, enabled: true },
+        { id: 8, type: 'IP-CIDR', payload: '192.168.0.0/16', policy: 'DIRECT', hits: 4120, enabled: true },
+        { id: 9, type: 'MATCH', payload: '*', policy: 'Auto Select', hits: 734, enabled: true }
+      ],
+
+      // Connections aligned with internal/api/control.go connItem
+      connections: [
+        { id: 'c1', host: 'youtube.com', network: 'udp', inbound: 'TUN', chains: ['Streaming', 'JP-01 · Tokyo'], node: 'JP-01 · Tokyo', down: '14.5 MB/s', up: '420 KB/s', rule: 'DOMAIN-KEYWORD', rulePayload: 'youtube', duration: '12m 40s', total: '1.24 GB', src: '198.18.0.1:54312', dst: '142.250.196.142:443', dialerProxy: '' },
+        { id: 'c2', host: 'api.github.com', network: 'tcp', inbound: 'SOCKS5', chains: ['Auto Select', 'HK-01 · IEPL'], node: 'HK-01 · IEPL', down: '1.2 MB/s', up: '310 KB/s', rule: 'DOMAIN-SUFFIX', rulePayload: 'github.com', duration: '04m 18s', total: '84.2 MB', src: '127.0.0.1:54890', dst: '140.82.114.6:443', dialerProxy: '' },
+        { id: 'c3', host: 'api.openai.com', network: 'tcp', inbound: 'TUN', chains: ['AI / Dev', 'US-01 · Silicon', 'HK-01 · IEPL'], node: 'US-01 · Silicon', down: '840 KB/s', up: '185 KB/s', rule: 'GEOSITE', rulePayload: 'openai', duration: '01m 52s', total: '19.4 MB', src: '198.18.0.1:55102', dst: '104.18.7.192:443', dialerProxy: 'HK-01 · IEPL' },
+        { id: 'c4', host: 'claude.ai', network: 'tcp', inbound: 'HTTP', chains: ['AI / Dev', 'US-01 · Silicon'], node: 'US-01 · Silicon', down: '320 KB/s', up: '64 KB/s', rule: 'DOMAIN-SUFFIX', rulePayload: 'claude.ai', duration: '08m 05s', total: '41.8 MB', src: '127.0.0.1:55211', dst: '160.79.104.10:443', dialerProxy: 'HK-01 · IEPL' },
+        { id: 'c5', host: 'registry.npmjs.org', network: 'tcp', inbound: 'TUN', chains: ['Auto Select', 'HK-01 · IEPL'], node: 'HK-01 · IEPL', down: '1.7 MB/s', up: '92 KB/s', rule: 'MATCH', rulePayload: '*', duration: '00m 34s', total: '56.0 MB', src: '198.18.0.1:55408', dst: '104.16.25.34:443', dialerProxy: '' },
+        { id: 'c6', host: 'mirrors.tuna.tsinghua.edu.cn', network: 'tcp', inbound: 'TUN', chains: ['DIRECT'], node: 'DIRECT', down: '0 KB/s', up: '0 KB/s', rule: 'GEOIP', rulePayload: 'CN', duration: '02m 10s', total: '112.5 MB', src: '198.18.0.1:55600', dst: '101.6.15.130:443', dialerProxy: '' }
+      ],
+
+      logs: [
+        { time: '14:24:42', level: 'INFO', msg: '[TUN] pv-tun (WinTun + gVisor) active, MTU 1500, Fake-IP 198.19.0.0/16' },
+        { time: '14:24:45', level: 'INFO', msg: '[Reload] 原子快照切换完成 (11 ms): 48 节点 / 9263 规则, retained=0' },
+        { time: '14:24:48', level: 'DEBUG', msg: '[DNS] api.openai.com -> Fake-IP 198.19.0.42 (0.4ms, GEOSITE hit 665ns)' },
+        { time: '14:24:50', level: 'WARN', msg: '[HealthCheck] TW-01 latency spiked to 184ms, keeping HK-01 as Auto Select primary' },
+        { time: '14:24:53', level: 'INFO', msg: '[XUDP] Vision node HK-01 -> 1.1.1.1:53 MUX session established' },
+        { time: '14:24:56', level: 'ERROR', msg: '[UDP] 198.18.0.1:55190 --> stun.l.google.com:19302 timeout after 3000ms' }
+      ],
+
+      // Settings aligned with internal/api/api.go (hot-patchable vs startup flags)
+      settings: {
+        mixedPort: 7890,
+        apiAddr: '127.0.0.1:9090',
+        secret: '',
+        allowLan: false,
+        bindAddress: '127.0.0.1',
+        ipv6: false,
+        dnsMode: 'fake-ip',
+        dohServer: 'https://1.1.1.1/dns-query',
+        lastUpdated: '今天 14:10',
+        tun: {
+          stack: 'gvisor',          // SiphonGe: WinTun + gVisor netstack
+          device: 'pv-tun',         // SiphonGe default -tun-name
+          mtu: 1500,                // SiphonGe default -tun-mtu
+          tunIp: '198.18.0.1',      // SiphonGe -tun-ip
+          fakeIpRange: '198.19.0.0/16', // SiphonGe -tun-fakeip-range
+          tunDns: '1.1.1.1',        // SiphonGe -tun-dns
+          dnsBypass: true,          // SiphonGe -tun-dns-bypass
+          fakeIpEnabled: true,      // SiphonGe -tun-fakeip
+          maxTcp: 2048,
+          maxUdp: 2048
+        }
+      }
+    };
+
+    let trafficChartInstance = null;
+
+    // ==========================================
+    // Helpers
+    // ==========================================
+    function getNode(id) {
+      return state.nodes.find(n => n.id === id) || state.nodes[0];
+    }
+
+    function getIpDetectionData(region) {
+      const map = {
+        JP: {
+          ip: '35.76.211.157',
+          asn: 'AS16509 - Amazon.com, Inc.',
+          domain: 'amazon.com',
+          range: '35.72.0.0 - 35.79.255.255',
+          humanPct: 5.37,
+          botPct: 94.63,
+          source: '广播IP',
+          sourceTone: 'rose',
+          attr: '机房IP',
+          attrTone: 'rose',
+          purity: 28,
+          purityLabel: '28% 中性',
+          geo: [
+            ['Cloudflare', '🇯🇵 Japan, Tokyo, Tokyo'],
+            ['IP2Location', '🇯🇵 Japan, Tokyo, Tokyo'],
+            ['DB-IP', '🇯🇵 Japan, Tokyo, Shibuya City'],
+            ['MaxMind', '🇯🇵 Japan, Tokyo, Tokyo'],
+            ['IPInfo.io', '🇯🇵 Japan, Tokyo, Tokyo']
+          ]
+        },
+        US: {
+          ip: '104.28.214.89',
+          asn: 'AS13335 - Cloudflare, Inc.',
+          domain: 'cloudflare.com',
+          range: '104.28.0.0 - 104.31.255.255',
+          humanPct: 68.40,
+          botPct: 31.60,
+          source: '原生IP',
+          sourceTone: 'emerald',
+          attr: '家宽IP',
+          attrTone: 'emerald',
+          purity: 14,
+          purityLabel: '14% 极佳',
+          geo: [
+            ['Cloudflare', '🇺🇸 United States, CA, San Jose'],
+            ['IP2Location', '🇺🇸 United States, CA, San Jose'],
+            ['DB-IP', '🇺🇸 United States, CA, Santa Clara'],
+            ['MaxMind', '🇺🇸 United States, CA, San Jose'],
+            ['IPInfo.io', '🇺🇸 United States, CA, San Jose']
+          ]
+        },
+        HK: {
+          ip: '103.149.248.42',
+          asn: 'AS132203 - Tencent Cloud',
+          domain: 'tencent.com',
+          range: '103.149.248.0 - 103.149.251.255',
+          humanPct: 42.15,
+          botPct: 57.85,
+          source: '原生IP',
+          sourceTone: 'emerald',
+          attr: '机房IP',
+          attrTone: 'amber',
+          purity: 22,
+          purityLabel: '22% 良好',
+          geo: [
+            ['Cloudflare', '🇭🇰 Hong Kong, Central'],
+            ['IP2Location', '🇭🇰 Hong Kong, Hong Kong'],
+            ['DB-IP', '🇭🇰 Hong Kong, Wan Chai'],
+            ['MaxMind', '🇭🇰 Hong Kong, Hong Kong'],
+            ['IPInfo.io', '🇭🇰 Hong Kong, Hong Kong']
+          ]
+        }
+      };
+      return map[region] || map.HK;
+    }
+
+    function latencyDotClass(ms) {
+      if (ms <= 60) return 'bg-emerald-400';
+      if (ms <= 130) return 'bg-amber-400';
+      return 'bg-rose-400';
+    }
+
+    function latencyDarkBadgeClass(ms) {
+      if (ms <= 60) return 'bg-white/[0.06] text-emerald-400 border-white/[0.1]';
+      if (ms <= 130) return 'bg-white/[0.06] text-amber-400 border-white/[0.1]';
+      return 'bg-white/[0.06] text-rose-400 border-white/[0.1]';
+    }
+
+    function showToast(message, type = 'info') {
+      const container = document.getElementById('toastContainer');
+      const el = document.createElement('div');
+      const colors = type === 'success'
+        ? 'bg-white text-black border-white'
+        : type === 'warn'
+        ? 'bg-[#18181B] border-amber-400/40 text-amber-200'
+        : 'bg-[#18181B] border-white/20 text-zinc-100';
+      el.className = `pointer-events-auto px-4 py-2.5 rounded-xl border text-xs font-medium shadow-2xl flex items-center gap-2 transition-all duration-200 ${colors}`;
+      el.textContent = message;
+      container.appendChild(el);
+      setTimeout(() => {
+        el.style.opacity = '0';
+        el.style.transform = 'translateY(6px)';
+        setTimeout(() => el.remove(), 200);
+      }, 2400);
+    }
+
+    function copyText(text, label) {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).catch(() => {});
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        document.body.appendChild(ta);
+        ta.select();
+        try { document.execCommand('copy'); } catch (e) {}
+        ta.remove();
+      }
+      showToast(label || `已复制: ${text}`, 'success');
+    }
+
+    function triggerHotReload(reason = '配置热重载') {
+      const icon = document.getElementById('headerReloadIcon');
+      if (icon) icon.classList.add('spinning');
+      const ms = Math.floor(Math.random() * 9) + 8; // SiphonGe: 8-17ms
+      setTimeout(() => {
+        if (icon) icon.classList.remove('spinning');
+        state.memory.retained = 0;
+        const nowStr = new Date().toTimeString().slice(0, 8);
+        state.logs.unshift({
+          time: nowStr,
+          level: 'INFO',
+          msg: `[Reload] ${reason}完成 (${ms} ms): 原子切换快照，在途连接 0 中断, retained=0`
+        });
+        syncChrome();
+        showToast(`${reason}完成 (${ms}ms · 不断流)`, 'success');
+        if ((state.currentView === 'network' && state.networkTab === 'logs') || state.currentView === 'dashboard') renderCurrentView();
+      }, 320);
+    }
+
+    // ==========================================
+    // Navigation & Chrome Sync
+    // ==========================================
+    const viewTitles = {
+      dashboard: 'Overview',
+      proxies: 'Proxies & Profiles',
+      network: 'Activity & Rules',
+      settings: 'Settings & WinTun'
+    };
+
+    function syncProfileDropdown() {
+      const activeObj = state.profiles.find(p => p.name === state.activeProfile) || state.profiles[0];
+      const cntBadge = document.getElementById('activeProfileCount');
+      if (cntBadge && activeObj) cntBadge.textContent = String(activeObj.nodeCount);
+
+      const container = document.getElementById('profileDropdownItems');
+      container.innerHTML = state.profiles.map(p => {
+        const isActive = p.name === state.activeProfile;
+        const pct = Math.min(100, Math.round((p.usedGB / p.totalGB) * 100));
+        return `
+          <button data-profile="${p.name}" class="profile-option w-full text-left p-2.5 rounded-xl border transition ${
+            isActive
+              ? 'bg-white/[0.1] border-white/30 text-white'
+              : 'bg-[#0B0B0B]/70 border-white/[0.06] text-zinc-300 hover:bg-white/[0.06] hover:border-white/15'
+          }">
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center gap-2 min-w-0">
+                <span class="w-1.5 h-1.5 rounded-full ${isActive ? 'bg-emerald-400' : 'bg-zinc-600'} shrink-0"></span>
+                <span class="text-xs font-mono font-semibold truncate">${p.name}</span>
+              </div>
+              <span class="shrink-0 px-1.5 py-0.5 rounded-md text-[10px] font-mono ${
+                isActive ? 'bg-white text-black font-semibold' : 'bg-white/[0.06] text-zinc-400'
+              }">${p.nodeCount} 节点</span>
+            </div>
+            <div class="mt-2 flex items-center justify-between gap-2 text-[10px] font-mono text-zinc-500">
+              <div class="flex-1 h-1 rounded-full bg-white/[0.08] overflow-hidden">
+                <div class="h-full rounded-full ${isActive ? 'bg-white' : 'bg-zinc-500'}" style="width: ${pct}%"></div>
+              </div>
+              <span class="shrink-0">${p.usedGB}/${p.totalGB}GB · ${p.updated}</span>
+            </div>
+          </button>
+        `;
+      }).join('');
+
+      container.querySelectorAll('.profile-option').forEach(opt => {
+        opt.addEventListener('click', () => {
+          state.activeProfile = opt.dataset.profile;
+          document.getElementById('profileDropdownMenu').classList.add('hidden');
+          triggerHotReload(`切换配置 ${state.activeProfile}`);
+        });
+      });
+    }
+
+    function syncTheme() {
+      document.body.classList.toggle('theme-light', state.theme === 'light');
+    }
+
+    function syncChrome() {
+      syncTheme();
+      document.getElementById('pageTitle').textContent = viewTitles[state.currentView];
+      syncProfileDropdown();
+
+      const svcBadge = document.getElementById('svcStatusBadge');
+      if (svcBadge) {
+        svcBadge.textContent = `svc:${state.svc.running ? 'active' : 'stopped'} · retained ${state.memory.retained}`;
+      }
+
+      const coreDot = document.getElementById('coreHealthDot');
+      if (coreDot) {
+        coreDot.className = `w-1.5 h-1.5 rounded-full ${state.svc.coreReachable ? 'bg-emerald-400' : 'bg-rose-400'}`;
+      }
+
+      document.querySelectorAll('#desktopNav .nav-btn').forEach(btn => {
+        const active = btn.dataset.view === state.currentView;
+        btn.className = active
+          ? 'nav-btn w-10 h-10 rounded-xl flex items-center justify-center bg-white text-black shadow-lg'
+          : 'nav-btn w-10 h-10 rounded-xl flex items-center justify-center text-zinc-500 hover:text-white hover:bg-white/[0.07]';
+      });
+
+      const liveBtn = document.getElementById('liveStreamToggleBtn');
+      liveBtn.className = state.liveStream
+        ? 'w-9 h-9 rounded-xl bg-white text-black flex items-center justify-center hover:bg-zinc-200 transition'
+        : 'w-9 h-9 rounded-xl bg-[#141414] border border-white/[0.1] flex items-center justify-center text-zinc-500 hover:text-white transition';
+
+      document.getElementById('activeProfileName').textContent = state.activeProfile;
+    }
+
+    function switchView(view) {
+      state.currentView = view;
+      syncChrome();
+      renderCurrentView();
+    }
+
+    // ==========================================
+    // Mode Switcher (Aligned with SiphonGe: rule / global / direct)
+    // ==========================================
+    function renderModeSwitcherHtml() {
+      const modes = [
+        ['rule', '01 Rule 规则'],
+        ['global', '02 Global 全局'],
+        ['direct', '03 Direct 直连']
+      ];
+      return `
+        <div class="flex items-center gap-1.5 flex-wrap">
+          ${modes.map(([m, label]) => `
+            <button data-inline-mode="${m}" class="px-3 py-1.5 rounded-xl text-[11px] font-medium transition ${
+              state.mode === m
+                ? 'bg-white text-black font-semibold shadow-sm'
+                : 'bg-[#121212] text-zinc-400 hover:text-white border border-white/[0.07]'
+            }">${label}</button>
+          `).join('')}
+        </div>
+      `;
+    }
+
+    function bindModeSwitcher(container) {
+      container.querySelectorAll('[data-inline-mode]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          state.mode = btn.dataset.inlineMode;
+          syncChrome();
+          showToast(`PATCH /configs → mode=${state.mode}`, 'success');
+          renderCurrentView();
+        });
+      });
+    }
+
+    // ==========================================
+    // View 1: Overview Dashboard
+    // ==========================================
+    function renderDashboard(container) {
+      const autoGroup = state.groups[0];
+      const primaryNode = getNode(autoGroup.activeNodeId);
+      const q = state.searchQuery.trim().toLowerCase();
+      const filteredConns = state.connections.filter(c =>
+        !q || c.host.toLowerCase().includes(q) || c.node.toLowerCase().includes(q)
+      ).slice(0, 5);
+      const isMob = false;
+
+      const proxyActive = state.sysProxyEnabled || state.tunEnabled;
+      const activePaths = [
+        state.sysProxyEnabled ? `系统代理 :${state.settings.mixedPort}` : null,
+        state.tunEnabled ? `WinTun (${state.settings.tun.device})` : null
+      ].filter(Boolean);
+      const pathSummary = activePaths.length > 0 ? activePaths.join(' + ') : '代理未接管（已暂停）';
+      const shownDown = proxyActive ? state.downloadSpeed.toFixed(1) : '0.0';
+      const shownUp = proxyActive ? state.uploadSpeed.toFixed(1) : '0.0';
+      const shownConns = proxyActive ? state.connections.length : 0;
+
+      const ipInfo = getIpDetectionData(primaryNode.region);
+      const displayIp = state.ipMasked
+        ? ipInfo.ip.split('.').slice(0, 2).join('.') + '.*.*'
+        : ipInfo.ip;
+
+      container.innerHTML = `
+        <div class="space-y-5 pt-4 max-w-5xl mx-auto">
+          <!-- 1. Minimal Control Bar -->
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div class="flex items-center gap-2.5 flex-wrap">
+              <button id="dashSysProxyCard" class="flex items-center gap-2.5 px-3.5 py-2 rounded-2xl border transition ${
+                state.sysProxyEnabled
+                  ? 'bg-[#161619] border-white/30 text-white'
+                  : 'bg-[#111111] border-white/[0.08] text-zinc-400 hover:border-white/20'
+              }">
+                <span class="w-1.5 h-1.5 rounded-full ${state.sysProxyEnabled ? 'bg-emerald-400 live-dot' : 'bg-zinc-600'}"></span>
+                <span class="text-xs font-medium">系统代理</span>
+                <div class="toggle-track ${state.sysProxyEnabled ? 'active' : ''}" style="transform: scale(0.85);"><div class="toggle-thumb"></div></div>
+              </button>
+
+              <button id="dashTunCard" class="flex items-center gap-2.5 px-3.5 py-2 rounded-2xl border transition ${
+                state.tunEnabled
+                  ? 'bg-[#161619] border-white/30 text-white'
+                  : 'bg-[#111111] border-white/[0.08] text-zinc-400 hover:border-white/20'
+              }">
+                <span class="w-1.5 h-1.5 rounded-full ${state.tunEnabled ? 'bg-emerald-400 live-dot' : 'bg-zinc-600'}"></span>
+                <span class="text-xs font-medium">WinTun</span>
+                <div class="toggle-track ${state.tunEnabled ? 'active' : ''}" style="transform: scale(0.85);"><div class="toggle-thumb"></div></div>
+              </button>
+            </div>
+
+            ${renderModeSwitcherHtml()}
+          </div>
+
+          <!-- 2. Minimal Hero Card -->
+          <div class="hero-card rounded-3xl p-5 sm:p-7 shadow-xl transition-opacity ${proxyActive ? '' : 'opacity-75'}">
+            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-5 border-b border-white/[0.08]">
+              <div>
+                <div class="flex items-center gap-2 text-[11px] font-mono ${proxyActive ? 'text-zinc-400' : 'text-amber-400'}">
+                  <span class="w-2 h-2 rounded-full ${proxyActive ? latencyDotClass(primaryNode.latency) : 'bg-zinc-500'}"></span>
+                  <span>${proxyActive ? pathSummary : '代理未接管'}</span>
+                </div>
+                <div class="mt-1.5 flex items-baseline gap-3 flex-wrap">
+                  <h2 id="dashNodeName" class="text-xl sm:text-2xl font-bold tracking-tight text-white">${primaryNode.name}</h2>
+                  <span id="dashLatencyValue" class="text-xs font-mono font-semibold ${proxyActive ? 'text-emerald-400' : 'text-zinc-400'}">${primaryNode.latency === '—' ? '—' : primaryNode.latency + ' ms'}</span>
+                </div>
+              </div>
+
+              <div class="flex items-center gap-2">
+                <button id="dashRePingBtn" class="hero-cta-primary px-3.5 py-2 rounded-xl bg-white text-black hover:bg-zinc-200 text-xs font-semibold flex items-center gap-1.5 transition">
+                  <i data-lucide="zap" class="w-3.5 h-3.5"></i>
+                  <span>测速</span>
+                </button>
+                <button id="dashGoProxiesBtn" class="hero-cta-secondary px-3.5 py-2 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] text-zinc-100 text-xs font-medium transition">
+                  切换节点
+                </button>
+              </div>
+            </div>
+
+            <div class="grid grid-cols-2 ${isMob ? '' : 'sm:grid-cols-4'} gap-5 pt-5">
+              <div>
+                <div class="text-[11px] text-zinc-500">下行速率</div>
+                <div id="kpiDown" class="mt-1 text-xl sm:text-2xl font-bold font-mono tracking-tight text-white">${shownDown} <span class="text-xs font-normal text-zinc-500">MB/s</span></div>
+              </div>
+              <div>
+                <div class="text-[11px] text-zinc-500">上行速率</div>
+                <div id="kpiUp" class="mt-1 text-xl sm:text-2xl font-bold font-mono tracking-tight text-white">${shownUp} <span class="text-xs font-normal text-zinc-500">MB/s</span></div>
+              </div>
+              <div>
+                <div class="text-[11px] text-zinc-500">活跃连接</div>
+                <div id="kpiConns" class="mt-1 text-xl sm:text-2xl font-bold font-mono tracking-tight text-white">${shownConns} <span class="text-xs font-normal text-zinc-500">条</span></div>
+              </div>
+              <div>
+                <div class="text-[11px] text-zinc-500">内存占用</div>
+                <div id="kpiMem" class="mt-1 text-xl sm:text-2xl font-bold font-mono tracking-tight text-white">${state.memory.inuseMB} <span class="text-xs font-normal text-zinc-500">MB</span></div>
+              </div>
+            </div>
+
+            <!-- Minimal Exit IP Type & Purity Strip -->
+            ${(() => {
+              const badgeCls = tone => tone === 'emerald'
+                ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
+                : tone === 'amber'
+                ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                : 'bg-rose-500/80 text-white border-rose-400/40';
+              return `
+              <div class="mt-5 pt-4 border-t border-white/[0.07] grid grid-cols-1 ${isMob ? '' : 'md:grid-cols-12'} gap-4 items-center">
+                <div class="${isMob ? '' : 'md:col-span-6'} space-y-1 min-w-0">
+                  <div class="flex items-center gap-2 flex-wrap">
+                    <span class="text-[11px] text-zinc-500">出口 IP</span>
+                    <span id="exitIpValue" class="text-xs font-mono font-semibold text-sky-400">${displayIp}</span>
+                    <div class="flex items-center gap-1">
+                      <button id="toggleMaskIpBtn" title="隐藏/显示 IP" class="w-5 h-5 rounded-md bg-white/[0.06] hover:bg-white/[0.12] flex items-center justify-center text-zinc-400 hover:text-white transition">
+                        <i data-lucide="${state.ipMasked ? 'eye-off' : 'eye'}" class="w-3 h-3"></i>
+                      </button>
+                      <button id="copyExitIpBtn" title="复制 IP" class="w-5 h-5 rounded-md bg-white/[0.06] hover:bg-white/[0.12] flex items-center justify-center text-zinc-400 hover:text-white transition">
+                        <i data-lucide="copy" class="w-3 h-3"></i>
+                      </button>
+                      <button id="refreshIpBtn" title="重新检测出口 IP" class="w-5 h-5 rounded-md bg-white/[0.06] hover:bg-white/[0.12] flex items-center justify-center text-zinc-400 hover:text-white transition">
+                        <i id="refreshIpIcon" data-lucide="refresh-cw" class="w-3 h-3 ${state.ipTesting ? 'spinning' : ''}"></i>
+                      </button>
+                    </div>
+                  </div>
+                  <div class="text-[11px] font-mono text-zinc-400 truncate">
+                    ${ipInfo.asn} · ${ipInfo.geo[0][1]}
+                  </div>
+                </div>
+
+                <div class="${isMob ? '' : 'md:col-span-6'} space-y-2">
+                  <div class="flex items-center justify-between gap-2 flex-wrap text-[10px]">
+                    <div class="flex items-center gap-1.5">
+                      <span class="text-zinc-500">来源</span>
+                      <span class="px-2 py-0.5 rounded-md font-semibold border ${badgeCls(ipInfo.sourceTone)}">${ipInfo.source}</span>
+                      <span class="text-zinc-500 ml-1">属性</span>
+                      <span class="px-2 py-0.5 rounded-md font-semibold border ${badgeCls(ipInfo.attrTone)}">${ipInfo.attr}</span>
+                    </div>
+                    <div class="flex items-center gap-1.5">
+                      <span class="text-zinc-500">纯净度</span>
+                      <span class="px-2 py-0.5 rounded-md bg-lime-500 text-black font-bold font-mono">${ipInfo.purityLabel}</span>
+                    </div>
+                  </div>
+                  <div class="relative pt-1">
+                    <div class="grid grid-cols-6 h-1.5 rounded-full overflow-hidden gap-0.5">
+                      <div class="bg-emerald-700"></div>
+                      <div class="bg-emerald-500"></div>
+                      <div class="bg-lime-500"></div>
+                      <div class="bg-amber-400"></div>
+                      <div class="bg-orange-500"></div>
+                      <div class="bg-rose-600"></div>
+                    </div>
+                    <div class="absolute top-0 -translate-x-1/2 w-2 h-2.5 bg-white rounded-sm shadow" style="left: ${ipInfo.purity}%"></div>
+                  </div>
+                </div>
+              </div>
+              `;
+            })()}
+          </div>
+
+          <!-- 3. Clean 2-Column Bottom Row: Throughput Chart + Strategy Groups -->
+          <div class="grid grid-cols-1 ${isMob ? '' : 'lg:grid-cols-12'} gap-5 items-start">
+            <div class="${isMob ? '' : 'lg:col-span-7'} rounded-3xl bg-[#111111] border border-white/[0.08] p-5 sm:p-6 flex flex-col justify-between">
+              <div class="flex items-center justify-between mb-4">
+                <div>
+                  <h3 class="text-sm font-semibold text-white">实时流量</h3>
+                  <p class="text-[11px] text-zinc-500 mt-0.5">下行吞吐 (MB/s)</p>
+                </div>
+                <span class="px-2.5 py-0.5 rounded-lg bg-white/[0.06] text-[11px] font-mono text-zinc-300 uppercase">${state.mode}</span>
+              </div>
+              <div class="relative h-48 sm:h-52">
+                <canvas id="trafficChart"></canvas>
+              </div>
+            </div>
+
+            <div class="${isMob ? '' : 'lg:col-span-5'} rounded-3xl bg-[#111111] border border-white/[0.08] p-5 sm:p-6 flex flex-col justify-between">
+              <div class="flex items-center justify-between mb-3.5">
+                <h3 class="text-sm font-semibold text-white">策略组</h3>
+                <button id="dashGoAllProxiesBtn" class="text-[11px] text-zinc-400 hover:text-white transition">全部 →</button>
+              </div>
+              <div class="space-y-2.5">
+                ${state.groups.map(g => {
+                  const node = getNode(g.activeNodeId);
+                  return `
+                    <button data-group-jump="${g.id}" data-gid="${g.id}" class="w-full flex items-center justify-between px-3.5 py-2.5 rounded-2xl bg-[#161618] hover:bg-[#1D1D20] border border-white/[0.05] hover:border-white/20 transition text-left">
+                      <div class="min-w-0">
+                        <div class="flex items-center gap-2">
+                          <span data-gdot="${g.id}" class="w-1.5 h-1.5 rounded-full ${latencyDotClass(node.latency)} shrink-0"></span>
+                          <span class="text-xs font-medium text-white truncate">${g.name}</span>
+                        </div>
+                        <div data-gnode="${g.id}" class="text-[11px] text-zinc-500 truncate pl-3.5 mt-0.5">${node.name}</div>
+                      </div>
+                      <span data-glat="${g.id}" class="shrink-0 ml-2 text-[11px] font-mono text-zinc-300">${node.latency === '—' ? '—' : node.latency + 'ms'}</span>
+                    </button>
+                  `;
+                }).join('')}
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+
+            bindModeSwitcher(container);
+      document.getElementById('dashSysProxyCard').addEventListener('click', () => {
+        state.sysProxyEnabled = !state.sysProxyEnabled;
+        syncChrome();
+        showToast(state.sysProxyEnabled ? 'POST /sysproxy/enable → 系统代理已接管' : 'POST /sysproxy/disable → 已还原系统代理');
+        renderCurrentView();
+      });
+      document.getElementById('dashTunCard').addEventListener('click', () => {
+        state.tunEnabled = !state.tunEnabled;
+        syncChrome();
+        showToast(state.tunEnabled ? 'POST /core/tun → pv-tun 已启用' : 'POST /core/tun → pv-tun 已关闭', state.tunEnabled ? 'success' : 'warn');
+        renderCurrentView();
+      });
+      document.getElementById('toggleMaskIpBtn').addEventListener('click', () => {
+        state.ipMasked = !state.ipMasked;
+        renderCurrentView();
+      });
+      document.getElementById('copyExitIpBtn').addEventListener('click', () => {
+        const ip = getIpDetectionData(primaryNode.region).ip;
+        copyText(ip, `已复制出口 IP: ${ip}`);
+      });
+      document.getElementById('refreshIpBtn').addEventListener('click', () => {
+        if (state.ipTesting) return;
+        state.ipTesting = true;
+        renderCurrentView();
+        setTimeout(() => {
+          state.ipTesting = false;
+          showToast('出口 IP 纯净度与多库位置检测完成', 'success');
+          if (state.currentView === 'dashboard') renderCurrentView();
+        }, 550);
+      });
+      document.getElementById('dashGoProxiesBtn').addEventListener('click', () => { state.proxiesTab = 'nodes'; switchView('proxies'); });
+      document.getElementById('dashGoAllProxiesBtn').addEventListener('click', () => { state.proxiesTab = 'nodes'; switchView('proxies'); });
+      document.getElementById('dashRePingBtn').addEventListener('click', () => runLatencyTest());
+
+      container.querySelectorAll('[data-group-jump]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          state.selectedGroupId = btn.dataset.groupJump;
+          switchView('proxies');
+        });
+      });
+
+      container.querySelectorAll('[data-conn-open]').forEach(btn => {
+        btn.addEventListener('click', () => openConnDrawer(btn.dataset.connOpen));
+      });
+
+      initDashboardCharts();
+    }
+
+    function initDashboardCharts() {
+      if (trafficChartInstance) trafficChartInstance.destroy();
+      const tCtx = document.getElementById('trafficChart');
+      if (!tCtx) return;
+
+      const isLight = state.theme === 'light';
+      trafficChartInstance = new Chart(tCtx, {
+        type: 'line',
+        data: {
+          labels: state.trafficLabels,
+          datasets: [{
+            label: 'Download (MB/s)',
+            data: state.trafficHistory,
+            borderColor: isLight ? '#09090B' : '#FFFFFF',
+            borderWidth: 2,
+            tension: 0.38,
+            pointRadius: 2,
+            pointBackgroundColor: isLight ? '#09090B' : '#FFFFFF',
+            fill: true,
+            backgroundColor: isLight ? 'rgba(9, 9, 11, 0.08)' : 'rgba(255, 255, 255, 0.08)'
+          }]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          animation: false,
+          normalized: true,
+          interaction: { mode: 'index', intersect: false },
+          spanGaps: true,
+          plugins: {
+            legend: { display: false },
+            tooltip: {
+              backgroundColor: '#09090B',
+              titleColor: '#A1A1AA',
+              bodyColor: '#FFFFFF',
+              borderColor: 'rgba(255,255,255,0.16)',
+              borderWidth: 1,
+              displayColors: false,
+              padding: 10
+            }
+          },
+          scales: {
+            x: {
+              grid: { display: false },
+              ticks: { color: isLight ? '#52525B' : '#71717A', font: { size: 10 }, maxTicksLimit: 6, autoSkip: true, maxRotation: 0 }
+            },
+            y: {
+              grid: { color: isLight ? 'rgba(0,0,0,0.06)' : 'rgba(255,255,255,0.06)' },
+              ticks: { color: isLight ? '#52525B' : '#71717A', font: { size: 10 }, maxTicksLimit: 4 },
+              beginAtZero: true,
+              grace: '10%'
+            }
+          }
+        }
+      });
+    }
+
+    // ==========================================
+    // View 2: Proxies & Groups (ClearPin + UDP + DialerProxy)
+    // ==========================================
+    function renderProxies(container) {
+      const isProfilesTab = state.proxiesTab === 'profiles';
+      const tabHeader = `
+        <div class="flex items-center justify-between gap-3 flex-wrap">
+          <div class="inline-flex items-center gap-1 bg-[#111111] border border-white/[0.08] p-1 rounded-2xl">
+            <button data-proxies-tab="nodes" class="px-4 py-1.5 rounded-xl text-xs font-medium transition ${!isProfilesTab ? 'bg-white text-black font-semibold' : 'text-zinc-400 hover:text-white'}">节点与策略组</button>
+            <button data-proxies-tab="profiles" class="px-4 py-1.5 rounded-xl text-xs font-medium transition ${isProfilesTab ? 'bg-white text-black font-semibold' : 'text-zinc-400 hover:text-white'}">订阅与配置 (${state.profiles.length})</button>
+          </div>
+        </div>
+      `;
+
+      if (isProfilesTab) {
+        renderProfilesBody(container, tabHeader);
+        container.querySelectorAll('[data-proxies-tab]').forEach(btn => {
+          btn.addEventListener('click', () => { state.proxiesTab = btn.dataset.proxiesTab; renderCurrentView(); });
+        });
+        return;
+      }
+
+      const activeGroup = state.groups.find(g => g.id === state.selectedGroupId) || state.groups[0];
+      const groupNodes = activeGroup.nodes.map(id => getNode(id));
+      const isMob = false;
+      const supportsAuto = activeGroup.type === 'URLTest' || activeGroup.type === 'Fallback' || activeGroup.type === 'LoadBalance';
+
+      container.innerHTML = `
+        <div class="space-y-5 pt-4 max-w-5xl mx-auto">
+          ${tabHeader}
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div class="flex items-center gap-1.5 flex-wrap">
+              ${state.groups.map(g => {
+                const isSel = g.id === activeGroup.id;
+                return `
+                  <button data-select-group="${g.id}" class="px-3.5 py-2 rounded-2xl text-xs font-medium transition flex items-center gap-1.5 ${
+                    isSel ? 'bg-white text-black font-semibold' : 'bg-[#111111] border border-white/[0.08] text-zinc-300 hover:border-white/25'
+                  }">
+                    <span>${g.name}</span>
+                    <span class="opacity-60 font-mono text-[10px]">${g.nodes.length}</span>
+                  </button>
+                `;
+              }).join('')}
+            </div>
+            <div class="flex items-center gap-2">
+              ${supportsAuto && activeGroup.pinned ? `
+                <button id="clearGroupPinBtn" title="恢复自动选路 (DELETE /proxies/${activeGroup.name})" class="px-3.5 py-2 rounded-3xl bg-[#111111] border border-white/[0.08] hover:border-white/30 text-xs text-zinc-200 transition">
+                  恢复自动
+                </button>
+              ` : ''}
+              <button id="proxiesTestAllBtn" class="flex items-center gap-1.5 px-3.5 py-2 rounded-2xl bg-white text-black hover:bg-zinc-200 text-xs font-semibold transition">
+                <i data-lucide="zap" class="w-3.5 h-3.5"></i>
+                <span>测速</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 ${isMob ? '' : 'sm:grid-cols-2 lg:grid-cols-3'} gap-3.5">
+            ${groupNodes.map(n => {
+              const isSelected = activeGroup.activeNodeId === n.id;
+              return `
+                <button data-select-node="${n.id}" class="card-lift text-left rounded-3xl p-4 sm:p-5 border transition ${
+                  isSelected
+                    ? 'bg-[#18181B] text-white border-white/50 shadow-xl'
+                    : 'bg-[#111111] text-white border-white/[0.08] hover:border-white/25'
+                }">
+                  <div class="flex items-start justify-between gap-2">
+                    <div class="min-w-0">
+                      <div class="flex items-center gap-1.5 flex-wrap">
+                        <span class="text-xs font-semibold truncate">${n.name}</span>
+                        ${isSelected ? '<span class="px-1.5 py-0.5 rounded-md text-[9px] font-semibold bg-white text-black">当前</span>' : ''}
+                      </div>
+                      <div class="mt-1.5 text-[11px] font-mono text-zinc-400 truncate">
+                        ${n.protocol}${n.udp ? ' · UDP' : ''}${n.dialerProxy ? ' · via ' + n.dialerProxy : ''}
+                      </div>
+                    </div>
+                    <span class="shrink-0 text-xs font-mono font-semibold ${n.latency <= 60 ? 'text-emerald-400' : n.latency <= 130 ? 'text-amber-400' : 'text-rose-400'}">
+                      ${n.alive ? n.latency + ' ms' : 'Timeout'}
+                    </span>
+                  </div>
+                  <div class="mt-4">
+                    <div class="h-1 rounded-full overflow-hidden bg-white/[0.07]">
+                      <div class="h-full rounded-full bg-white/80" style="width: ${n.load}%"></div>
+                    </div>
+                  </div>
+                </button>
+              `;
+            }).join('')}
+          </div>
+        </div>
+      `;
+
+      container.querySelectorAll('[data-select-group]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          state.selectedGroupId = btn.dataset.selectGroup;
+          renderCurrentView();
+        });
+      });
+
+      const clearPinBtn = document.getElementById('clearGroupPinBtn');
+      if (clearPinBtn) {
+        clearPinBtn.addEventListener('click', () => {
+          activeGroup.pinned = false;
+          const best = activeGroup.nodes.map(id => getNode(id)).sort((a, b) => a.latency - b.latency)[0];
+          if (best) activeGroup.activeNodeId = best.id;
+          showToast(`已恢复自动选路 (${best ? best.name : ''})`, 'success');
+          renderCurrentView();
+        });
+      }
+
+      container.querySelectorAll('[data-select-node]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          activeGroup.activeNodeId = btn.dataset.selectNode;
+          if (supportsAuto) activeGroup.pinned = true;
+          const picked = getNode(activeGroup.activeNodeId);
+          showToast(`已切换至 ${picked.name}`, 'success');
+          renderCurrentView();
+        });
+      });
+
+      container.querySelectorAll('[data-proxies-tab]').forEach(btn => { btn.addEventListener('click', () => { state.proxiesTab = btn.dataset.proxiesTab; renderCurrentView(); }); });
+      document.getElementById('proxiesTestAllBtn').addEventListener('click', () => runLatencyTest(activeGroup.name));
+    }
+
+    // ==========================================
+    // View 3: Subscriptions & Proxy Providers
+    // ==========================================
+    function renderProfilesBody(container, tabHeader = '') {
+      const isMob = false;
+      const isUrlTab = state.profileImportTab === 'url';
+
+      container.innerHTML = `
+        <div class="space-y-5 pt-4 max-w-5xl mx-auto">
+          ${tabHeader}
+          <!-- Minimal Tabbed Import Card -->
+          <div class="hero-card rounded-3xl p-5 sm:p-6 shadow-xl">
+            <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
+              <div>
+                <h2 class="text-sm sm:text-base font-bold text-white">导入订阅与配置</h2>
+                <p class="text-[11px] text-zinc-400 mt-0.5">导入后自动原子切换，不断开当前连接</p>
+              </div>
+              <div class="flex items-center gap-1 bg-[#0A0A0A] p-1 rounded-xl border border-white/[0.08]">
+                <button id="tabImportUrl" class="px-3 py-1 rounded-lg text-xs font-medium transition ${isUrlTab ? 'bg-white text-black font-semibold' : 'text-zinc-400 hover:text-white'}">订阅链接</button>
+                <button id="tabImportLocal" class="px-3 py-1 rounded-lg text-xs font-medium transition ${!isUrlTab ? 'bg-white text-black font-semibold' : 'text-zinc-400 hover:text-white'}">本地 / 剪贴板</button>
+              </div>
+            </div>
+
+            ${isUrlTab ? `
+              <form id="importUrlForm" class="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+                <div class="sm:col-span-6">
+                  <label class="block text-[11px] text-zinc-400 mb-1">订阅链接 (URL)</label>
+                  <input id="subUrlInput" type="url" required placeholder="https://example.com/subscribe?token=..." class="w-full bg-[#080808] border border-white/[0.12] rounded-xl px-3 py-2 text-xs font-mono text-white placeholder-zinc-600 focus:border-white/50 focus:outline-none" />
+                </div>
+                <div class="sm:col-span-3">
+                  <label class="block text-[11px] text-zinc-400 mb-1">配置名称</label>
+                  <input id="subNameInput" type="text" placeholder="My-Sub.yaml" class="w-full bg-[#080808] border border-white/[0.12] rounded-xl px-3 py-2 text-xs font-mono text-white focus:border-white/50 focus:outline-none" />
+                </div>
+                <div class="sm:col-span-3 flex items-center gap-2">
+                  <select id="subIntervalInput" class="flex-1 bg-[#080808] border border-white/[0.12] rounded-xl px-2.5 py-2 text-xs text-white focus:outline-none">
+                    <option value="6h">6h</option>
+                    <option value="12h" selected>12h</option>
+                    <option value="24h">24h</option>
+                  </select>
+                  <button type="submit" class="hero-cta-primary px-4 py-2 rounded-xl bg-white hover:bg-zinc-200 text-black text-xs font-semibold shrink-0 transition">
+                    导入
+                  </button>
+                </div>
+              </form>
+            ` : `
+              <div class="space-y-3">
+                <textarea id="yamlPasteInput" rows="3" placeholder="粘贴 YAML 内容或 vless:// / hy2:// / tuic:// 节点链接..." class="w-full bg-[#080808] border border-white/[0.1] rounded-xl p-3 text-xs font-mono text-zinc-200 placeholder-zinc-600 focus:border-white/40 focus:outline-none"></textarea>
+                <div class="flex items-center justify-between gap-2">
+                  <label class="px-3 py-1.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] text-xs text-zinc-200 cursor-pointer flex items-center gap-1.5 transition">
+                    <i data-lucide="file-up" class="w-3.5 h-3.5"></i>
+                    <span>选择 .yaml 文件</span>
+                    <input id="yamlFileInput" type="file" accept=".yaml,.yml,.txt" class="hidden" />
+                  </label>
+                  <button id="importPasteBtn" class="hero-cta-primary px-4 py-1.5 rounded-xl bg-white hover:bg-zinc-200 text-black text-xs font-semibold transition">
+                    解析并导入
+                  </button>
+                </div>
+              </div>
+            `}
+          </div>
+
+          <!-- Installed Profiles -->
+          <div class="grid grid-cols-1 ${isMob ? '' : 'md:grid-cols-3'} gap-4">
+            ${state.profiles.map(p => {
+              const active = p.name === state.activeProfile;
+              const pct = Math.min(100, Math.round((p.usedGB / p.totalGB) * 100));
+              return `
+                <div class="rounded-3xl p-5 border transition flex flex-col justify-between ${
+                  active ? 'bg-[#18181B] border-white/50 shadow-lg' : 'bg-[#111111] border-white/[0.08]'
+                }">
+                  <div>
+                    <div class="flex items-center justify-between gap-2">
+                      <div class="flex items-center gap-2 min-w-0">
+                        <span class="text-xs font-semibold font-mono text-white truncate">${p.name}</span>
+                        ${active ? '<span class="px-1.5 py-0.5 rounded bg-white text-black text-[9px] font-semibold shrink-0">当前</span>' : ''}
+                      </div>
+                      <button data-del-profile="${p.id}" class="text-zinc-500 hover:text-rose-400 shrink-0" title="删除">
+                        <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
+                      </button>
+                    </div>
+                    <div class="mt-4">
+                      <div class="flex justify-between text-[11px] text-zinc-400 font-mono mb-1.5">
+                        <span>${p.usedGB} / ${p.totalGB} GB</span>
+                        <span>${p.nodeCount} 节点</span>
+                      </div>
+                      <div class="h-1 rounded-full bg-white/[0.07] overflow-hidden">
+                        <div class="h-full rounded-full bg-white" style="width: ${pct}%"></div>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="mt-4 pt-3 border-t border-white/[0.06] flex items-center justify-between text-[11px]">
+                    <span class="text-zinc-500 font-mono">${p.updated}</span>
+                    <div class="flex items-center gap-1.5">
+                      <button data-refresh-profile="${p.id}" class="px-2.5 py-1 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-zinc-300 transition">更新</button>
+                      ${!active ? `<button data-use-profile="${p.name}" class="px-2.5 py-1 rounded-lg bg-white text-black font-semibold hover:bg-zinc-200 transition">启用</button>` : ''}
+                    </div>
+                  </div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+
+          <!-- Compact Proxy Providers -->
+          <div class="rounded-3xl bg-[#111111] border border-white/[0.08] p-5">
+            <div class="flex items-center justify-between mb-3">
+              <h3 class="text-sm font-semibold text-white">Proxy Providers</h3>
+              <span class="text-[11px] font-mono text-zinc-500">${state.proxyProviders.length} 个外部节点集</span>
+            </div>
+            <div class="grid grid-cols-1 ${isMob ? '' : 'md:grid-cols-2'} gap-3">
+              ${state.proxyProviders.map(pv => `
+                <div class="rounded-2xl bg-[#0B0B0B] border border-white/[0.06] px-4 py-3 flex items-center justify-between gap-3">
+                  <div class="min-w-0">
+                    <div class="text-xs font-mono font-semibold text-white truncate">${pv.name} <span class="text-zinc-500 font-normal">(${pv.type})</span></div>
+                    <div class="text-[11px] font-mono text-zinc-500 mt-0.5">${pv.count} 节点 · ${pv.updated}</div>
+                  </div>
+                  <button data-refresh-provider="${pv.name}" class="shrink-0 px-3 py-1 rounded-lg bg-white/[0.07] hover:bg-white hover:text-black text-[11px] font-medium text-zinc-200 transition">
+                    更新
+                  </button>
+                </div>
+              `).join('')}
+            </div>
+          </div>
+        </div>
+      `;
+
+      document.getElementById('tabImportUrl').addEventListener('click', () => {
+        state.profileImportTab = 'url';
+        renderCurrentView();
+      });
+      document.getElementById('tabImportLocal').addEventListener('click', () => {
+        state.profileImportTab = 'local';
+        renderCurrentView();
+      });
+
+      const urlForm = document.getElementById('importUrlForm');
+      if (urlForm) {
+        urlForm.addEventListener('submit', e => {
+          e.preventDefault();
+          const url = document.getElementById('subUrlInput').value.trim();
+          let name = document.getElementById('subNameInput').value.trim();
+          if (!name) name = `Sub-${state.profiles.length + 1}.yaml`;
+          if (!name.endsWith('.yaml') && !name.endsWith('.yml')) name += '.yaml';
+          const interval = document.getElementById('subIntervalInput').value;
+
+          state.profiles.unshift({
+            id: 'p' + Date.now(),
+            name,
+            url,
+            nodeCount: Math.floor(Math.random() * 40) + 16,
+            usedGB: 12,
+            totalGB: 500,
+            expire: '2027-12-31',
+            updated: '刚刚',
+            interval,
+            crc32: '0x' + Math.floor(Math.random() * 0xffffffff).toString(16).padStart(8, '0')
+          });
+          state.activeProfile = name;
+          triggerHotReload(`导入订阅 ${name}`);
+          renderCurrentView();
+        });
+      }
+
+      const yamlFile = document.getElementById('yamlFileInput');
+      if (yamlFile) {
+        yamlFile.addEventListener('change', e => {
+          const file = e.target.files[0];
+          if (!file) return;
+          state.profiles.unshift({
+            id: 'p' + Date.now(),
+            name: file.name,
+            url: 'local://imported-file',
+            nodeCount: 28,
+            usedGB: 0,
+            totalGB: 500,
+            expire: '永久',
+            updated: '刚刚',
+            interval: '手动',
+            crc32: '0x' + Math.floor(Math.random() * 0xffffffff).toString(16).padStart(8, '0')
+          });
+          state.activeProfile = file.name;
+          triggerHotReload(`导入本地文件 ${file.name}`);
+          renderCurrentView();
+        });
+      }
+
+      const pasteBtn = document.getElementById('importPasteBtn');
+      if (pasteBtn) {
+        pasteBtn.addEventListener('click', () => {
+          const text = document.getElementById('yamlPasteInput').value.trim();
+          if (!text) {
+            showToast('请先粘贴 YAML 或节点 URI', 'warn');
+            return;
+          }
+          const name = `Clipboard-${state.profiles.length + 1}.yaml`;
+          state.profiles.unshift({
+            id: 'p' + Date.now(),
+            name,
+            url: 'clipboard://yaml',
+            nodeCount: 18,
+            usedGB: 0,
+            totalGB: 500,
+            expire: '本地',
+            updated: '刚刚',
+            interval: '手动',
+            crc32: '0x' + Math.floor(Math.random() * 0xffffffff).toString(16).padStart(8, '0')
+          });
+          state.activeProfile = name;
+          triggerHotReload(`解析剪贴板 ${name}`);
+          renderCurrentView();
+        });
+      }
+
+      container.querySelectorAll('[data-use-profile]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          state.activeProfile = btn.dataset.useProfile;
+          triggerHotReload(`切换配置 ${state.activeProfile}`);
+          renderCurrentView();
+        });
+      });
+
+      container.querySelectorAll('[data-refresh-profile]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const p = state.profiles.find(x => x.id === btn.dataset.refreshProfile);
+          if (p) p.updated = '刚刚';
+          triggerHotReload(`更新订阅 ${p ? p.name : ''}`);
+          renderCurrentView();
+        });
+      });
+
+      container.querySelectorAll('[data-refresh-provider]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const pv = state.proxyProviders.find(x => x.name === btn.dataset.refreshProvider);
+          if (pv) pv.updated = '刚刚';
+          triggerHotReload(`更新 Provider ${btn.dataset.refreshProvider}`);
+          renderCurrentView();
+        });
+      });
+
+      container.querySelectorAll('[data-del-profile]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          if (state.profiles.length <= 1) {
+            showToast('至少保留一个订阅配置', 'warn');
+            return;
+          }
+          state.profiles = state.profiles.filter(x => x.id !== btn.dataset.delProfile);
+          if (!state.profiles.some(x => x.name === state.activeProfile)) {
+            state.activeProfile = state.profiles[0].name;
+          }
+          syncChrome();
+          showToast('订阅配置已删除');
+          renderCurrentView();
+        });
+      });
+    }
+
+    // ==========================================
+    // View 5: Rules & Rule-Providers (GEOSITE / RULE-SET / MRS)
+    // ==========================================
+    function renderNetwork(container) {
+      const tab = state.networkTab;
+      const netTabs = `
+        <div class="flex items-center justify-between gap-3 flex-wrap">
+          <div class="inline-flex items-center gap-1 bg-[#111111] border border-white/[0.08] p-1 rounded-2xl">
+            <button data-network-tab="connections" class="px-4 py-1.5 rounded-xl text-xs font-medium transition ${tab === 'connections' ? 'bg-white text-black font-semibold' : 'text-zinc-400 hover:text-white'}">实时连接 (${state.connections.length})</button>
+            <button data-network-tab="rules" class="px-4 py-1.5 rounded-xl text-xs font-medium transition ${tab === 'rules' ? 'bg-white text-black font-semibold' : 'text-zinc-400 hover:text-white'}">分流规则 (${state.rules.length})</button>
+            <button data-network-tab="logs" class="px-4 py-1.5 rounded-xl text-xs font-medium transition ${tab === 'logs' ? 'bg-white text-black font-semibold' : 'text-zinc-400 hover:text-white'}">运行日志 (${state.logs.length})</button>
+          </div>
+        </div>
+      `;
+      if (tab === 'rules') renderRules(container, netTabs);
+      else if (tab === 'logs') renderLogs(container, netTabs);
+      else renderConnections(container, netTabs);
+
+      container.querySelectorAll('[data-network-tab]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          state.networkTab = btn.dataset.networkTab;
+          renderCurrentView();
+        });
+      });
+    }
+
+    function renderRules(container, netTabs = '') {
+      const q = state.searchQuery.trim().toLowerCase();
+      const filtered = state.rules.filter(r => {
+        const matchType = state.ruleFilterType === 'ALL' || r.type === state.ruleFilterType;
+        const matchQ = !q || r.payload.toLowerCase().includes(q) || r.policy.toLowerCase().includes(q);
+        return matchType && matchQ;
+      });
+      const isMob = false;
+      const types = ['ALL', 'GEOSITE', 'RULE-SET', 'DOMAIN-SUFFIX', 'DOMAIN-KEYWORD', 'GEOIP', 'IP-CIDR', 'MATCH'];
+
+      container.innerHTML = `
+        <div class="space-y-5 pt-4 max-w-5xl mx-auto">
+          ${netTabs}
+          <div class="flex flex-wrap items-center justify-between gap-2.5">
+            <div class="flex items-center gap-1.5 flex-wrap">
+              ${types.map(t => `
+                <button data-rule-type="${t}" class="px-2.5 py-1 rounded-lg text-[11px] font-mono transition ${
+                  state.ruleFilterType === t ? 'bg-white text-black font-semibold' : 'bg-white/[0.05] text-zinc-400 hover:text-white'
+                }">${t}</button>
+              `).join('')}
+            </div>
+            <button id="openAddRuleBtn" class="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white hover:bg-zinc-200 text-black text-xs font-semibold transition">
+              <i data-lucide="plus" class="w-3.5 h-3.5"></i>
+              <span>插入规则</span>
+            </button>
+          </div>
+
+          <div class="rounded-3xl bg-[#111111] border border-white/[0.08] overflow-hidden">
+            <div class="overflow-x-auto">
+              <table class="w-full text-left text-xs">
+                <thead class="bg-white/[0.03] text-zinc-400 border-b border-white/[0.07]">
+                  <tr>
+                    <th class="py-3 px-4 font-medium">类型</th>
+                    <th class="py-3 px-4 font-medium">匹配规则</th>
+                    <th class="py-3 px-4 font-medium">目标策略</th>
+                    <th class="py-3 px-4 font-medium text-right">命中</th>
+                    <th class="py-3 px-4 font-medium text-right">配置操作</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-white/[0.05]">
+                  ${filtered.map(r => `
+                    <tr class="hover:bg-white/[0.03] transition ${r.enabled ? '' : 'opacity-40'}">
+                      <td class="py-3 px-4 font-mono text-[11px] text-zinc-300 whitespace-nowrap">${r.type}</td>
+                      <td class="py-3 px-4 font-mono text-white">${r.payload}</td>
+                      <td class="py-3 px-4 whitespace-nowrap">
+                        <span class="px-2 py-0.5 rounded-md text-[11px] font-mono ${
+                          r.policy === 'REJECT' ? 'bg-rose-500/15 text-rose-300' :
+                          r.policy === 'DIRECT' ? 'bg-white/15 text-white' :
+                          'bg-white/[0.07] text-zinc-200'
+                        }">${r.policy}</span>
+                      </td>
+                      <td class="py-3 px-4 text-right font-mono text-zinc-400">${r.hits.toLocaleString()}</td>
+                      <td class="py-3 px-4 text-right whitespace-nowrap">
+                        <div class="inline-flex items-center gap-2">
+                          <button data-toggle-rule="${r.id}" class="text-xs text-zinc-400 hover:text-white underline">${r.enabled ? '禁用' : '启用'}</button>
+                          <button data-del-rule="${r.id}" class="text-zinc-500 hover:text-rose-400" title="删除并热重载">
+                            <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Rule Providers -->
+          <div class="rounded-3xl bg-[#111111] border border-white/[0.08] p-5">
+            <div class="flex items-center justify-between mb-3">
+              <div>
+                <h3 class="text-sm font-semibold text-white">Rule Providers (RULE-SET / MRS 二进制集合)</h3>
+                <p class="text-[11px] text-zinc-500">支持 domain / ipcidr / classical 与 yaml / text / mrs 格式，平均匹配耗时 665 ns</p>
+              </div>
+              <span class="text-[11px] font-mono text-zinc-500">GET /providers/rules</span>
+            </div>
+            <div class="grid grid-cols-1 ${isMob ? '' : 'md:grid-cols-3'} gap-3">
+              ${state.ruleProviders.map(rp => `
+                <div class="rounded-xl bg-[#0B0B0B] border border-white/[0.07] p-3.5 flex items-center justify-between gap-2">
+                  <div class="min-w-0">
+                    <div class="flex items-center gap-1.5">
+                      <span class="text-xs font-mono font-semibold text-white truncate">${rp.name}</span>
+                      <span class="px-1.5 py-0.5 rounded bg-white/[0.07] text-[10px] font-mono text-zinc-300">${rp.format}</span>
+                    </div>
+                    <div class="text-[11px] font-mono text-zinc-500 mt-1">${rp.behavior} · ${rp.count.toLocaleString()} 条 · ${rp.updated}</div>
+                  </div>
+                  <button data-refresh-ruleprov="${rp.name}" class="shrink-0 px-2.5 py-1.5 rounded-lg bg-white/[0.07] hover:bg-white hover:text-black text-[11px] font-medium text-zinc-200 transition">
+                    更新
+                  </button>
+                </div>
+              `).join('')}
+            </div>
+          </div>
+        </div>
+      `;
+
+      container.querySelectorAll('[data-rule-type]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          state.ruleFilterType = btn.dataset.ruleType;
+          renderCurrentView();
+        });
+      });
+
+      document.getElementById('openAddRuleBtn').addEventListener('click', () => {
+        document.getElementById('addRuleModal').classList.remove('hidden');
+      });
+
+      container.querySelectorAll('[data-toggle-rule]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const r = state.rules.find(x => x.id === Number(btn.dataset.toggleRule));
+          if (r) r.enabled = !r.enabled;
+          triggerHotReload('更新规则状态');
+          renderCurrentView();
+        });
+      });
+
+      container.querySelectorAll('[data-del-rule]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          state.rules = state.rules.filter(x => x.id !== Number(btn.dataset.delRule));
+          triggerHotReload('删除规则');
+          renderCurrentView();
+        });
+      });
+
+      container.querySelectorAll('[data-refresh-ruleprov]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const rp = state.ruleProviders.find(x => x.name === btn.dataset.refreshRuleprov);
+          if (rp) rp.updated = '刚刚';
+          triggerHotReload(`PUT /providers/rules/${btn.dataset.refreshRuleprov}`);
+          renderCurrentView();
+        });
+      });
+    }
+
+    // ==========================================
+    // View 6: Connections (TCP/UDP, Inbound Type, Chains)
+    // ==========================================
+    function renderConnections(container, netTabs = '') {
+      const q = state.searchQuery.trim().toLowerCase();
+      const filtered = state.connections.filter(c => {
+        const isDirect = c.chains[0] === 'DIRECT';
+        const matchP = state.connFilterPolicy === 'ALL' ||
+          (state.connFilterPolicy === 'Direct' ? isDirect : !isDirect);
+        const matchQ = !q || c.host.toLowerCase().includes(q) || c.node.toLowerCase().includes(q) || c.inbound.toLowerCase().includes(q);
+        return matchP && matchQ;
+      });
+
+      container.innerHTML = `
+        <div class="space-y-5 pt-4 max-w-5xl mx-auto">
+          ${netTabs}
+          <div class="flex flex-wrap items-center justify-between gap-2.5">
+            <div class="flex items-center gap-1.5">
+              ${['ALL', 'Proxy', 'Direct'].map(p => `
+                <button data-conn-filter="${p}" class="px-3 py-1 rounded-lg text-xs font-medium transition ${
+                  state.connFilterPolicy === p ? 'bg-white text-black font-semibold' : 'bg-white/[0.05] text-zinc-400 hover:text-white'
+                }">${p === 'ALL' ? '全部连接' : p}</button>
+              `).join('')}
+            </div>
+            <button id="closeAllConnsBtn" class="px-3 py-1.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/25 text-xs font-medium transition">
+              断开全部 (DELETE /connections)
+            </button>
+          </div>
+
+          <div class="rounded-3xl bg-[#111111] border border-white/[0.08] overflow-hidden">
+            ${filtered.length === 0 ? `
+              <div class="py-12 text-center text-xs text-zinc-500">当前没有符合条件的活跃连接</div>
+            ` : `
+              <div class="overflow-x-auto">
+                <table class="w-full text-left text-xs">
+                  <thead class="bg-white/[0.03] text-zinc-400 border-b border-white/[0.07]">
+                    <tr>
+                      <th class="py-3 px-4 font-medium">目标域名</th>
+                      <th class="py-3 px-4 font-medium">协议 / 入站</th>
+                      <th class="py-3 px-4 font-medium">链路 Chains</th>
+                      <th class="py-3 px-4 font-medium text-right">下行 / 上行</th>
+                      <th class="py-3 px-4 font-medium text-right">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody class="divide-y divide-white/[0.05]">
+                    ${filtered.map(c => `
+                      <tr data-open-conn="${c.id}" class="hover:bg-white/[0.04] cursor-pointer transition">
+                        <td class="py-3 px-4 font-mono text-white">${c.host}</td>
+                        <td class="py-3 px-4 whitespace-nowrap font-mono text-[11px] text-zinc-400">
+                          <span class="uppercase text-zinc-200">${c.network}</span> · ${c.inbound}
+                        </td>
+                        <td class="py-3 px-4 whitespace-nowrap">
+                          <span class="px-2 py-0.5 rounded-md bg-white/[0.07] text-zinc-200 font-mono text-[11px]">${c.chains.join(' → ')}</span>
+                        </td>
+                        <td class="py-3 px-4 text-right font-mono text-white whitespace-nowrap">${c.down} <span class="text-zinc-500">/ ${c.up}</span></td>
+                        <td class="py-3 px-4 text-right whitespace-nowrap">
+                          <button data-kill-conn="${c.id}" class="px-2.5 py-1 rounded-lg bg-white/[0.07] hover:bg-rose-500/25 hover:text-rose-200 text-zinc-300 text-[11px] transition">断开</button>
+                        </td>
+                      </tr>
+                    `).join('')}
+                  </tbody>
+                </table>
+              </div>
+            `}
+          </div>
+        </div>
+      `;
+
+      container.querySelectorAll('[data-conn-filter]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          state.connFilterPolicy = btn.dataset.connFilter;
+          renderCurrentView();
+        });
+      });
+
+      document.getElementById('closeAllConnsBtn').addEventListener('click', () => {
+        state.connections = [];
+        showToast('DELETE /connections → 已断开全部活跃连接', 'warn');
+        renderCurrentView();
+      });
+
+      container.querySelectorAll('[data-kill-conn]').forEach(btn => {
+        btn.addEventListener('click', e => {
+          e.stopPropagation();
+          state.connections = state.connections.filter(c => c.id !== btn.dataset.killConn);
+          showToast('连接已断开');
+          renderCurrentView();
+        });
+      });
+
+      container.querySelectorAll('[data-open-conn]').forEach(row => {
+        row.addEventListener('click', () => openConnDrawer(row.dataset.openConn));
+      });
+    }
+
+    // ==========================================
+    // View 7: Logs
+    // ==========================================
+    function renderLogs(container, netTabs = '') {
+      const q = state.searchQuery.trim().toLowerCase();
+      const filtered = state.logs.filter(l => {
+        const matchLv = state.logFilterLevel === 'ALL' || l.level === state.logFilterLevel;
+        const matchQ = !q || l.msg.toLowerCase().includes(q);
+        return matchLv && matchQ;
+      });
+
+      const levelColors = {
+        INFO: 'text-white',
+        DEBUG: 'text-zinc-400',
+        WARN: 'text-amber-400',
+        ERROR: 'text-rose-400'
+      };
+
+      container.innerHTML = `
+        <div class="space-y-5 pt-4 max-w-5xl mx-auto">
+          ${netTabs}
+          <div class="flex flex-wrap items-center justify-between gap-2.5">
+            <div class="flex items-center gap-1.5 flex-wrap">
+              ${['ALL', 'INFO', 'DEBUG', 'WARN', 'ERROR'].map(lv => `
+                <button data-log-lv="${lv}" class="px-2.5 py-1 rounded-lg text-[11px] font-mono transition ${
+                  state.logFilterLevel === lv ? 'bg-white text-black font-semibold' : 'bg-white/[0.05] text-zinc-400 hover:text-white'
+                }">${lv}</button>
+              `).join('')}
+            </div>
+            <button id="clearLogsBtn" class="px-3 py-1.5 rounded-xl bg-white/[0.07] hover:bg-white/[0.12] text-xs text-zinc-200">清空日志</button>
+          </div>
+
+          <div class="rounded-3xl bg-[#111111] border border-white/[0.08] p-5 font-mono text-xs space-y-2.5 max-h-[560px] overflow-y-auto">
+            ${filtered.length === 0 ? '<div class="text-zinc-500 py-8 text-center">暂无日志记录</div>' : filtered.map(l => `
+              <div class="flex items-start gap-2.5 leading-relaxed">
+                <span class="text-zinc-600 shrink-0">${l.time}</span>
+                <span class="w-11 shrink-0 font-semibold ${levelColors[l.level] || 'text-zinc-300'}">${l.level}</span>
+                <span class="text-zinc-300 break-all">${l.msg}</span>
+              </div>
+            `).join('')}
+          </div>
+        </div>
+      `;
+
+      container.querySelectorAll('[data-log-lv]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          state.logFilterLevel = btn.dataset.logLv;
+          renderCurrentView();
+        });
+      });
+
+      document.getElementById('clearLogsBtn').addEventListener('click', () => {
+        state.logs = [];
+        showToast('日志已清空');
+        renderCurrentView();
+      });
+    }
+
+    // ==========================================
+    // View 8: Settings, WinTun & siphonge-svc
+    // ==========================================
+    function renderSettings(container) {
+      const s = state.settings;
+      const t = s.tun;
+      const isMob = false;
+
+      container.innerHTML = `
+        <div class="space-y-5 pt-4 max-w-5xl mx-auto">
+          <!-- Appearance & Service Overview -->
+          <div class="grid grid-cols-1 ${isMob ? '' : 'lg:grid-cols-2'} gap-4">
+            <div class="rounded-3xl bg-[#111111] border border-white/[0.08] p-4 sm:p-5 flex items-center justify-between gap-4">
+              <div class="flex items-center gap-3">
+                <div class="w-9 h-9 rounded-xl bg-white/[0.08] border border-white/[0.1] flex items-center justify-center text-white">
+                  <i data-lucide="${state.theme === 'light' ? 'sun' : 'moon'}" class="w-4 h-4"></i>
+                </div>
+                <div>
+                  <h2 class="text-sm font-semibold text-white">外观与深浅主题</h2>
+                  <p class="text-[11px] text-zinc-500 mt-0.5">当前：${state.theme === 'light' ? '浅色极简 (Light)' : '深色极简 (Dark)'}</p>
+                </div>
+              </div>
+              <div class="flex items-center gap-1.5 bg-[#080808] p-1 rounded-xl border border-white/[0.08]">
+                <button id="setThemeDarkBtn" class="px-3 py-1.5 rounded-lg text-xs font-medium transition ${state.theme === 'dark' ? 'bg-white text-black font-semibold' : 'text-zinc-400 hover:text-white'}">深色</button>
+                <button id="setThemeLightBtn" class="px-3 py-1.5 rounded-lg text-xs font-medium transition ${state.theme === 'light' ? 'bg-white text-black font-semibold' : 'text-zinc-400 hover:text-white'}">浅色</button>
+              </div>
+            </div>
+
+            <div class="rounded-3xl bg-[#111111] border border-white/[0.08] p-4 sm:p-5 flex items-center justify-between gap-3">
+              <div class="min-w-0">
+                <div class="flex items-center gap-2">
+                  <h2 class="text-sm font-semibold text-white">siphonge-svc 守护进程</h2>
+                  <span class="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-400 text-[10px] font-mono">PID ${state.svc.pid}</span>
+                </div>
+                <p class="text-[11px] font-mono text-zinc-500 mt-0.5 truncate">IPC: ${state.svc.ipcPath}</p>
+              </div>
+              <button id="settingsRestartCoreBtn" class="shrink-0 px-3 py-1.5 rounded-xl bg-white/[0.07] hover:bg-white hover:text-black text-xs font-medium text-zinc-200 transition">
+                重启内核 (PID ${state.svc.corePid})
+              </button>
+            </div>
+          </div>
+
+          <!-- WinTun Virtual Interface Configuration Card -->
+          <div class="rounded-3xl bg-[#111111] border border-white/[0.08] p-5">
+            <div class="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-white/[0.08]">
+              <div class="flex items-center gap-3">
+                <div class="w-9 h-9 rounded-xl ${state.tunEnabled ? 'bg-white text-black' : 'bg-white/[0.06] text-zinc-400'} flex items-center justify-center transition">
+                  <i data-lucide="shield" class="w-4 h-4"></i>
+                </div>
+                <div>
+                  <div class="flex items-center gap-2 flex-wrap">
+                    <h2 class="text-sm sm:text-base font-semibold text-white">WinTun 虚拟网卡配置</h2>
+                    <span class="px-2 py-0.5 rounded-md text-[10px] font-mono ${state.tunEnabled ? 'bg-white text-black font-semibold' : 'bg-white/[0.06] text-zinc-400'}">
+                      ${state.tunEnabled ? 'RUNNING · ' + t.device : 'DISABLED'}
+                    </span>
+                  </div>
+                  <p class="text-[11px] text-zinc-500 mt-0.5">开关实时热生效 (PATCH /configs)；网卡名 / MTU / Fake-IP 网段需重启内核生效</p>
+                </div>
+              </div>
+              <button id="setTunEnableBtn" class="toggle-track ${state.tunEnabled ? 'active' : ''}"><div class="toggle-thumb"></div></button>
+            </div>
+
+            <div class="grid grid-cols-1 ${isMob ? '' : 'lg:grid-cols-12'} gap-5 pt-4">
+              <div class="${isMob ? '' : 'lg:col-span-7'} space-y-3.5">
+                <div class="grid grid-cols-2 gap-3">
+                  <div>
+                    <label class="block text-xs text-zinc-400 mb-1.5">协议栈 (固定内核)</label>
+                    <div class="py-2 px-3 rounded-xl text-xs font-mono bg-[#080808] text-zinc-200 border border-white/[0.1]">
+                      WinTun + gVisor netstack
+                    </div>
+                  </div>
+                  <div>
+                    <label class="block text-xs text-zinc-400 mb-1.5">虚拟网卡名 (-tun-name)</label>
+                    <input id="setTunDevice" type="text" value="${t.device}" class="w-full bg-[#080808] border border-white/[0.12] rounded-xl px-3 py-2 text-xs font-mono text-white focus:border-white/50 focus:outline-none" />
+                  </div>
+                </div>
+
+                <div class="grid grid-cols-2 gap-3">
+                  <div>
+                    <label class="block text-xs text-zinc-400 mb-1.5">网卡地址 (-tun-ip)</label>
+                    <input id="setTunIp" type="text" value="${t.tunIp}" class="w-full bg-[#080808] border border-white/[0.12] rounded-xl px-3 py-2 text-xs font-mono text-white focus:border-white/50 focus:outline-none" />
+                  </div>
+                  <div>
+                    <label class="block text-xs text-zinc-400 mb-1.5">MTU 大小 (-tun-mtu)</label>
+                    <input id="setTunMtu" type="number" value="${t.mtu}" class="w-full bg-[#080808] border border-white/[0.12] rounded-xl px-3 py-2 text-xs font-mono text-white focus:border-white/50 focus:outline-none" />
+                  </div>
+                </div>
+
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label class="block text-xs text-zinc-400 mb-1.5">Fake-IP 网段 (-tun-fakeip-range)</label>
+                    <input id="setTunFakeRange" type="text" value="${t.fakeIpRange}" class="w-full bg-[#080808] border border-white/[0.12] rounded-xl px-3 py-2 text-xs font-mono text-white focus:border-white/50 focus:outline-none" />
+                  </div>
+                  <div>
+                    <label class="block text-xs text-zinc-400 mb-1.5">并发上限 (TCP / UDP)</label>
+                    <input id="setTunLimits" type="text" value="${t.maxTcp} / ${t.maxUdp}" readonly class="w-full bg-[#080808] border border-white/[0.1] rounded-xl px-3 py-2 text-xs font-mono text-zinc-400 focus:outline-none" />
+                  </div>
+                </div>
+              </div>
+
+              <div class="${isMob ? '' : 'lg:col-span-5'} flex flex-col justify-between bg-[#0B0B0B] border border-white/[0.07] rounded-2xl p-4 space-y-3">
+                <div class="space-y-3">
+                  <div class="flex items-center justify-between py-1">
+                    <div>
+                      <div class="text-xs font-medium text-white">Fake-IP 域名映射 (-tun-fakeip)</div>
+                      <div class="text-[10px] text-zinc-500">使 DOMAIN 规则在 TUN 路径生效</div>
+                    </div>
+                    <button id="setTunFakeIpBtn" class="toggle-track ${t.fakeIpEnabled ? 'active' : ''}"><div class="toggle-thumb"></div></button>
+                  </div>
+
+                  <div class="flex items-center justify-between py-1.5 border-t border-white/[0.06]">
+                    <div>
+                      <div class="text-xs font-medium text-white">系统 DNS 直连旁路 (-tun-dns-bypass)</div>
+                      <div class="text-[10px] text-zinc-500">走物理链路防止 DNS 重试风暴</div>
+                    </div>
+                    <button id="setTunDnsBypassBtn" class="toggle-track ${t.dnsBypass ? 'active' : ''}"><div class="toggle-thumb"></div></button>
+                  </div>
+                </div>
+
+                <div class="pt-3 border-t border-white/[0.06] flex justify-end">
+                  <button id="saveTunBtn" class="w-full sm:w-auto px-4 py-2 rounded-xl bg-white hover:bg-zinc-200 text-xs font-semibold text-black transition">
+                    保存参数并重启内核生效
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Inbound Hot-Rebind & External Controller -->
+          <div class="grid grid-cols-1 ${isMob ? '' : 'lg:grid-cols-2'} gap-4">
+            <div class="rounded-3xl bg-[#111111] border border-white/[0.08] p-5 space-y-4">
+              <div class="flex items-center justify-between">
+                <h2 class="text-sm sm:text-base font-semibold text-white">入站监听器 (运行期热换绑)</h2>
+                <span class="px-2 py-0.5 rounded bg-white/[0.07] text-[10px] font-mono text-zinc-300">PATCH /configs</span>
+              </div>
+              <div class="grid grid-cols-2 gap-3">
+                <div>
+                  <label class="block text-xs text-zinc-400 mb-1.5">混合端口 (mixed-port)</label>
+                  <input id="setMixedPort" type="number" value="${s.mixedPort}" class="w-full bg-[#080808] border border-white/[0.12] rounded-xl px-3 py-2 text-xs font-mono text-white focus:border-white/50 focus:outline-none" />
+                </div>
+                <div>
+                  <label class="block text-xs text-zinc-400 mb-1.5">绑定地址 (bind-address)</label>
+                  <input id="setBindAddr" type="text" value="${s.bindAddress}" class="w-full bg-[#080808] border border-white/[0.12] rounded-xl px-3 py-2 text-xs font-mono text-white focus:border-white/50 focus:outline-none" />
+                </div>
+              </div>
+
+              <div class="flex items-center justify-between py-2 border-t border-white/[0.07]">
+                <div>
+                  <div class="text-xs font-medium text-white">允许局域网连接 (allow-lan)</div>
+                  <div class="text-[10px] text-zinc-500">开启后监听 0.0.0.0 并自动同步系统代理端口</div>
+                </div>
+                <button id="setAllowLanBtn" class="toggle-track ${s.allowLan ? 'active' : ''}"><div class="toggle-thumb"></div></button>
+              </div>
+
+              <div class="flex items-center justify-between py-2 border-t border-white/[0.07]">
+                <div>
+                  <div class="text-xs font-medium text-white">IPv6 支持</div>
+                  <div class="text-[10px] text-zinc-500">接管 ::/1 与 8000::/1 流量</div>
+                </div>
+                <button id="setIpv6Btn" class="toggle-track ${s.ipv6 ? 'active' : ''}"><div class="toggle-thumb"></div></button>
+              </div>
+            </div>
+
+            <div class="rounded-3xl bg-[#111111] border border-white/[0.08] p-5 space-y-4 flex flex-col justify-between">
+              <div class="space-y-3.5">
+                <h2 class="text-sm sm:text-base font-semibold text-white">External Controller 与 DNS</h2>
+                <div class="grid grid-cols-2 gap-3">
+                  <div>
+                    <label class="block text-xs text-zinc-400 mb-1.5">控制面地址 (-api)</label>
+                    <input id="setApiAddr" type="text" value="${s.apiAddr}" class="w-full bg-[#080808] border border-white/[0.12] rounded-xl px-3 py-2 text-xs font-mono text-white focus:border-white/50 focus:outline-none" />
+                  </div>
+                  <div>
+                    <label class="block text-xs text-zinc-400 mb-1.5">Secret (Bearer)</label>
+                    <input id="setApiSecret" type="password" value="${s.secret}" placeholder="留空表示无鉴权" class="w-full bg-[#080808] border border-white/[0.12] rounded-xl px-3 py-2 text-xs font-mono text-white focus:border-white/50 focus:outline-none" />
+                  </div>
+                </div>
+                <div>
+                  <label class="block text-xs text-zinc-400 mb-1.5">上游 DoH 服务器</label>
+                  <input id="setDoh" type="text" value="${s.dohServer}" class="w-full bg-[#080808] border border-white/[0.12] rounded-xl px-3 py-2 text-xs font-mono text-white focus:border-white/50 focus:outline-none" />
+                </div>
+              </div>
+
+              <div class="pt-3 border-t border-white/[0.07] flex items-center justify-between gap-2">
+                <span class="text-[11px] text-zinc-500">更新: <span class="font-mono text-zinc-300">${s.lastUpdated}</span></span>
+                <div class="flex gap-2">
+                  <button id="updateSubBtn" class="px-3 py-2 rounded-xl bg-white/[0.07] hover:bg-white/[0.14] text-xs text-zinc-200 transition">热重载 (PUT)</button>
+                  <button id="saveSettingsBtn" class="px-3.5 py-2 rounded-xl bg-white hover:bg-zinc-200 text-xs font-semibold text-black transition">热应用监听 (PATCH)</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+
+      document.getElementById('setThemeDarkBtn').addEventListener('click', () => {
+        state.theme = 'dark';
+        syncChrome();
+        renderCurrentView();
+        showToast('已切换至深色极简主题');
+      });
+      document.getElementById('setThemeLightBtn').addEventListener('click', () => {
+        state.theme = 'light';
+        syncChrome();
+        renderCurrentView();
+        showToast('已切换至浅色极简主题');
+      });
+      document.getElementById('settingsRestartCoreBtn').addEventListener('click', () => {
+        state.svc.restarts += 1;
+        state.svc.corePid = Math.floor(Math.random() * 20000) + 10000;
+        showToast(`POST /core/restart → 内核已重启 (PID ${state.svc.corePid})`, 'success');
+        renderCurrentView();
+      });
+      document.getElementById('setTunEnableBtn').addEventListener('click', () => {
+        state.tunEnabled = !state.tunEnabled;
+        syncChrome();
+        showToast(state.tunEnabled ? 'PATCH /configs → tun.enable=true' : 'PATCH /configs → tun.enable=false', state.tunEnabled ? 'success' : 'warn');
+        renderCurrentView();
+      });
+      document.getElementById('setTunFakeIpBtn').addEventListener('click', () => {
+        t.fakeIpEnabled = !t.fakeIpEnabled;
+        renderCurrentView();
+      });
+      document.getElementById('setTunDnsBypassBtn').addEventListener('click', () => {
+        t.dnsBypass = !t.dnsBypass;
+        renderCurrentView();
+      });
+      document.getElementById('saveTunBtn').addEventListener('click', () => {
+        t.device = document.getElementById('setTunDevice').value.trim() || 'pv-tun';
+        t.tunIp = document.getElementById('setTunIp').value.trim() || '198.18.0.1';
+        t.mtu = Number(document.getElementById('setTunMtu').value) || 1500;
+        t.fakeIpRange = document.getElementById('setTunFakeRange').value.trim() || '198.19.0.0/16';
+        state.svc.corePid = Math.floor(Math.random() * 20000) + 10000;
+        showToast(`WinTun 参数已保存并重启内核 (${t.device} · MTU ${t.mtu})`, 'success');
+        renderCurrentView();
+      });
+      document.getElementById('setAllowLanBtn').addEventListener('click', () => {
+        s.allowLan = !s.allowLan;
+        renderCurrentView();
+      });
+      document.getElementById('setIpv6Btn').addEventListener('click', () => {
+        s.ipv6 = !s.ipv6;
+        renderCurrentView();
+      });
+      document.getElementById('updateSubBtn').addEventListener('click', () => {
+        s.lastUpdated = '刚刚';
+        triggerHotReload(`PUT /configs (${state.activeProfile})`);
+        renderCurrentView();
+      });
+      document.getElementById('saveSettingsBtn').addEventListener('click', () => {
+        s.mixedPort = Number(document.getElementById('setMixedPort').value) || 7890;
+        s.bindAddress = document.getElementById('setBindAddr').value.trim() || '127.0.0.1';
+        s.apiAddr = document.getElementById('setApiAddr').value.trim() || '127.0.0.1:9090';
+        s.secret = document.getElementById('setApiSecret').value;
+        s.dohServer = document.getElementById('setDoh').value;
+        showToast(`PATCH /configs → 监听已热换绑至 ${s.allowLan ? '0.0.0.0' : s.bindAddress}:${s.mixedPort}`, 'success');
+        renderCurrentView();
+      });
+    }
+
+    // ==========================================
+    // Interactive Actions & Drawers
+    // ==========================================
+    function renderCurrentView() {
+      const container = document.getElementById('mainContent');
+      container.classList.remove('view-enter');
+      void container.offsetWidth;
+      container.classList.add('view-enter');
+      if (state.currentView === 'dashboard') renderDashboard(container);
+      else if (state.currentView === 'proxies') renderProxies(container);
+      else if (state.currentView === 'network') renderNetwork(container);
+      else if (state.currentView === 'settings') renderSettings(container);
+      lucide.createIcons();
+    }
+
+    function runLatencyTest(groupName) {
+      setTimeout(() => {
+        state.nodes.forEach(n => {
+          if (n.region === 'CN') return;
+          const delta = Math.floor(Math.random() * 14) - 7;
+          n.latency = Math.max(18, Math.min(180, n.latency + delta));
+        });
+        showToast(groupName ? `GET /group/${groupName}/delay → 测速完成` : '全部节点延迟测速完成', 'success');
+        renderCurrentView();
+      }, 400);
+    }
+
+    function openConnDrawer(connId) {
+      const c = state.connections.find(x => x.id === connId);
+      if (!c) return;
+      state.selectedConnId = connId;
+      document.getElementById('drawerHost').textContent = c.host;
+      document.getElementById('drawerBody').innerHTML = `
+        <div class="rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 space-y-2.5">
+          <div class="flex justify-between"><span class="text-zinc-500">协议 / 入站</span><span class="text-zinc-100 font-mono uppercase">${c.network} · ${c.inbound}</span></div>
+          <div class="flex justify-between"><span class="text-zinc-500">命中规则</span><span class="text-white font-mono">${c.rule}(${c.rulePayload})</span></div>
+          <div class="flex justify-between"><span class="text-zinc-500">代理链 Chains</span><span class="text-emerald-400 font-mono">${c.chains.join(' → ')}</span></div>
+          ${c.dialerProxy ? `<div class="flex justify-between"><span class="text-zinc-500">前置跳 (dialer-proxy)</span><span class="text-sky-400 font-mono">${c.dialerProxy}</span></div>` : ''}
+        </div>
+        <div class="rounded-xl bg-white/[0.03] border border-white/[0.08] p-3.5 space-y-2.5">
+          <div class="flex justify-between"><span class="text-zinc-500">源地址</span><span class="text-zinc-300 font-mono">${c.src}</span></div>
+          <div class="flex justify-between"><span class="text-zinc-500">目标地址</span><span class="text-zinc-300 font-mono">${c.dst}</span></div>
+          <div class="flex justify-between"><span class="text-zinc-500">累计流量</span><span class="text-white font-mono font-semibold">${c.total}</span></div>
+          <div class="flex justify-between"><span class="text-zinc-500">持续时长</span><span class="text-zinc-300 font-mono">${c.duration}</span></div>
+        </div>
+      `;
+      document.getElementById('connDrawerOverlay').classList.remove('hidden');
+    }
+
+    function closeConnDrawer() {
+      document.getElementById('connDrawerOverlay').classList.add('hidden');
+      state.selectedConnId = null;
+    }
+
+    // ==========================================
+    // Global Event Wiring
+    // ==========================================
+    function initApp() {
+      document.querySelectorAll('#desktopNav .nav-btn').forEach(btn => {
+        btn.addEventListener('click', () => switchView(btn.dataset.view));
+      });
+
+      document.getElementById('brandLogoBtn').addEventListener('click', () => switchView('dashboard'));
+
+      document.getElementById('headerHotReloadBtn').addEventListener('click', () => {
+        triggerHotReload(`PUT /configs (${state.activeProfile})`);
+      });
+
+      document.getElementById('liveStreamToggleBtn').addEventListener('click', () => {
+        state.liveStream = !state.liveStream;
+        syncChrome();
+        showToast(state.liveStream ? '实时数据流已恢复' : '实时数据流已暂停');
+      });
+
+      const profileBtn = document.getElementById('profileDropdownBtn');
+      const profileMenu = document.getElementById('profileDropdownMenu');
+      profileBtn.addEventListener('click', e => {
+        e.stopPropagation();
+        profileMenu.classList.toggle('hidden');
+      });
+      document.getElementById('dropdownRefreshAllBtn').addEventListener('click', e => {
+        e.stopPropagation();
+        state.profiles.forEach(p => { p.updated = '刚刚'; });
+        triggerHotReload('全部订阅配置更新');
+        if (state.currentView === 'proxies' && state.proxiesTab === 'profiles') renderCurrentView();
+      });
+      document.getElementById('dropdownGoImportBtn').addEventListener('click', () => {
+        profileMenu.classList.add('hidden');
+        state.proxiesTab = 'profiles';
+        switchView('proxies');
+      });
+      document.addEventListener('click', () => profileMenu.classList.add('hidden'));
+
+      document.getElementById('closeDrawerBtn').addEventListener('click', closeConnDrawer);
+      document.getElementById('drawerDismissBtn').addEventListener('click', closeConnDrawer);
+      document.getElementById('connDrawerOverlay').addEventListener('click', e => {
+        if (e.target.id === 'connDrawerOverlay') closeConnDrawer();
+      });
+      document.getElementById('drawerCloseConnBtn').addEventListener('click', () => {
+        if (state.selectedConnId) {
+          state.connections = state.connections.filter(c => c.id !== state.selectedConnId);
+          closeConnDrawer();
+          showToast('DELETE /connections/{id} → 连接已断开');
+          renderCurrentView();
+        }
+      });
+
+      document.getElementById('closeRuleModalBtn').addEventListener('click', () => {
+        document.getElementById('addRuleModal').classList.add('hidden');
+      });
+      document.getElementById('cancelRuleModalBtn').addEventListener('click', () => {
+        document.getElementById('addRuleModal').classList.add('hidden');
+      });
+      document.getElementById('addRuleForm').addEventListener('submit', e => {
+        e.preventDefault();
+        const type = document.getElementById('newRuleType').value;
+        const payload = document.getElementById('newRulePayload').value.trim();
+        const policy = document.getElementById('newRulePolicy').value;
+        if (!payload) return;
+        state.rules.unshift({ id: Date.now(), type, payload, policy, hits: 0, enabled: true });
+        document.getElementById('newRulePayload').value = '';
+        document.getElementById('addRuleModal').classList.add('hidden');
+        triggerHotReload(`插入规则 ${type},${payload},${policy}`);
+        if (state.currentView === 'network' && state.networkTab === 'rules') renderCurrentView();
+      });
+
+      // 实时数据由 bridge.js 注入（真实内核增量）；内核离线时曲线保持 0，不再随机游走。
+      setInterval(() => { if (window.SG && SG.tick) SG.tick(); }, 1000);
+
+      syncChrome();
+      renderCurrentView();
+    }
+
+    window.addEventListener('DOMContentLoaded', initApp);
+  </script>
+  <!-- 真实内核数据桥：启动后接管 state 与所有写操作，离线时停留演示态 -->
+  <script src="bridge.js"></script>
+</body>
+</html>
