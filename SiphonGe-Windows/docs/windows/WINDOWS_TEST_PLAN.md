@@ -309,3 +309,19 @@ icacls C:\ProgramData\SiphonGe\config\backups
 人工界面验证（17998 + 内置浏览器）：候选成功卡（`cfg-candidate-ok.png`）、ERROR 拦截卡（`cfg-candidate-error.png`、按钮 disabled）、Settings 事务面板（`cfg-transaction-panel.png`，含 11 步、last-good、20 条备份）。
 
 未覆盖：打包后 WebView2 原生窗口内的点击、`recovery_blocked` 真机复现、候选目录来源可信性（继承 `Users:M` 的残留风险）。
+
+### 10.11 提交 2 安全回归（candfix1，2026-12-12 16:44）
+
+`test-config-ui.ps1` 扩到 12 项，证据 `config-tx-20261212-164341.json`，**12/12 PASS**：
+
+| 新增/变更 | 断言 | 实测 |
+|---|---|---|
+| CFG11 候选被替换（sha 不符） | 200 + `result=failed` + error 含"发生变化" + 活动配置 sha 不变 | PASS `err=候选内容在诊断后发生变化（诊断 sha=0000000000000000，当前 sha=2cee4aa809d84462），拒绝执行` |
+| CFG10 版本断言 | 匹配任意 build 号（不再写死 cfgui1） | PASS `status_len=1869` |
+| 其余 10 项 | 同 10.10，改跑 candfix1 | 全 PASS（CFG4 rolled_back 11 steps、CFG5 备份 23→25、CFG6 200/409、CFG8 400/400、CFG9 rolled_back_to_last_good） |
+
+Go 单测：72 项全 PASS，新增 `TestSnapshotCandidateRejectsChangedContent`（sha 不符拒绝）、`TestSnapshotCandidateWritesFrozenCopy`（快照内容一致且位于 tx-snapshots）。
+
+实机补充：直接调用 `siphonge-svc.exe -apply-config <候选> -apply-config-sha <旧 sha>`，事务 `FAILED`，`detail=候选内容在诊断后发生变化…`。
+
+未覆盖：多用户 IPC 授权撤销（未实现）、恶意诊断文本的 DOM 级 XSS 样本、打包后原生窗口点击。

@@ -322,3 +322,19 @@ proxy_path_ready / verifying / egress_verified / egress_failed`。`level`（read
 - `POST /host/config/stage {name, content|content_b64}` → `{name, path, bytes, sha256, diagnostics|diagnostics_error}`（**不代表已提交**）
 - `POST /host/config/apply {path, verify_seconds, dry_run}` → Service 事务报告；`409 unreachable/blocked/busy`、`400 rejected`、`422 rejected(ERROR)`、`503 diagnostics_unavailable`
 - `POST /host/config/rollback {}` → 仍走完整事务，不是文件拷贝
+
+### 8.9 候选快照与 IPC 边界（candfix1）
+
+配置事务的输入不再是"一个路径"，而是"一次事务的不可变快照"：
+
+```
+候选目录(Users 可写) --CreateFile SE_SHARE_READ--> SYSTEM 句柄读取 --sha256--> <state>\tx-snapshots(仅 SYSTEM/Admins)
+                                                                        |
+                          结构校验 / DNS 诊断 / 写活动配置 / 事务 SHA 全部用这份快照
+```
+
+- 事务请求带 `sha256`：它是"诊断时那份内容"的指纹。候选被换过 → `FAILED: 候选内容在诊断后发生变化`。
+- 快照目录 `icacls /inheritance:r`，Users 无权限；提交/试运行后删快照，失败保留取证。
+- 诊断接口与事务走同一条 `readCandidateLocked`（同一把、拒写共享的句柄），不再有"诊断读 A、事务读 B"。
+
+**未收敛（P1-2，待决策）**：IPC 目录 DACL 仍是 Users Modify，Host 变更接口仍以 `X-Siphon-UI` + 页面令牌为准。真实收敛需要 WTS 交互会话 SID 授权 + 会话变更撤销，或把 Host 控制通道换 Named Pipe；这是产品形态决策，不在本轮擅自改动。

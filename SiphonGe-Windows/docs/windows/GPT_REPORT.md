@@ -511,3 +511,42 @@ POST /host/config/apply → 422 {"result":"rejected","error":"候选配置存在
 - 打包后的 **WebView2/PyQt 原生窗口**只验证到 HTTP 层与浏览器访问的 `--no-open` Host，**原生窗口里的候选卡尚未人工点过**（与 9.9.5 的"出口"按钮同一类待办）。
 - 候选目录继承 `C:\ProgramData\SiphonGe` 的 `Users:(OI)(CI)(M)`：**任何本机用户可替换候选文件内容**。服务端能保证"路径在候选目录内、非 reparse、是普通 .yaml"，但**不能保证来源可信**；候选进入事务后仍要过内核解析 + 真实出网验证 + 失败回滚，故定为残留风险而非阻塞项。
 - `recovery_blocked` 分支仍只有代码路径与 UI 展示，未人为制造未完成事务做真机复现（风险高，留待发布前专项）。
+
+### 9.11 提交 2 安全修复（candfix1）
+
+#### 9.11.1 已修（已验证）
+
+**P1-1 候选文件 TOCTOU。** 之前 `validateCandidatePath` 校验完、事务再 `os.ReadFile`，中间候选目录是 Users 可写，存在"校验 A、执行 B"的窗口。现在：
+
+1. `readCandidateLocked` 用 `CreateFile(... FILE_SHARE_READ, FILE_FLAG_OPEN_REPARSE_POINT)` 打开——别人**不能写、不能删**（共享冲突），只能读；句柄上再做 reparse/普通文件/大小检查。
+2. 从同一句柄读完内容，`snapshotCandidate` 落到 `<state>\tx-snapshots`（`icacls /inheritance:r` + SYSTEM/Administrators F，**Users 无任何权限**）。
+3. 结构校验、DNS 诊断、写入活动配置、事务 SHA 全部用这份快照；提交/试运行后删快照，失败保留取证。
+4. 事务请求新增 `sha256`（Host/UI 传"诊断时那份内容"的 sha），不一致直接 FAILED。
+
+实机（`race-test.yaml` 先在 sha 下暂存、再改内容后应用）：
+
+```
+result=failed
+detail=候选内容在诊断后发生变化（诊断 sha=cf35c0559291d45d，当前 sha=e836fecada054dc2），拒绝执行
+```
+
+**P2 候选名唯一性。** `stage_candidate` 改 UUID4 前缀，禁止覆盖已有候选。
+**P2 WebUI HTML 注入。** `cfgDiagList / cfgCandidateHtml / cfgPanelHtml` 全部动态字段经 `esc()` 再进 innerHTML（诊断文案、字段名、建议、事务 id/phase/result/error、步骤名与详情、recovery reason、last-good 路径、备份名/时间、cfg.error）。
+
+测试：Go 单测 72 项全 PASS（新增 sha 不符拒绝、快照落盘一致）；`test-config-ui.ps1` **12/12 PASS**（`config-tx-20261212-164341.json`，新增 CFG11 sha 竞态）；部署 candfix1 后 `-ctl status` 正常。
+
+#### 9.11.2 未修：P1-2 IPC 与 Host 身份（需要拍板）
+
+现状（如实）：`grantUsersAccess` 仍给 IPC 目录 Users 组 Modify；`_trusted()` 只校验可伪造的 `X-Siphon-UI: 1`，实例令牌写在页面里，任何本机进程都能读到。
+
+我**没有**直接改 ACL，原因：Service 的 IPC 必须"无人登录也能独立运行"，而"授权交互用户 SID"需要会话级别的安全设计（WTS 会话变更 → 重新授权/撤销旧会话），改错会把自己锁在门外且当前环境无法验证多用户场景。候选方案：
+
+- Service 启动与 `WM_WTSSESSION_CHANGE` 时用 `WTSQueryUserToken(consoleSession)` 取交互用户 SID，将 IPC 目录/Socket 的 DACL 收敛为 SYSTEM + Administrators + 该 SID；注销/切换时撤销旧 SID、授权新 SID；无交互会话时只保留 SYSTEM/Administrators（Service 照常运行，UI 连不上而已）。
+- Host 变更接口不再依赖页面令牌，改为"同用户令牌"：Host 用 `ImpersonateNamedPipeClient` 语义的等价物在 HTTP 层做不到，实际落地要换 Named Pipe（或校验 `GetExtendedTcpTable` 中连接属主 PID 的 SID）。
+- 这一步涉及产品形态选择（HTTP+Header 够不够、要不要提前上 Named Pipe），按你的要求先报告，不自行做不可逆决定。
+
+#### 9.11.3 仍未验证
+
+- 打包后 WebView2/PyQt 原生窗口里的候选卡/事务面板仍未人工点击（同 egress1）。
+- "诊断文本含 HTML 字符"的 DOM 级回归未做：当前 Service 诊断文案不回显 YAML 内容，候选文件名在 Host 已白名单化，转义按不可信输入处理但无对立样本证据。
+- 多用户/注销/快速切换的 IPC 授权撤销：**未实现、未测试**。
