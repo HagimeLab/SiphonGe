@@ -48,6 +48,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import core_proc  # noqa: E402 - 进程身份校验与 webui_host 共用一份实现
+import service_client as svc  # noqa: E402 - 服务态优先：连得上就交给 Service 管
 
 # 打包后 __file__ 在 _MEIPASS 临时目录里，不能再用它推 BIN；资源与数据要分开定位：
 #   APP_DIR = exe 所在目录（bin/、配置、备份，用户可改）
@@ -205,6 +206,32 @@ def invalidate_pid_cache() -> None:
     _PID_CACHE["pid"] = 0
 
 
+# ---------------- Windows Service ----------------
+#
+# 服务在，就由服务说了算：内核生命周期、系统代理、TUN 全走 IPC。
+# 服务不在（或没装），退回旧的"宿主直管"路径，保证任何一台机器都还能用。
+
+def service_installed() -> bool:
+    try:
+        proc = subprocess.run(
+            ["sc", "query", svc.SERVICE_NAME],
+            capture_output=True, timeout=5, creationflags=CREATE_NO_WINDOW,
+        )
+    except Exception:
+        return False
+    return proc.returncode == 0
+
+
+def service_state() -> dict:
+    st = svc.status_cached()
+    return {
+        "installed": service_installed(),
+        "reachable": st is not None,
+        "socket": str(svc.SOCK),
+        "status": st,
+    }
+
+
 def api_alive(timeout: float = 1.2) -> bool:
     try:
         conn = http.client.HTTPConnection(API_HOST, API_PORT, timeout=timeout)
@@ -299,6 +326,20 @@ def _write_inet(enabled: bool, server: str, override: str | None) -> None:
 
 
 def sysproxy_state() -> dict:
+    st = svc.status_cached()
+    if st:
+        sp = st.get("sysproxy") or {}
+        core = st.get("core") or {}
+        port = int(core.get("mixed_port") or 0) or mixed_port()
+        return {
+            "enabled": bool(sp.get("enable")),
+            "server": sp.get("server") or "",
+            "override": "",
+            "port": port,
+            "ours": bool(sp.get("ours")),
+            "backup": True,
+            "owner": "service",
+        }
     cur = _read_inet()
     port = mixed_port()
     return {
@@ -308,10 +349,15 @@ def sysproxy_state() -> dict:
         "port": port,
         "ours": bool(cur["enabled"] and cur["server"] == f"127.0.0.1:{port}"),
         "backup": SYSPROXY_BAK.exists(),
+        "owner": "host",
     }
 
 
 def sysproxy_apply(port: int | None = None) -> dict:
+    if svc.reachable():
+        # 服务独占系统代理：宿主只转发，不自己写注册表（避免两个 owner 互相还原）
+        svc.proxy_enable()
+        return sysproxy_state()
     port = port or mixed_port()
     if not api_alive(1.5):
         raise RuntimeError("内核没在监听，先启动内核再开系统代理")
@@ -325,6 +371,9 @@ def sysproxy_apply(port: int | None = None) -> dict:
 
 
 def sysproxy_restore() -> dict:
+    if svc.reachable():
+        svc.proxy_disable()          # 由服务还原到它启动前的快照
+        return sysproxy_state()
     if SYSPROXY_BAK.exists():
         try:
             bak = json.loads(SYSPROXY_BAK.read_text(encoding="utf-8"))
@@ -342,8 +391,14 @@ def sysproxy_restore() -> dict:
 
 
 def restore_sysproxy_on_exit() -> None:
+    """只在"宿主自己接管过系统代理"时才还原。
+
+    服务接管时（owner=service）宿主退出不能动代理：关窗口不等于停代理，
+    这是 Alpha 1 的硬要求。
+    """
     try:
-        if sysproxy_state().get("ours"):
+        st = sysproxy_state()
+        if st.get("ours") and st.get("owner") == "host":
             sysproxy_restore()
     except Exception:
         pass
@@ -609,6 +664,22 @@ def import_subscription(url: str) -> dict:
 
 
 def start_core() -> int:
+    if service_installed():
+        # 有服务就交给 SCM：服务自己拉内核、自己设系统代理，宿主不再用 UAC 直启
+        rc = _shell_runas("sc.exe", f"start {svc.SERVICE_NAME}", None)
+        if rc <= 32:
+            raise RuntimeError(f"启动服务失败（ShellExecuteW={rc}），UAC 可能被拒绝")
+        deadline = time.time() + 45
+        while time.time() < deadline:
+            st = svc.status()
+            if st:
+                core = st.get("core") or {}
+                if core.get("reachable"):
+                    invalidate_pid_cache()
+                    svc.invalidate()
+                    return int(core.get("pid") or 0)
+            time.sleep(0.5)
+        raise RuntimeError("服务 45 秒内没有把内核拉起来，看 %ProgramData%\\SiphonGe\\siphonge-svc.log")
     if not CORE_EXE.exists():
         raise RuntimeError(f"缺少内核二进制：{CORE_EXE}")
     if not CONFIG.exists():
@@ -630,6 +701,19 @@ def start_core() -> int:
 
 
 def stop_core() -> None:
+    if svc.reachable():
+        # 服务停 = 内核停 + 系统代理还原；顺序由服务内部的 shutdown 保证
+        try:
+            svc.service_stop()
+        except Exception as e:
+            raise RuntimeError(f"停止服务失败：{e}") from e
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            if not svc.reachable():
+                invalidate_pid_cache()
+                return
+            time.sleep(0.4)
+        raise RuntimeError("服务 20 秒内没有停下，检查 siphonge-svc.log")
     # 先把系统代理摘掉，避免内核停了以后浏览器还在往死端口打
     restore_sysproxy_on_exit()
     pid = core_pid()
@@ -807,11 +891,44 @@ class Handler(BaseHTTPRequestHandler):
                 "corePid": core_pid(),
                 "python": sys.version.split()[0],
                 "tun": tun_settings(),
+                "service": {"installed": service_installed(), "reachable": svc.reachable(),
+                            "socket": str(svc.SOCK)},
             })
 
         if path == "/host/status" and method == "GET":
+            st = svc.status_cached()
+            if st:
+                core = st.get("core") or {}
+                return self._json(200, {
+                    "running": bool(core.get("running")),
+                    "pid": int(core.get("pid") or 0),
+                    "apiAlive": bool(core.get("reachable")),
+                    "service": {
+                        "reachable": True,
+                        "mode": (st.get("service") or {}).get("mode"),
+                        "mixedPort": core.get("mixed_port"),
+                        "tun": bool(core.get("tun")),
+                    },
+                })
             pid = core_pid()
-            return self._json(200, {"running": pid > 0, "pid": pid, "apiAlive": api_alive(0.6)})
+            return self._json(200, {
+                "running": pid > 0, "pid": pid, "apiAlive": api_alive(0.6),
+                "service": {"reachable": False, "installed": service_installed()},
+            })
+
+        if path == "/host/service" and method == "GET":
+            return self._json(200, service_state())
+
+        if path == "/host/service/tun" and method == "POST":
+            try:
+                raw = self._body()
+                body = json.loads(raw.decode() or "{}") if raw else {}
+                if not svc.reachable():
+                    return self._json(409, {"message": "服务未运行，TUN 由宿主的 -tun 启动参数决定"})
+                svc.core_tun(bool(body.get("enable")))
+                return self._json(200, {"ok": True, "tun": bool(body.get("enable"))})
+            except Exception as e:
+                return self._json(500, {"message": str(e)})
 
         if path == "/host/metrics" and method == "GET":
             pid = cached_core_pid()
@@ -866,6 +983,12 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/host/kernel/restart" and method == "POST":
             try:
+                if svc.reachable():
+                    svc.core_restart()
+                    st = svc.status() or {}
+                    core = st.get("core") or {}
+                    return self._json(200, {"running": bool(core.get("reachable")),
+                                            "pid": int(core.get("pid") or 0)})
                 if core_pid():
                     stop_core()
                 pid = start_core()
@@ -1002,7 +1125,20 @@ def build_icon(qt) -> "QIcon":
     return qt["QIcon"](pm)
 
 
+def load_weben():
+    """原生窗口用的 QtWebEngine（Chromium）。缺了不影响控制台，只是退回 Edge 窗口。"""
+    try:
+        from PyQt6.QtCore import QUrl
+        from PyQt6.QtWebEngineWidgets import QWebEngineView
+    except Exception as e:
+        print(f"  window : QtWebEngine 不可用，降级 Edge 窗口（{e}）")
+        return None
+    return {"QUrl": QUrl, "QWebEngineView": QWebEngineView}
+
+
 def run_tray(qt, srv: ThreadingHTTPServer, url: str, args) -> int:
+    # QtWebEngine 要求共享 OpenGL 上下文，必须在 QApplication 之前设置
+    qt["QApplication"].setAttribute(qt["Qt"].ApplicationAttribute.AA_ShareOpenGLContexts, True)
     app = qt["QApplication"](sys.argv[:1])
     app.setQuitOnLastWindowClosed(False)
 
@@ -1020,6 +1156,36 @@ def run_tray(qt, srv: ThreadingHTTPServer, url: str, args) -> int:
     menu.addSeparator()
     menu.addAction(act_quit)
 
+    win = None
+    web = None if getattr(args, "edge_app", False) else load_weben()
+    if web is not None:
+        from PyQt6.QtWidgets import QMainWindow
+
+        class ConsoleWindow(QMainWindow):
+            """关窗 = 收进托盘，代理不受影响（Alpha 1 的硬要求）。"""
+
+            def closeEvent(self, event):
+                event.ignore()
+                self.hide()
+                tray.showMessage(
+                    "SiphonGe", "已收进托盘，代理继续运行",
+                    qt["QSystemTrayIcon"].MessageIcon.Information, 4000,
+                )
+
+        win = ConsoleWindow()
+        win.setWindowTitle("SiphonGe")
+        win.resize(1320, 880)
+        win.setCentralWidget(web["QWebEngineView"](win))
+        win.centralWidget().load(web["QUrl"](url))
+
+    def show_win():
+        if win is not None:
+            win.showNormal()
+            win.raise_()
+            win.activateWindow()
+            return
+        open_console(url, args.browser)
+
     def run_bg(fn, ok_msg, err_title):
         def job():
             try:
@@ -1029,18 +1195,35 @@ def run_tray(qt, srv: ThreadingHTTPServer, url: str, args) -> int:
                 tray.showMessage("SiphonGe", str(e), qt["QSystemTrayIcon"].MessageIcon.Warning, 6000)
         threading.Thread(target=job, daemon=True).start()
 
-    act_open.triggered.connect(lambda: open_console(url, args.browser))
+    act_open.triggered.connect(show_win)
     act_start.triggered.connect(lambda: run_bg(start_core, "内核已启动", "启动失败"))
     act_stop.triggered.connect(lambda: run_bg(stop_core, "内核已停止", "停止失败"))
     act_restart.triggered.connect(lambda: run_bg(lambda: (core_pid() and stop_core(), start_core()), "内核已重启", "重启失败"))
     act_quit.triggered.connect(app.quit)
 
     tray.setContextMenu(menu)
-    tray.activated.connect(lambda reason: reason == qt["QSystemTrayIcon"].ActivationReason.Trigger and open_console(url, args.browser))
+    tray.activated.connect(lambda reason: reason == qt["QSystemTrayIcon"].ActivationReason.Trigger and show_win())
     tray.show()
 
     if not args.no_open:
-        qt["QTimer"].singleShot(600, lambda: open_console(url, args.browser))
+        qt["QTimer"].singleShot(600, show_win)
+
+    # 可选的自检：加载完成后把窗口内容存成 PNG 再退出（不参与产品流程）
+    if getattr(args, "shot", ""):
+        view = win.centralWidget() if win is not None else None
+
+        def grab():
+            try:
+                if win is not None:
+                    win.grab().save(args.shot)
+                    print(f"  shot   : {args.shot}")
+            finally:
+                app.quit()
+
+        if view is not None:
+            view.loadFinished.connect(lambda ok: qt["QTimer"].singleShot(4000, grab))
+        else:
+            qt["QTimer"].singleShot(6000, grab)
 
     # 内核状态进托盘提示，不用打开窗口也知道在不在跑
     def refresh_tip():
@@ -1079,6 +1262,8 @@ def main() -> int:
     ap.add_argument("--browser", action="store_true", help="用默认浏览器打开（默认走 Edge 应用窗口）")
     ap.add_argument("--no-open", action="store_true", help="只起服务，不自动打开窗口")
     ap.add_argument("--no-tray", action="store_true", help="不建托盘，前台运行（Ctrl+C 退出）")
+    ap.add_argument("--edge-app", action="store_true", help="用 Edge 应用窗口承载界面（默认是内置原生窗口）")
+    ap.add_argument("--shot", default="", help="开发自检：加载完成后把窗口存成 PNG 并退出")
     ap.add_argument("--quit", action="store_true", help="让正在运行的实例退出")
     args = ap.parse_args()
 
@@ -1146,3 +1331,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

@@ -1,0 +1,139 @@
+"""siphonge-svc 的控制客户端（零第三方依赖）。
+
+为什么不用 socket 直连：CPython 在 Windows 上不提供 `socket.AF_UNIX`（本机 3.13 实测
+AttributeError），而服务端的 IPC 正是 AF_UNIX 上的 HTTP。服务本身已经带了一个
+命令行客户端 `siphonge-svc.exe -ctl <verb>`，它走的是同一套白名单接口，所以这里
+直接复用它 —— 不新增权限面，也不需要额外的库或驱动。
+
+白名单（与服务端 ipc.go 一致）：
+    status | proxy-on | proxy-off | restart | tun-on | tun-off | stop | configs
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import time
+from pathlib import Path
+
+CREATE_NO_WINDOW = 0x08000000
+SERVICE_NAME = "SiphonGe"
+DATA_DIR = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "SiphonGe"
+SOCK = DATA_DIR / "control.sock"
+
+
+def _app_root() -> Path:
+    import sys
+
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent
+
+
+def svc_exe() -> Path:
+    """优先用本实例 bin 下的服务二进制；开发机回退到 monorepo 的 core\\bin。"""
+    for p in (
+        _app_root() / "bin" / "siphonge-svc.exe",
+        _app_root().parent / "core" / "bin" / "siphonge-svc.exe",
+    ):
+        if p.exists():
+            return p
+    return _app_root() / "bin" / "siphonge-svc.exe"
+
+
+def installed() -> bool:
+    """服务是否注册。socket 文件在不在不足以判断（服务停了文件也可能被清掉）。"""
+    if SOCK.exists():
+        return True
+    try:
+        proc = subprocess.run(
+            ["sc", "query", SERVICE_NAME],
+            capture_output=True, timeout=5, creationflags=CREATE_NO_WINDOW,
+        )
+    except Exception:
+        return False
+    return proc.returncode == 0
+
+
+def _run(verb: str, timeout: float = 12.0) -> tuple[int, str]:
+    exe = svc_exe()
+    if not exe.exists():
+        raise RuntimeError(f"缺少服务二进制：{exe}")
+    proc = subprocess.run(
+        [str(exe), "-ctl", verb],
+        capture_output=True, timeout=timeout, creationflags=CREATE_NO_WINDOW,
+    )
+    out = (proc.stdout or b"").decode("utf-8", errors="replace").strip()
+    err = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+    return proc.returncode, out or err
+
+
+def _post(verb: str, timeout: float = 20.0) -> None:
+    rc, text = _run(verb, timeout)
+    if rc != 0:
+        raise RuntimeError(text[:400] or f"-ctl {verb} 退出码 {rc}")
+
+
+def status(timeout: float = 6.0) -> dict | None:
+    """服务不在/套接字没了就返回 None，调用方据此回退到宿主直管模式。"""
+    try:
+        rc, text = _run("status", timeout)
+        if rc != 0:
+            return None
+        return json.loads(text)
+    except Exception:
+        return None
+
+
+def reachable() -> bool:
+    return status() is not None
+
+
+def proxy_enable() -> None:
+    _post("proxy-on", 25)
+
+
+def proxy_disable() -> None:
+    _post("proxy-off", 25)
+
+
+def core_restart() -> None:
+    _post("restart", 40)
+
+
+def core_tun(enable: bool) -> None:
+    _post("tun-on" if enable else "tun-off", 20)
+
+
+def service_stop() -> None:
+    _post("stop", 10)
+
+
+def configs() -> dict | None:
+    rc, text = _run("configs", 10)
+    if rc != 0:
+        return None
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None
+
+
+_cache: dict = {"t": 0.0, "st": None}
+CACHE_TTL = 4.0   # -ctl 会起一个进程（~50ms），2.5s 轮询没必要每次都拉
+
+
+def status_cached(ttl: float = CACHE_TTL) -> dict | None:
+    now = time.time()
+    if now - float(_cache["t"]) < ttl:
+        return _cache["st"]
+    st = status()
+    _cache["t"] = now
+    _cache["st"] = st
+    return st
+
+
+def invalidate() -> None:
+    _cache["t"] = 0.0
+    _cache["st"] = None

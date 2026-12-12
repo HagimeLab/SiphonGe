@@ -1,0 +1,100 @@
+# SiphonGe Windows 服务安装 / 卸载（需管理员）
+#
+#   .\install-service.ps1                 安装为"手动启动"（推荐：只有用户点开启才跑）
+#   .\install-service.ps1 -Auto           安装为开机自启
+#   .\install-service.ps1 -StartNow       安装后立刻启动（会接管系统代理）
+#   .\install-service.ps1 -Uninstall      停服、还原代理、卸载服务
+#
+# 参数来源：AppDir 下的 bin\siphonge-core.exe + bin\config.yaml
+# 数据落点：%ProgramData%\SiphonGe\{config,state,logs}
+
+[CmdletBinding()]
+param(
+    [string]$AppDir = '',
+    [switch]$Auto,
+    [switch]$StartNow,
+    [switch]$Uninstall,
+    [switch]$IsolateConfig,
+    [switch]$ForceConfig
+)
+
+$ErrorActionPreference = 'Stop'
+$svcName = 'SiphonGe'
+$dataDir = Join-Path $env:ProgramData 'SiphonGe'
+
+function Assert-Admin {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $p = New-Object Security.Principal.WindowsPrincipal($id)
+    if (-not $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw '需要管理员权限：右键 PowerShell「以管理员身份运行」，或用 -Verb RunAs 拉起'
+    }
+}
+
+Assert-Admin
+
+if (-not $AppDir) { $AppDir = Split-Path $PSScriptRoot -Parent }
+$svcExe  = Join-Path $AppDir 'bin\siphonge-svc.exe'
+$coreExe = Join-Path $AppDir 'bin\siphonge-core.exe'
+$srcCfg  = Join-Path $AppDir 'bin\config.yaml'
+$sock    = Join-Path $dataDir 'control.sock'
+$tunSt   = Join-Path $dataDir 'state\tun.state'
+
+function Get-CfgValue([string]$path, [string]$key, [string]$default) {
+    $line = Select-String -Path $path -Pattern "^$key\s*:" | Select-Object -First 1
+    if (-not $line) { return $default }
+    return ($line.Line -replace "^$key\s*:\s*", '').Trim().Trim('"').Trim("'")
+}
+
+if ($Uninstall) {
+    if (Get-Service -Name $svcName -ErrorAction SilentlyContinue) {
+        & $svcExe -cleanup 2>$null | Out-Null
+        & $svcExe -uninstall
+    } else {
+        Write-Host '服务未安装'
+    }
+    exit 0
+}
+
+if (-not (Test-Path $svcExe))  { throw "缺少 $svcExe（先跑 build\build.ps1）" }
+if (-not (Test-Path $coreExe)) { throw "缺少 $coreExe" }
+
+New-Item -ItemType Directory -Force -Path (Join-Path $dataDir 'state'), (Join-Path $dataDir 'logs') | Out-Null
+# 默认让服务和宿主共用同一份 config.yaml（宿主导入订阅后服务立刻生效）。
+# -IsolateConfig 时才复制到 ProgramData，适合多用户/只读安装目录的场景。
+$dstCfg = $srcCfg
+if ($IsolateConfig) {
+    New-Item -ItemType Directory -Force -Path (Join-Path $dataDir 'config') | Out-Null
+    $dstCfg = Join-Path $dataDir 'config\config.yaml'
+    if (-not (Test-Path $dstCfg) -or $ForceConfig) {
+        Copy-Item $srcCfg $dstCfg -Force
+        Write-Host "配置已复制到 $dstCfg"
+    }
+}
+
+$mixed  = Get-CfgValue $dstCfg 'mixed-port' '17890'
+$secret = Get-CfgValue $dstCfg 'secret' ''
+
+# 已存在就先卸，避免 -install 直接报"已存在"
+if (Get-Service -Name $svcName -ErrorAction SilentlyContinue) {
+    Write-Host '检测到已有服务，先卸载'
+    & $svcExe -cleanup 2>$null | Out-Null
+    & $svcExe -uninstall
+}
+
+$svcArgs = @('-install', '-f', $dstCfg, '-mixed', $mixed,
+          '-api', '127.0.0.1:19190', '-exe', $coreExe,
+          '-tun-state', $tunSt, '-ipc', $sock)
+if ($secret) { $svcArgs += @('-secret', $secret) }
+& $svcExe @svcArgs
+
+# 默认手动启动：开机就接管系统代理对普通用户太激进
+if (-not $Auto) { & sc.exe config $svcName start= demand | Out-Null }
+$startMode = if ($Auto) { 'auto' } else { 'demand' }
+Write-Host "服务已安装（start=$startMode），IPC=$sock"
+
+if ($StartNow) {
+    & sc.exe start $svcName | Out-Null
+    Start-Sleep -Seconds 4
+    & $svcExe -ctl status
+}
+
