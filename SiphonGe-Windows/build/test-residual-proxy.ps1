@@ -118,12 +118,14 @@ try {
     $stepsA += "停服后代理: enable=$($afterStopA.enable) server=$($afterStopA.server)"
 
     $okA = $restored -and ([int]$snapA.payload.proxy_enable -eq 0) -and ($afterStopA.enable -eq 0) `
+        -and ([string]::IsNullOrEmpty([string]$snapA.payload.proxy_server)) `
         -and ($stA.readiness.level -eq 'ready') -and ($egressA -eq 204) `
         -and ($buildA -eq $ExpectBuild) -and (-not $keptOld)
     Add-Scenario 'A 残留代理识别与还原' $okA ([ordered]@{
             residual_restored_log = $restored
             snapshot_kept_old     = $keptOld
             snapshot_orig         = $snapA
+            snapshot_server_empty = ([string]::IsNullOrEmpty([string]$snapA.payload.proxy_server))
             proxy_while_running   = $proxyRunA
             egress_while_running  = $egressA
             proxy_after_stop      = $afterStopA

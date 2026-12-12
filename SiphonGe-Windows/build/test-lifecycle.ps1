@@ -47,6 +47,17 @@ function Get-Status {
     } catch { return $null }
 }
 
+# sc.exe 按 OEM 代码页（936）输出，UTF-8 读取会把中文路径变成乱码；
+# 只在这条调用期间切编码，不影响 svc -ctl 的 UTF-8 输出。
+function Get-ScText([string[]]$scArgs) {
+    $old = [Console]::OutputEncoding
+    try {
+        [Console]::OutputEncoding = [Text.Encoding]::GetEncoding(936)
+        return (& sc.exe @scArgs | Out-String)
+    }
+    finally { [Console]::OutputEncoding = $old }
+}
+
 function Get-Proxy {
     $k = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
     $p = Get-ItemProperty -Path $k -ErrorAction SilentlyContinue
@@ -101,14 +112,25 @@ try {
     $before = Snapshot 'T1-before'
     $py = @(Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" -ErrorAction SilentlyContinue)
     $st = Get-Status
-    # 进程数为 0 是 PASS 的必要条件：只把数量记进证据、不参与判定，
-    # 等于"GUI 可能还开着"也算通过。
+    # 进程数为 0 是 PASS 的必要条件：GUI 还开着就不算"服务独立运行"，
+    # 只把数量记进证据而不参与判定等于放行假通过。
     $ok = ($st -ne $null) -and $st.service.running -and $st.core.reachable -and $st.readiness.level -eq 'ready' -and $before.egress_http -eq 204 -and ($py.Count -eq 0)
+    $t1 = [pscustomobject]@{
+        gui_process_count = $py.Count
+        gui_processes     = @($py | ForEach-Object { "$($_.Name):$($_.ProcessId)" })
+        service_state     = Get-SvcState
+        sc_qc             = (Get-ScText @('qc', $svcName))
+        build_version     = if ($st) { $st.versions.build_version } else { '' }
+        readiness         = if ($st) { $st.readiness.level } else { 'unknown' }
+        egress_http       = $before.egress_http
+        core_reachable    = if ($st) { $st.core.reachable } else { $false }
+    }
     Add-Case 'T1 关闭 GUI 后服务独立运行' $ok @(
         "确认无 python/pythonw 宿主进程（实测进程数=$($py.Count)，须为 0）",
         'svc -ctl status 读取 service/core/readiness',
+        'sc qc 记录服务启动类型',
         'curl -x 127.0.0.1:17890 generate_204'
-    ) $before (Snapshot 'T1-after') '否'
+    ) $t1 (Snapshot 'T1-after') '否'
 
     # ---------- T3 recovery_blocked 启动不接管系统代理 ----------
     $before = Snapshot 'T3-before'
@@ -162,7 +184,7 @@ try {
     # 安装代码本身就是 delayed-auto，这里要验证"装出来就是 delayed-auto"。
     & $svcExe -install -f $cfgPath -mixed 17890 -api 127.0.0.1:19190 -secret siphon `
         -tun-state (Join-Path $stateDir 'tun.state') -state-dir $stateDir -ipc 'C:\ProgramData\SiphonGe\control.sock' | Out-Null
-    $qc = (sc.exe qc $svcName | Out-String)
+    $qc = (Get-ScText @('qc', $svcName))
     $startDelayed = [bool]($qc -match 'AUTO_START\s*\(DELAYED\)')
     sc.exe start $svcName | Out-Null
     $null = Wait-SvcState 'RUNNING'
