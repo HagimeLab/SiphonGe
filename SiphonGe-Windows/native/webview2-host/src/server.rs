@@ -867,6 +867,9 @@ fn import_subscription(s: &mut TcpStream, ctx: &HostCtx, body: &[u8]) -> std::io
             ctx.invalidate_status();
             let sub = json!({
                 "url": redact_url(&raw),
+                // urlRaw 只落在本机 ProgramData 的 subscription.json：
+                // "刷新订阅"必须用原始地址，而界面/日志/诊断包一律只看脱敏后的 url。
+                "urlRaw": raw,
                 "importedAt": iso_now(),
                 "nodes": nodes,
                 "path": cand.display().to_string(),
