@@ -133,7 +133,7 @@ try {
     Add-Case 'CFG3 非法 YAML 被拒绝且活动配置不变' $ok3 ("stage={0} apply_code={1} result={2} sha_equal={3} lg_equal={4}" -f $bad.code, $badApply.code, $badRes, ($afterBadSha -eq $beforeCfgSha), ($lgBefore -eq $lgAfter)) ([pscustomobject]@{ apply = $badApply.body; active_sha = $afterBadSha; last_good_sha = $lgAfter })
 
     # ---------- CFG4 坏节点配置：失败并自动回滚 ----------
-    $deadApply = Call 'POST' '/host/config/apply' @{ path = $cand.path; verify_seconds = 10 }
+    $deadApply = Call 'POST' '/host/config/apply' @{ path = $cand.path; sha256 = $cand.sha256; verify_seconds = 10 }
     $afterDeadSha = HashOf $cfgPath
     $deadRes = [string]$deadApply.body.result
     $steps = @($deadApply.body.steps)
@@ -145,7 +145,7 @@ try {
     $realCfg = Get-Content -LiteralPath $cfgPath -Raw
     $stageReal = StageText 'current-copy.yaml' $realCfg
     $realCand = $stageReal.body
-    $realApply = Call 'POST' '/host/config/apply' @{ path = $realCand.path; verify_seconds = 15 }
+    $realApply = Call 'POST' '/host/config/apply' @{ path = $realCand.path; sha256 = $realCand.sha256; verify_seconds = 15 }
     $afterRealSha = HashOf $cfgPath
     $realRes = [string]$realApply.body.result
     $afterBackups = @(Get-ChildItem -LiteralPath $backupDir -Filter '*.yaml' -ErrorAction SilentlyContinue | ForEach-Object Name)
@@ -156,10 +156,11 @@ try {
     $stageDup = StageText 'dup.yaml' $realCfg
     $dupPath = $stageDup.body.path
     $hdr = Headers
-    $bodyJson = @{ path = $dupPath; verify_seconds = 10 } | ConvertTo-Json -Compress
+    $dupSha = [string]$stageDup.body.sha256
+    $bodyJson = @{ path = $dupPath; sha256 = $dupSha; verify_seconds = 10 } | ConvertTo-Json -Compress
     $job1 = Start-Job -ScriptBlock { param($u, $h, $b) try { $r = Invoke-WebRequest -Uri $u -Method POST -Headers $h -Body $b -TimeoutSec 240 -UseBasicParsing; [pscustomobject]@{ code = [int]$r.StatusCode; body = ($r.Content | ConvertFrom-Json) } } catch { $c = 0; try { $c = [int]$_.Exception.Response.StatusCode } catch { }; [pscustomobject]@{ code = $c; body = ($_.ErrorDetails.Message | ConvertFrom-Json -ErrorAction SilentlyContinue) } } } -ArgumentList ($base + '/host/config/apply'), $hdr, $bodyJson
     Start-Sleep -Milliseconds 900
-    $r2 = Call 'POST' '/host/config/apply' @{ path = $dupPath; verify_seconds = 10 }
+    $r2 = Call 'POST' '/host/config/apply' @{ path = $dupPath; sha256 = $dupSha; verify_seconds = 10 }
     $r1 = Receive-Job -Job $job1 -Wait -AutoRemoveJob
     $codes = @($r1.code, $r2.code)
     $ok6 = ($codes -contains 409) -and ($codes -contains 200)
@@ -188,14 +189,20 @@ try {
     $ok9 = ($rb.code -eq 200) -and ($rbRes -eq 'rolled_back_to_last_good') -and (Test-Path $lastGood) -and ($afterRbSha -eq $lgSha)
     Add-Case 'CFG9 last-good 回退走完整事务' $ok9 ("code={0} result={1} sha_match_lg={2}" -f $rb.code, $rbRes, ($afterRbSha -eq $lgSha)) ([pscustomobject]@{ rollback = $rb.body; active_sha = $afterRbSha; last_good_sha = $lgSha })
 
-    # ---------- CFG11 候选在诊断后被替换：sha 不符必须拒绝 ----------
+    $uniHan = [regex]::Unescape('\u53d1\u751f\u53d8\u5316')
+    # ---------- CFG11 真实竞态：暂存 A → 磁盘替换成 B → 用 A 的 sha 提交 ----------
     $race = StageText 'race.yaml' $deadCfg
-    $raceApply = Call 'POST' '/host/config/apply' @{ path = $race.body.path; sha256 = ('0' * 64); verify_seconds = 10 }
+    $racePath = [string]$race.body.path
+    $raceShaA = [string]$race.body.sha256
+    Set-Content -LiteralPath $racePath -Value "mixed-port: 17890`nmode: rule`nproxies: []`nrules: [MATCH,DIRECT]`n" -Encoding utf8
+    $raceShaB = (Get-FileHash $racePath -Algorithm SHA256).Hash.ToLower()
+    $raceApply = Call 'POST' '/host/config/apply' @{ path = $racePath; sha256 = $raceShaA; verify_seconds = 10 }
     $afterRaceSha = HashOf $cfgPath
     $raceRes = [string]$raceApply.body.result
     $raceErr = [string]$raceApply.body.error
-    $ok11 = ($raceApply.code -eq 200) -and ($raceRes -eq 'failed') -and ($raceErr -match '发生变化') -and ($afterRaceSha -eq $beforeCfgSha)
-    Add-Case 'CFG11 候选被替换（sha 不符）被拒绝且活动配置不变' $ok11 ("apply_code={0} result={1} sha_equal={2} err={3}" -f $raceApply.code, $raceRes, ($afterRaceSha -eq $beforeCfgSha), $raceErr) ([pscustomobject]@{ apply = $raceApply.body; active_sha = $afterRaceSha })
+    if (-not $raceErr) { $raceErr = [string](($raceApply.body.steps | Where-Object { -not $_.ok } | Select-Object -First 1).detail) }
+    $ok11 = ($raceShaA -ne $raceShaB) -and ($raceApply.code -eq 200) -and ($raceRes -eq 'failed') -and ($raceErr -match $uniHan) -and ($afterRaceSha -eq $beforeCfgSha)
+    Add-Case 'CFG11 暂存后替换候选（真实竞态）被拒绝且活动配置不变' $ok11 ("shaA={0} shaB={1} code={2} result={3} sha_equal={4} err={5}" -f $raceShaA.Substring(0,12), $raceShaB.Substring(0,12), $raceApply.code, $raceRes, ($afterRaceSha -eq $beforeCfgSha), $raceErr) ([pscustomobject]@{ apply = $raceApply.body; active_sha = $afterRaceSha; sha_a = $raceShaA; sha_b = $raceShaB })
 
     # ---------- CFG10 服务状态未被打坏 ----------
     $after = CtlStatus
