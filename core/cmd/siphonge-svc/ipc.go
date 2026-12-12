@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -45,13 +44,27 @@ func newIPCServer(h *handler, sockPath string) (*ipcServer, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("建 IPC 目录失败: %w", err)
 	}
-	grantUsersAccess(dir)
+	// A 方案第一层：目录先收紧（套接字随后从目录继承），只留 SYSTEM/Admins/交互用户。
+	// 不做 Users 泛授权 —— 那等于把系统代理/TUN/配置写入权交给本机任何登录用户。
+	userSID := activeConsoleUserSID()
+	ipcDirPath = dir
+	if err := hardenIPC(dir, "", userSID); err != nil {
+		return nil, err
+	}
 	_ = os.Remove(sockPath) // 上次异常退出留下的套接字文件
 
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
 		return nil, fmt.Errorf("监听 IPC 套接字失败: %w", err)
 	}
+	if err := hardenIPC(dir, sockPath, userSID); err != nil {
+		_ = ln.Close()
+		_ = os.Remove(sockPath)
+		return nil, err
+	}
+	ipcSockPath = sockPath
+	log.Printf("IPC 就绪：%s（授权 SYSTEM/Administrators%s）", sockPath,
+		map[bool]string{true: "/" + userSID, false: ""}[userSID != ""])
 
 	s := &ipcServer{h: h, ln: ln}
 	mux := http.NewServeMux()
@@ -85,14 +98,8 @@ func (s *ipcServer) Close() {
 	_ = os.Remove(s.ln.Addr().String())
 }
 
-// grantUsersAccess 让普通用户（GUI 的权限）也能连这个套接字。
-//
-// 用 SID 而不是组名：中文/英文系统上组名不一样，SID 恒定。
-// 代价是同一台机器上的其它用户也能控制 SiphonGe——桌面单用户场景下可接受，
-// 需要更严的隔离时把这条换成"只授权当前登录用户 SID"。
-func grantUsersAccess(dir string) {
-	_ = exec.Command("icacls", dir, "/grant", "*S-1-5-32-545:(OI)(CI)M").Run()
-}
+// grantUsersAccess 已废弃：IPC 不再给 Users 组泛授权（见 ipc_acl.go）。
+// 保留空实现会让后来者以为还有"临时放开"的口子，所以直接删掉。
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")

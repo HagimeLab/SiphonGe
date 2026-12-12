@@ -233,7 +233,7 @@ type handler struct {
 }
 
 func (h *handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<- svc.Status) (bool, uint32) {
-	const accepted = svc.AcceptStop | svc.AcceptShutdown | svc.AcceptPreShutdown
+	const accepted = svc.AcceptStop | svc.AcceptShutdown | svc.AcceptPreShutdown | svc.AcceptSessionChange
 	changes <- svc.Status{State: svc.StartPending}
 
 	if err := h.start(); err != nil {
@@ -252,6 +252,10 @@ func (h *handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 			changes <- svc.Status{State: svc.StopPending}
 			h.shutdown()
 			return false, 0
+		case svc.SessionChange:
+			// 登录/注销/切换用户：IPC 只授权"当前控制台用户"，会话一变就重授权，
+			// 旧会话的 ACE 被摘掉（同一 SID 不重复跑 icacls）。
+			refreshIPCAcl()
 		}
 	}
 	h.shutdown()
