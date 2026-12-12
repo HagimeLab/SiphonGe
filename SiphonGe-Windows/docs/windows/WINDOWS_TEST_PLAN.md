@@ -237,3 +237,22 @@ icacls C:\ProgramData\SiphonGe\config\backups
 
 
 
+
+### 10.7 审核修正后的验收口径（2026-12-12，运行版本 p11fix）
+
+| 项 | 结果 | 证据 |
+| --- | --- | --- |
+| Go 单测（含安装恢复动作三态、历史损坏拒写） | 57 PASS / 0 FAIL | `go test ./cmd/siphonge-svc/ -count=1 -v` |
+| 服务策略 T1/T2/T3/T3d/T4/T5 | 6/6 PASS | `service-policy-20261212-154315.json` |
+| 残留代理 A/B | 2/2 PASS | `residual-proxy-20261212-154419.json` |
+| 生命周期 T1/T3/T4 | 3/3 PASS | `lifecycle-20261212-1550.json` |
+
+判定强化：
+
+- T1 不再"看到 RESTART 就算过"：逐项断言 3000/5000/10000ms 与 RESET_PERIOD=60，并记录安装退出码；
+- T4 用完整 `BINARY_PATH_NAME` 严格 `-ceq` 比较，不再以"参数里有 -ipc"代替；
+- 新增 T3d：历史 JSON 损坏时 repair 必须失败、SCM 保持原样、历史文件不被覆盖；
+- T1 生命周期证据独立记录 GUI 进程数、`sc qc`、`build_version`、`readiness`、`egress_http`；
+- 场景 A 增加"快照 `proxy_server` 为空"断言（运行态生效与否仍看 `ProxyEnable`）。
+
+仍未验证：p11fix 的真实重启回归、睡眠/唤醒、断网开机、多用户切换、跨版本升级中断、MSI、卸载失败注入。

@@ -261,6 +261,12 @@ StartType 用 delayed-auto：给网络栈与会话留出就绪窗口，代价是
 | 卸载 | 不删 `state\`、`config\`，策略随服务一起消失 |
 
 记账文件 `%ProgramData%\SiphonGe\state\service-history.json` 记录 `at / action / target_policy /
-old_start_type / new_start_type / result / error`，用于回答"这台机器原来是什么策略、谁改的"。
+old_start_type / old_delayed_auto_start / old_binary_path_name / new_start_type / new_delayed_auto_start /
+new_binary_path_name / result / error`，用于回答"这台机器原来是什么策略、启动参数是什么、谁改的"。
+读取语义是严格的：文件不存在才从空历史开始；文件存在但读取失败或 JSON 损坏时**拒绝迁移**，不覆盖旧历史。
 `-service-repair` 只在明确的安装/升级/修复流程里调用；`state_schema_version` 不变。
+
+安装路径同样不忽略关键配置错误：`SetRecoveryActions` 写入失败、回读失败、回读值与 3s/5s/10s/60s
+不一致，任一发生即视为安装失败；此时服务刚创建、尚无人依赖，直接 `Delete()` 回滚，
+删除也失败则明确报告"半安装状态 + `sc delete SiphonGe` 人工指引"，绝不打印安装成功。
 

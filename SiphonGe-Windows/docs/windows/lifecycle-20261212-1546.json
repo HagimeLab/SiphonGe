@@ -1,0 +1,119 @@
+{
+  "generated_at": "2026-12-12T15:46:22.3027997+08:00",
+  "host": "虚空终端",
+  "cases": [
+    {
+      "case": "T1 关闭 GUI 后服务独立运行",
+      "pass": true,
+      "steps": [
+        "确认无 python/pythonw 宿主进程（实测进程数=0，须为 0）",
+        "svc -ctl status 读取 service/core/readiness",
+        "sc qc 记录服务启动类型",
+        "curl -x 127.0.0.1:17890 generate_204"
+      ],
+      "before": {
+        "gui_process_count": 0,
+        "gui_processes": [],
+        "service_state": "RUNNING",
+        "sc_qc": "[SC] QueryServiceConfig SUCCESS\r\n\r\nSERVICE_NAME: SiphonGe\r\n        TYPE               : 10  WIN32_OWN_PROCESS \r\n        START_TYPE         : 2   AUTO_START  (DELAYED)\r\n        ERROR_CONTROL      : 0   IGNORE\r\n        BINARY_PATH_NAME   : D:\\desktop\\�������\\SiphonGe\\SiphonGe-Windows\\dist\\SiphonGe\\bin\\siphonge-svc.exe -f D:\\desktop\\�������\\SiphonGe\\SiphonGe-Windows\\dist\\SiphonGe\\bin\\config.yaml -mixed 17890 -api 127.0.0.1:19190 -tun-state C:\\ProgramData\\SiphonGe\\state\\tun.state -secret siphon -state-dir C:\\ProgramData\\SiphonGe\\state -ipc C:\\ProgramData\\SiphonGe\\control.sock\r\n        LOAD_ORDER_GROUP   : \r\n        TAG                : 0\r\n        DISPLAY_NAME       : SiphonGe Proxy Core\r\n        DEPENDENCIES       : \r\n        SERVICE_START_NAME : LocalSystem\r\n",
+        "build_version": "p11fix",
+        "readiness": "ready",
+        "egress_http": 204,
+        "core_reachable": true
+      },
+      "after": {
+        "when": "T1-after",
+        "svc_state": "RUNNING",
+        "core_reachable": true,
+        "core_pid": 9052,
+        "mixed_port": 17890,
+        "readiness": "ready",
+        "recover_blocked": false,
+        "proxy_enable": 1,
+        "proxy_server": "127.0.0.1:17890",
+        "tun_state": false,
+        "config_tx_exists": false,
+        "egress_http": 204
+      },
+      "manual_intervention": "否"
+    },
+    {
+      "case": "T3 recovery_blocked 启动不接管系统代理",
+      "pass": true,
+      "steps": [
+        "停服 → 删除 last-good 与 backups → 写 APPLYING 事务日志 → 启动服务",
+        "断言 recovery.blocked=true、readiness=blocked、代理未启用（enable=0，server 残留仅记录）"
+      ],
+      "before": {
+        "when": "T3-before",
+        "svc_state": "RUNNING",
+        "core_reachable": true,
+        "core_pid": 9052,
+        "mixed_port": 17890,
+        "readiness": "ready",
+        "recover_blocked": false,
+        "proxy_enable": 1,
+        "proxy_server": "127.0.0.1:17890",
+        "tun_state": false,
+        "config_tx_exists": false,
+        "egress_http": 204
+      },
+      "after": {
+        "when": "T3-blocked-running",
+        "svc_state": "RUNNING",
+        "core_reachable": true,
+        "core_pid": 4048,
+        "mixed_port": 17890,
+        "readiness": "blocked",
+        "recover_blocked": true,
+        "proxy_enable": 0,
+        "proxy_server": "",
+        "tun_state": false,
+        "config_tx_exists": true,
+        "egress_http": 204
+      },
+      "manual_intervention": "否（测试后已恢复现场）"
+    },
+    {
+      "case": "T4 卸载安全还原并保留状态目录，重装回到 ready",
+      "pass": true,
+      "steps": [
+        "svc -uninstall（停服→还原代理→回读核对→删服务）",
+        "服务已删除=True；代理已还原=True；状态目录保留=True",
+        "svc -install 同参数（不再手工改 StartType）",
+        "重装后 StartType=delayed:True，readiness=ready，egress=204"
+      ],
+      "before": {
+        "when": "T4-before",
+        "svc_state": "RUNNING",
+        "core_reachable": true,
+        "core_pid": 18252,
+        "mixed_port": 17890,
+        "readiness": "ready",
+        "recover_blocked": false,
+        "proxy_enable": 1,
+        "proxy_server": "127.0.0.1:17890",
+        "tun_state": false,
+        "config_tx_exists": false,
+        "egress_http": 204
+      },
+      "after": {
+        "when": "T4-after-reinstall",
+        "svc_state": "RUNNING",
+        "core_reachable": true,
+        "core_pid": 20892,
+        "mixed_port": 17890,
+        "readiness": "ready",
+        "recover_blocked": false,
+        "proxy_enable": 1,
+        "proxy_server": "127.0.0.1:17890",
+        "tun_state": false,
+        "config_tx_exists": false,
+        "egress_http": 204
+      },
+      "manual_intervention": "否"
+    }
+  ],
+  "pass": 3,
+  "total": 3
+}

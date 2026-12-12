@@ -344,6 +344,70 @@ DNS 自噬检测（`feat(config): detect tun dns bootstrap conflicts`）：
 - 睡眠/唤醒、断网开机、多用户快速切换、连续多次重启；
 - 跨版本升级与升级中断（无旧版本安装包）、MSI 安装器、卸载失败分支实机注入。
 
+### 9.8 2026-12-12 审核修正（对应 2f37767 四项）
 
+#### 9.8.1 P1-1 安装恢复动作不再忽略错误
 
+`installService()` 原写法 `_ = s.SetRecoveryActions(...)` 已删除。现在统一走
+`applyAndVerifyRecovery(set, read, onFail)`：
 
+1. 写入失败 → 安装失败；
+2. `queryRecovery()` 回读失败 → 安装失败；
+3. 回读与 `recoveryActions()`（3 条 RESTART 3000/5000/10000ms、ResetPeriod=60）不一致 → 安装失败；
+4. 失败时调用 `s.Delete()` 删除刚创建的服务（服务刚建、尚未 Start，删掉最干净）；
+5. 删除也失败 → 错误文本明确"半安装状态，需要人工 sc delete SiphonGe"，不谎称已回滚。
+
+单测新增：`TestInstallRecoveryFailureBlocksSuccess`（写失败/读失败/不一致三态，均断言清理被调用一次）、
+`TestInstallRecoveryCleanupFailureReported`（半安装文案）、`TestInstallRecoverySuccessPath`、
+`TestInstallServiceAppliesVerifiedRecoveryGuard`（AST 断言 installService 调用 `applyAndVerifyRecovery`
+且不存在 `_ = ....SetRecoveryActions`）。
+
+#### 9.8.2 P1-2 service-history 完整性与防覆盖
+
+- 记录字段扩展为 `at / action / target_policy / old_start_type / old_delayed_auto_start /
+  old_binary_path_name / new_start_type / new_delayed_auto_start / new_binary_path_name / result / error`；
+  `old_binary_path_name` 直接取 `s.Config().BinaryPathName`（含完整启动参数）。
+- `recordServiceHistory()` 读取语义收紧：不存在 → 建新；存在且合法 → 追加；**读取失败或 JSON 无效 → 返回错误**，
+  原文件一字不动。迁移流程在 `UpdateConfig` 之前调用它，失败即中止，SCM 不会被修改。
+- 单测：`TestRecordServiceHistoryKeepsFullOriginalConfig`（两条追加 + 原始字段完整）、
+  `TestRecordServiceHistoryRefusesToOverwriteCorruptFile`（内容不被改写）、
+  `TestRecordServiceHistoryReadErrorRefuses`（EISDIR 场景）。
+- 实机：`test-service-policy.ps1` 新增 T3d——写坏历史 → 显式迁移命令 exit≠0、`sc qc` 仍 `DEMAND_START`、
+  历史原文不变；随后恢复备份历史再迁移成功。
+
+#### 9.8.3 P2 证据补强
+
+- `test-service-policy.ps1`：T1 严格解析 `sc qfailure`（三条延迟逐项等于 3000/5000/10000、RESET_PERIOD=60，
+  兼容中文/英文文案），并把 `install_exit / recovery_delays / recovery_reset / recovery_restart_count /
+  recovery_strict_ok` 写进证据；T4 改为 repair 前后完整 `BINARY_PATH_NAME` **`-ceq`** 比较，记录
+  `binary_path_before / binary_path_after / binary_path_equal`。
+- `test-lifecycle.ps1`：顶部注释改为"进程数=0 是 PASS 必要条件"；T1 证据新增
+  `gui_process_count / gui_processes / service_state / sc_qc / build_version / readiness / egress_http /
+  core_reachable`。`sc.exe` 输出按 OEM(936) 解码，避免中文路径在证据里变乱码。
+- `test-residual-proxy.ps1`：场景 A 增加 `snapshot_server_empty` 断言（sanitize 后 `payload.proxy_server`
+  必须为空），运行态是否生效仍以 `ProxyEnable` 为准。
+- `main.go` 注释纠正："代理快照保护已有故障注入验证；当前版本真实重启回归仍待完成"，不再暗示已重启验证。
+
+#### 9.8.4 本轮实测（运行版本 `p11fix`）
+
+| 项 | 结果 | 证据 |
+| --- | --- | --- |
+| Go 单测 | **57 PASS / 0 FAIL** | `go test ./cmd/siphonge-svc/ -count=1 -v` |
+| 服务策略（T1/T2/T3/T3d/T4/T5） | **6/6 PASS** | `service-policy-20261212-154315.json` |
+| 残留代理（A/B） | **2/2 PASS**（`build=p11fix`） | `residual-proxy-20261212-154419.json` |
+| 生命周期（T1/T3/T4） | **3/3 PASS** | `lifecycle-20261212-1550.json` |
+
+关键值：T1 `install_exit=0`、`sc_qc START_TYPE=2 AUTO_START (DELAYED)`、`recovery_delays=[3000,5000,10000]`、
+`reset=60`；T4 `binary_path_equal=true`；场景 A 快照 `proxy_enable=0 / proxy_server=""`；
+T1 `gui_process_count=0 / build_version=p11fix / readiness=ready / egress_http=204`。
+
+过程中保留的失败证据（未删）：`service-policy-20261212-154215.json`（RESET_PERIOD 正则未兼容中文文案）、
+`service-policy-20261212-154252.json`（同一问题的第二次误判）。修正后为 `154315`。
+
+#### 9.8.5 仍未验证 / 风险
+
+- **真实重启回归**：`p11fix` 尚未经历一次真实重启，`verify-after-reboot.ps1 -ExpectBuild p11fix` 只在
+  非重启态试过；重启证据补齐前不宣称通过。
+- `test-lifecycle.ps1` 在 15:44 的一次运行于 T4 之后异常退出（exit 1、未写 JSON、无异常文本），
+  紧接重跑 3/3 PASS；原因未定位，暂按"偶发、需观察"记录，不作为通过依据。
+- 未覆盖：睡眠/唤醒、断网开机、多用户切换、连续重启、跨版本升级与升级中断、MSI、卸载失败注入。
