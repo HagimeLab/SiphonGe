@@ -1,0 +1,69 @@
+{
+  "captured_at": "2026-12-12T15:05:00.5703516+08:00",
+  "boot_time": "2026-12-11T12:20:43.5004690+08:00",
+  "svc_qc": "[SC] QueryServiceConfig SUCCESS\r\n\r\nSERVICE_NAME: SiphonGe\r\n        TYPE               : 10  WIN32_OWN_PROCESS \r\n        START_TYPE         : 3   DEMAND_START\r\n        ERROR_CONTROL      : 0   IGNORE\r\n        BINARY_PATH_NAME   : D:\\desktop\\�������\\SiphonGe\\SiphonGe-Windows\\dist\\SiphonGe\\bin\\siphonge-svc.exe -f D:\\desktop\\�������\\SiphonGe\\SiphonGe-Windows\\dist\\SiphonGe\\bin\\config.yaml -mixed 17890 -api 127.0.0.1:19190 -tun-state C:\\ProgramData\\SiphonGe\\state\\tun.state -secret siphon -state-dir C:\\ProgramData\\SiphonGe\\state -ipc C:\\ProgramData\\SiphonGe\\control.sock\r\n        LOAD_ORDER_GROUP   : \r\n        TAG                : 0\r\n        DISPLAY_NAME       : SiphonGe Proxy Core\r\n        DEPENDENCIES       : \r\n        SERVICE_START_NAME : LocalSystem\r\n",
+  "svc_failure": "[SC] QueryServiceConfig2 SUCCESS\r\n\r\nSERVICE_NAME: SiphonGe\r\n        RESET_PERIOD (in seconds)    : 60\r\n        REBOOT_MESSAGE               : \r\n        COMMAND_LINE                 : \r\n        FAILURE_ACTIONS              : RESTART -- Delay = 3000 milliseconds.\r\n                                       RESTART -- Delay = 5000 milliseconds.\r\n                                       RESTART -- Delay = 10000 milliseconds.\r\n\r\n",
+  "status": {
+    "service": {
+      "running": true,
+      "pid": 16964,
+      "mode": "service",
+      "since": "2026-12-12T15:01:45+08:00",
+      "ipc": "C:\\ProgramData\\SiphonGe\\control.sock"
+    },
+    "core": {
+      "running": true,
+      "reachable": true,
+      "pid": 34848,
+      "version": "v1.19.0-SiphonGe",
+      "mixed_port": 17890,
+      "tun": false,
+      "tun_device": "siphonmi",
+      "allow_lan": false
+    },
+    "sysproxy": {
+      "enable": 1,
+      "server": "127.0.0.1:17890",
+      "ours": true
+    },
+    "state": {
+      "dir": "C:\\ProgramData\\SiphonGe\\state",
+      "sysproxy_snapshot": {
+        "path": "C:\\ProgramData\\SiphonGe\\state\\sysproxy.snapshot",
+        "exists": true,
+        "valid": true,
+        "version": 1,
+        "saved_at": "2026-12-12T15:01:45+08:00"
+      }
+    },
+    "recovery": {
+      "blocked": false
+    },
+    "versions": {
+      "service_version": "1.2.0",
+      "build_version": "11e8073",
+      "core_version": "v1.19.0-SiphonGe",
+      "state_schema_version": 1,
+      "ipc_protocol_version": 1
+    },
+    "readiness": {
+      "service_up": true,
+      "core_ready": true,
+      "proxy_ours": true,
+      "tun_on": false,
+      "egress_ready": true,
+      "level": "ready"
+    }
+  },
+  "proxy": {
+    "ProxyEnable": 1,
+    "ProxyServer": "127.0.0.1:17890",
+    "ProxyOverride": "<local>;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.2*;172.30.*;172.31.*;192.168.*"
+  },
+  "tun_state": "{\"enable\":false}\n",
+  "cfg_sha": "814F13338CA50763D7D5CFEF286DA790DC7D00AA7363E3E3D3473568CADC8B8B",
+  "lastgood_sha": "814F13338CA50763D7D5CFEF286DA790DC7D00AA7363E3E3D3473568CADC8B8B",
+  "tx_exists": false,
+  "tun_tx": false,
+  "egress": "204"
+}
