@@ -76,3 +76,33 @@ curl.exe -s -H "X-Siphon-UI: 1" "http://127.0.0.1:17999/api/proxies/$n/delay?tim
 
 - 24h：每 60s 采 `/host/metrics`，输出 `docs/monitor/stability-*.csv`。
 - 判定：宿主 WS 增长 < 20MB/24h；内核 WS 波动 < 30MB；无 4xx/5xx 突增；无进程重启。
+
+---
+
+## 8. 轮次 2 新增用例（已执行）
+
+```powershell
+# 单元测试（不需要服务在跑）
+cd core
+go test ./cmd/siphonge-svc -run "TestSysproxy|TestSnapshot|TestLegacy|TestMigration" -v
+go test ./cmd/siphonge-svc -run "TestRecoverTun|TestAdapter" -v
+go test ./cmd/siphonge-svc -run "TestValidate|TestRecoverConfig|TestConfigReport" -v
+
+# TUN 事务（会真实改路由，需可回滚窗口）
+& .\core\bin\siphonge-svc.exe -ctl tun-smoke-dry     # 只做前置与基线
+& .\core\bin\siphonge-svc.exe -ctl tun-smoke         # 开 TUN→取证→提交或回滚
+
+# 配置事务
+& .\core\bin\siphonge-svc.exe -apply-config .\new.yaml
+& .\core\bin\siphonge-svc.exe -ctl config-last
+& .\core\bin\siphonge-svc.exe -ctl config-backups
+& .\core\bin\siphonge-svc.exe -ctl config-rollback
+```
+
+判定标准（全部满足才算通过）：
+
+- TUN：`-ctl tun-smoke` 返回 `phase=COMMITTED`，且 TUN 开启期间 `curl --noproxy '*'` 能拿到 204。
+- TUN 回滚：返回 `phase=ROLLED_BACK`，`netsh interface show interface` 里 `siphonmi` 消失，
+  系统代理探测恢复 204。
+- 配置：返回 `phase=COMMITTED` 且 `%ProgramData%\SiphonGe\config\last-good.yaml` 与活动配置同 sha256。
+- 配置回滚：返回 `phase=ROLLED_BACK`，活动配置 sha256 与事务前一致，且 `curl -x 127.0.0.1:17890` 为 204。

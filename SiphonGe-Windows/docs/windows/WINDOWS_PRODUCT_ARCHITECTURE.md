@@ -109,3 +109,47 @@
 用户不打开终端、不写 YAML、不点 UAC，即可完成：安装 → 打开窗口 → 开启代理 → 切节点 → 关窗后代理继续跑 → 重启电脑后自动恢复 → 卸载不留残。
 
 对应 14 条验收清单见 `WINDOWS_TEST_PLAN.md` §4。
+
+---
+
+## 6. 架构补充：状态目录与两个事务（轮次 2）
+
+### 6.1 状态目录统一到 `%ProgramData%\SiphonGe\state`
+
+旧实现把 sysproxy 快照放在 svc.exe 同目录，升级覆盖、重装、多版本回滚都会丢还原点。
+现在固定为：
+
+```
+%ProgramData%\SiphonGe\
+  state\   sysproxy.snapshot / tun.state / service.state / recovery.state
+           tun.transaction / config.transaction / *.last.json
+  config\  last-good.yaml / active.json / backups\
+  logs\    siphonge-svc.log / siphonge-core.log
+```
+
+- 由服务创建，ACL 收紧为 SYSTEM/Administrators 全权、Users 只读（实测普通用户写入被拒）。
+- 所有落盘状态统一信封 `{version, saved_at, sha256, payload}`，读时校验版本与哈希；
+  损坏或跨版本一律拒绝解读——宁可"没有还原点"，也不能拿坏数据去改系统网络。
+- 写入走同目录临时文件 + fsync + MoveFileEx 原子替换。
+- 旧版 exe 同目录状态自动迁移：先写新格式并校验，成功后才把旧文件改名 `.migrated`。
+
+### 6.2 TUN 安全事务
+
+`POST /core/tun/safe`（`-ctl tun-smoke`）：事务日志先落盘 → 基线探测（开 TUN 前代理必须本来就通）
+→ 开 TUN → 10s 确认窗口内取证（适配器存在 + 内核 `tun.enable=true` + 经代理真实出网）
+→ 证据齐即提交，否则回滚。回滚幂等、只关 TUN、不动系统代理。
+服务启动时若发现未完成事务，**在内核启动之前**把 `tun.state` 重置为 false 再继续。
+
+### 6.3 配置事务
+
+`POST /config/transaction`（`-apply-config <yaml>`）：PREPARING（备份现网配置 + 记录各策略组当前选择）
+→ VALIDATING（YAML/端口/引用完整性）→ APPLYING（原子替换 + 内核热重载）
+→ VERIFYING（内核在线 + 节点数>0 + 经代理真实出网）→ COMMITTED。
+失败回滚：写回旧配置 → 重载 → **还原节点选择** → 复核出网；仍不通过则重启内核再验，
+最后才 FAILED 并保留事务日志。`last-good.yaml` 只随提交前进，`config/active.json` 记录当前活动配置来源。
+
+### 6.4 已知边界
+
+- 快照与服务状态都在 ProgramData，但 `tun.state` 仍由内核读写（同一目录），服务负责目录与 ACL。
+- IPC 仍是 AF_UNIX 上的 HTTP；Named Pipes 迁移需要改 Go 网络层，未做。
+- `core\bin\*.exe` 不入库，构建需 Go 1.27+：`SiphonGe-Windows\build\build-core.ps1 [-Core]`。

@@ -90,3 +90,30 @@
 ## 5. 下一步（拟）
 
 W-301 配置事务（校验 → 备份 → 应用 → 健康检查 → 失败回滚）；W-302 TUN 冒烟 + 自动回滚；W-303 服务 StartType 与恢复策略对齐方案；W-401 普通/高级模式的信息架构（不堆按钮）。验收口径见 `WINDOWS_TEST_PLAN.md` 的 14 条。
+
+---
+
+## 7. 轮次 2 执行记录（状态目录 / TUN 事务 / 配置事务）
+
+前置：本机补装 Go 1.27.4（`C:\go`），`siphonge-svc.exe` 已从源码重编译（7.89 MB，`-trimpath -s -w`）。
+构建入口：`SiphonGe-Windows\build\build-core.ps1 [-Core]`。
+
+| 用例 | 命令 | 结果 |
+| --- | --- | --- |
+| 快照信封往返/篡改/版本超前 | `go test ./cmd/siphonge-svc -run TestSysproxy\|TestSnapshot` | 5/5 PASS |
+| 旧状态迁移（不覆盖新文件） | `go test -run TestLegacy\|TestMigration` | PASS |
+| TUN 事务前置 dry-run | `siphonge-svc -ctl tun-smoke-dry` | PREPARING/VALIDATING 通过，未改网络 |
+| TUN 事务失败自动回滚 | `-ctl tun-smoke`（DNS 未修时） | ROLLED_BACK，适配器消失，proxy 恢复 204 |
+| TUN 事务成功提交 | `POST /core/tun/safe {"confirm_seconds":30}` | COMMITTED 8.7s；TUN 下无代理直连 204、DNS 解析真实 IP |
+| TUN 事务崩溃恢复 | `go test -run TestRecoverTunTransaction` | PASS（内核启动前重置 tun.state） |
+| 配置事务提交 | `-apply-config`（52 万字节订阅配置） | COMMITTED，热重载 45ms，节点 64 / 规则 9263 |
+| 配置事务坏 YAML | `-apply-config`（坏 YAML） | VALIDATING 拒绝，文件 sha256 未变 |
+| 配置事务内核拒绝 + 回滚 | `-apply-config`（1 条规则配置） | APPLYING 拒绝 → 回滚 4ms/29ms/还原 2 组选择 → 复核出网通过，proxy 204 |
+| last-good 回退 | `-ctl config-rollback` | `rolled_back_to_last_good`，proxy 204 |
+
+未验证 / 风险：
+
+1. 服务重启后的"回滚后自动恢复"只在单测里覆盖，未在有真实在途流量的场景下注入断电/强杀。
+2. TUN 只在 gvisor + IPv4 + auto-route 组合下验证；IPv6、fake-ip、DNS 接管未测（按计划后置）。
+3. 配置事务未覆盖"订阅 provider 远程拉取期间失败"的路径。
+4. `source` 当前只支持本地文件路径，尚未接 GUI 的上传流（需要先把上传落盘）。
