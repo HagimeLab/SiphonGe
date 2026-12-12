@@ -245,6 +245,14 @@ func (s *ipcServer) configTransaction(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("候选配置被拒绝: %w", err))
 		return
 	}
+	// sha256 必填：它是"诊断时那份内容"和"事务实际执行内容"之间唯一的绑定。
+	// 允许空值等于允许"诊断 A、执行 B"，把整个快照机制变成摆设。
+	sha, err := normalizeTxSHA(body.SHA256)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	body.SHA256 = sha
 	if !cfgTxMu.TryLock() {
 		writeErr(w, http.StatusConflict, fmt.Errorf("已有配置事务在执行"))
 		return
@@ -352,6 +360,21 @@ func (s *ipcServer) configs(w http.ResponseWriter, r *http.Request) {
 
 // ---- 客户端（-ctl）----
 
+// normalizeTxSHA 校验并归一化事务 sha256：空值 / 非 64 位十六进制一律拒绝。
+// 单独成函数是为了能直接单测——它守住的是"诊断的那份内容 = 执行的那份内容"。
+func normalizeTxSHA(s string) (string, error) {
+	v := strings.ToLower(strings.TrimSpace(s))
+	if len(v) != 64 {
+		return "", fmt.Errorf("缺少或非法的 sha256：事务必须绑定诊断时的内容（长度 %d）", len(v))
+	}
+	for _, c := range v {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return "", fmt.Errorf("sha256 含非法字符 %q", c)
+		}
+	}
+	return v, nil
+}
+
 // ctlApplyConfig 供 GUI/命令行发起配置事务：siphonge-svc -apply-config <yaml>。
 //
 // 超时给到 3 分钟：重载要拉订阅、建出站、等节点探测，15s 会先于事务结束就断开。
@@ -366,6 +389,13 @@ func ctlApplyConfig(path, expectedSHA, sockPath string) error {
 		return err
 	}
 	path = cand
+	// 管理员命令行没给 sha 时，用刚暂存出来的候选内容自己算一个：
+	// 仍然满足"服务端要求非空 sha"，又不逼管理员手工计算。
+	if strings.TrimSpace(expectedSHA) == "" {
+		if b, err := os.ReadFile(path); err == nil {
+			expectedSHA = sha256Hex(b)
+		}
+	}
 	cli := &http.Client{
 		Timeout: 3 * time.Minute,
 		Transport: &http.Transport{

@@ -220,44 +220,26 @@ func isReparsePoint(fi os.FileInfo) bool {
 //   3) 把内容落到 SYSTEM/Administrators 独占的快照目录，事务只认这份快照。
 
 func txSnapshotDir() string {
-	if store == nil {
-		return filepath.Join(os.Getenv("ProgramData"), "SiphonGe", "state", "tx-snapshots")
+	// 刻意放在 state 目录之外：store.ensure() 每次事务前都对 state\* 做
+	// `icacls /reset /T` 让子项重新继承（Users 只读）。快照目录若在 state 里，
+	// 收紧过的 ACL 会被这次 reset 打回继承，本机 Users 又能读到上一次失败事务
+	// 留下的配置快照（可能含订阅凭证与节点密钥）。
+	base := filepath.Join(os.Getenv("ProgramData"), "SiphonGe")
+	if store != nil {
+		base = filepath.Dir(store.dir)
 	}
-	return filepath.Join(store.dir, "tx-snapshots")
+	return filepath.Join(base, "tx-snapshots")
 }
 
+// ensureTxSnapshotDir 建目录并收敛为 SYSTEM/Administrators 独占（不给交互用户任何权限），
+// 再回读 DACL 校验；不符合要求直接失败，事务不会在不可信目录里写快照。
 func ensureTxSnapshotDir() error {
 	dir := txSnapshotDir()
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("建事务快照目录失败: %w", err)
 	}
-	if !runningElevated() {
-		return nil
-	}
-	// 先摘继承，再显式删掉 Users 上可能已存在的显式 ACE，最后只授 SYSTEM/Administrators。
-	if out, err := exec.Command("icacls", dir,
-		"/inheritance:r",
-		"/remove:g", "*S-1-5-32-545", // 显式移除 Users（继承摘除不会清掉显式 ACE）
-		"/grant:r", "*S-1-5-18:(OI)(CI)F", // SYSTEM
-		"/grant:r", "*S-1-5-32-544:(OI)(CI)F", // Administrators
-	).CombinedOutput(); err != nil {
-		return fmt.Errorf("事务快照目录授权失败: %v %s", err, strings.TrimSpace(string(out)))
-	}
-	// 回读 DACL 并校验：只看命令退出码不够，ACL 可能被继承/显式 ACE 弄回 Users。
-	out, err := exec.Command("icacls", dir).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("回读事务快照目录 DACL 失败: %v", err)
-	}
-	acl := string(out)
-	for _, bad := range []string{`BUILTIN\Users`, `S-1-5-32-545`, `Everyone`, `S-1-1-0`, `Authenticated Users`, `S-1-5-11`} {
-		if strings.Contains(acl, bad) {
-			return fmt.Errorf("事务快照目录 DACL 仍包含 %s，拒绝在不可信目录里写快照", bad)
-		}
-	}
-	for _, must := range []string{`SYSTEM`, `Administrators`} {
-		if !strings.Contains(acl, must) {
-			return fmt.Errorf("事务快照目录 DACL 缺少 %s，拒绝继续", must)
-		}
+	if err := hardenIPC(dir, "", ""); err != nil {
+		return fmt.Errorf("事务快照目录收紧失败: %w", err)
 	}
 	return nil
 }

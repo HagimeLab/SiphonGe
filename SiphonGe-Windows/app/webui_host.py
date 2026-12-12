@@ -103,34 +103,67 @@ class _MIB_TCPROW_OWNER_PID(ctypes.Structure):
     ]
 
 
+class _MIB_TCP6ROW_OWNER_PID(ctypes.Structure):
+    _fields_ = [
+        ("ucLocalAddr", ctypes.c_ubyte * 16),
+        ("dwLocalScopeId", ctypes.c_ulong),
+        ("dwLocalPort", ctypes.c_ulong),
+        ("ucRemoteAddr", ctypes.c_ubyte * 16),
+        ("dwRemoteScopeId", ctypes.c_ulong),
+        ("dwRemotePort", ctypes.c_ulong),
+        ("dwState", ctypes.c_ulong),
+        ("dwOwningPid", ctypes.c_ulong),
+    ]
+
+
 def _tcp_owner_pid(local_port: int, remote_port: int) -> int:
-    """在系统 TCP 表里按 (本地端口, 对端端口) 找连接属主 PID。"""
+    """在系统 TCP 表里按 (本地端口, 对端端口) 找连接属主 PID。
+
+    先查 IPv4 表（AF_INET=2），再查 IPv6 表（AF_INET6=23）——
+    内置浏览器用 localhost 时可能落到 ::1，只查 IPv4 会一直拿不到身份。
+    """
     if os.name != "nt":
         return 0
     try:
         iphlpapi = ctypes.WinDLL("iphlpapi.dll")
-        size = ctypes.c_ulong(0)
-        iphlpapi.GetExtendedTcpTable(None, ctypes.byref(size), False, 2,
-                                     _TCP_TABLE_OWNER_PID_ALL, 0)
-        if size.value <= 0:
-            return 0
-        buf = ctypes.create_string_buffer(size.value)
-        rc = iphlpapi.GetExtendedTcpTable(buf, ctypes.byref(size), False, 2,
-                                          _TCP_TABLE_OWNER_PID_ALL, 0)
-        if rc != 0:
-            return 0
-        count = ctypes.cast(buf, ctypes.POINTER(ctypes.c_ulong)).contents.value
-        row_size = ctypes.sizeof(_MIB_TCPROW_OWNER_PID)
-        base = ctypes.addressof(buf) + ctypes.sizeof(ctypes.c_ulong)
-        rows = (_MIB_TCPROW_OWNER_PID * count).from_address(base)
-        for r in rows:
-            lp = ((r.dwLocalPort & 0xFF) << 8) | ((r.dwLocalPort >> 8) & 0xFF)
-            rp = ((r.dwRemotePort & 0xFF) << 8) | ((r.dwRemotePort >> 8) & 0xFF)
-            if lp == local_port and rp == remote_port:
-                return int(r.dwOwningPid)
+        for family in (2, 23):
+            pid = _tcp_owner_pid_family(iphlpapi, family, local_port, remote_port)
+            if pid:
+                return pid
         return 0
     except Exception:
         return 0
+
+
+def _tcp_owner_pid_family(iphlpapi, family: int, local_port: int, remote_port: int) -> int:
+    size = ctypes.c_ulong(0)
+    iphlpapi.GetExtendedTcpTable(None, ctypes.byref(size), False, family,
+                                 _TCP_TABLE_OWNER_PID_ALL, 0)
+    if size.value <= 0:
+        return 0
+    buf = ctypes.create_string_buffer(size.value)
+    rc = iphlpapi.GetExtendedTcpTable(buf, ctypes.byref(size), False, family,
+                                      _TCP_TABLE_OWNER_PID_ALL, 0)
+    if rc != 0:
+        return 0
+    count = ctypes.cast(buf, ctypes.POINTER(ctypes.c_ulong)).contents.value
+    base = ctypes.addressof(buf) + ctypes.sizeof(ctypes.c_ulong)
+    if family == 2:
+        rows = (_MIB_TCPROW_OWNER_PID * count).from_address(base)
+        for r in rows:
+            if _port_host(r.dwLocalPort) == local_port and _port_host(r.dwRemotePort) == remote_port:
+                return int(r.dwOwningPid)
+        return 0
+    rows6 = (_MIB_TCP6ROW_OWNER_PID * count).from_address(base)
+    for r in rows6:
+        if _port_host(r.dwLocalPort) == local_port and _port_host(r.dwRemotePort) == remote_port:
+            return int(r.dwOwningPid)
+    return 0
+
+
+def _port_host(n: int) -> int:
+    """TCP 表里的端口是网络字节序（大端），拆出来还原成主机序。"""
+    return ((n & 0xFF) << 8) | ((n >> 8) & 0xFF)
 
 
 def _sid_of_pid(pid: int) -> str:

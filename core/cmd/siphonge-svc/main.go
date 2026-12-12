@@ -283,6 +283,12 @@ func (h *handler) start() error {
 	if err := ensureCandidateDir(); err != nil {
 		log.Printf("候选配置目录准备失败: %v", err)
 	}
+	// 事务快照目录会被 store.ensure() 里的 `icacls <state>\* /reset /T` 打回继承权限，
+	// 所以在启动流程末尾再收紧一次：否则"开机 → 第一次事务"之间，上一次失败事务
+	// 留下的快照对本机 Users 可读。
+	if err := ensureTxSnapshotDir(); err != nil {
+		log.Printf("事务快照目录 ACL 收紧失败（配置事务将拒绝执行）: %v", err)
+	}
 
 	// 0.05 上次的 TUN 事务没走完，必须在内核启动之前收尾：
 	//      内核会按 tun.state 自动恢复 TUN，直接放它起来等于把用户塞回一张可能已坏掉的网络。

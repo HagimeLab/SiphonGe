@@ -158,12 +158,20 @@ func (s *stateStore) ensureConfigDirs() error {
 }
 
 // runningElevated 判断当前进程是否具备管理员（或 SYSTEM）权限。
+//
+// 注意：不能只看 TokenElevation。UAC 的"提标志"只对交互式管理员账户有意义，
+// LocalSystem 的令牌常年报 TokenElevation=0，导致服务里所有"提权才收紧 ACL"的
+// 逻辑被静默跳过（本机 ipcacl1 实测踩到：服务是 SYSTEM，快照目录却仍是
+// BUILTIN\Users 继承权限）。这里补上"令牌用户就是 SYSTEM"的判定。
 func runningElevated() bool {
 	var tok windows.Token
 	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY, &tok); err != nil {
 		return false
 	}
 	defer tok.Close()
+	if tokenUserSID(tok) == "S-1-5-18" {
+		return true
+	}
 	var elevated uint32
 	var n uint32
 	if err := windows.GetTokenInformation(tok, windows.TokenElevation,
