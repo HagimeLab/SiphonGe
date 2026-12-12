@@ -130,6 +130,54 @@ def tun_report() -> dict | None:
         return None
 
 
+def apply_config(path: str, timeout: float = 200.0) -> dict | None:
+    """发起一次配置事务：校验 → 备份 → 应用 → 热重载 → 真实出网验证 → 失败回滚。
+
+    走 `-apply-config`，和 GUI 用的是同一套服务端事务，不存在"界面自己改文件"的旁路。
+    """
+    exe = svc_exe()
+    if not exe.exists():
+        raise RuntimeError(f"缺少服务二进制：{exe}")
+    proc = subprocess.run(
+        [str(exe), "-apply-config", str(path)],
+        capture_output=True, timeout=timeout, creationflags=CREATE_NO_WINDOW,
+    )
+    text = (proc.stdout or b"").decode("utf-8", errors="replace").strip()
+    try:
+        return json.loads(text)
+    except ValueError:
+        err = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+        return {"result": "failed", "error": (err or text)[:400]}
+
+
+def config_last() -> dict | None:
+    rc, text = _run("config-last", 12)
+    if rc != 0:
+        return None
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None
+
+
+def config_backups() -> list | None:
+    rc, text = _run("config-backups", 12)
+    if rc != 0:
+        return None
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None
+
+
+def config_rollback(timeout: float = 200.0) -> dict | None:
+    rc, text = _run("config-rollback", timeout)
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None if rc == 0 else {"result": "failed", "error": text[:400]}
+
+
 def service_stop() -> None:
     _post("stop", 10)
 

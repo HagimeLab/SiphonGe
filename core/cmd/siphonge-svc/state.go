@@ -58,6 +58,18 @@ func (s *stateStore) tunTxPath() string { return filepath.Join(s.dir, "tun.trans
 // tunLastPath 保存最近一次 TUN 事务报告，给 GUI/诊断用（不参与恢复判断）。
 func (s *stateStore) tunLastPath() string { return filepath.Join(s.dir, "tun.last.json") }
 
+// ---- 配置事务相关路径 ----
+//
+// 配置与状态分开存放：state\ 是运行期还原点，config\ 是用户可理解的配置与备份。
+func (s *stateStore) dataDir() string { return filepath.Dir(s.dir) }
+
+func (s *stateStore) configDir() string      { return filepath.Join(s.dataDir(), "config") }
+func (s *stateStore) configBackups() string  { return filepath.Join(s.configDir(), "backups") }
+func (s *stateStore) configLastGood() string { return filepath.Join(s.configDir(), "last-good.yaml") }
+func (s *stateStore) configMetaPath() string { return filepath.Join(s.configDir(), "active.json") }
+func (s *stateStore) configTxPath() string   { return filepath.Join(s.dir, "config.transaction") }
+func (s *stateStore) configLastPath() string { return filepath.Join(s.dir, "config.last.json") }
+
 // ensure 建目录并收紧 ACL。
 //
 // SYSTEM 与 Administrators 全权，Users 只读：普通用户（GUI）能看状态，

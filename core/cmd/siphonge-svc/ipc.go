@@ -61,6 +61,10 @@ func newIPCServer(h *handler, sockPath string) (*ipcServer, error) {
 	mux.HandleFunc("POST /core/tun", s.coreTUN)
 	mux.HandleFunc("POST /core/tun/safe", s.coreTunSafe)
 	mux.HandleFunc("GET /tun/transaction", s.tunTransaction)
+	mux.HandleFunc("POST /config/transaction", s.configTransaction)
+	mux.HandleFunc("GET /config/transaction", s.configTransactionGet)
+	mux.HandleFunc("POST /config/rollback", s.configRollback)
+	mux.HandleFunc("GET /config/backups", s.configBackups)
 	mux.HandleFunc("POST /service/stop", s.serviceStop)
 	mux.HandleFunc("GET /configs", s.configs)
 	s.srv = &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
@@ -183,6 +187,63 @@ func (s *ipcServer) tunTransaction(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, nil)
 }
 
+// configTransaction 是配置事务入口。
+//
+//	{"path":"D:\\...\\new.yaml","verify_seconds":15,"dry_run":false}
+//
+// 只接受"文件路径"而不是配置正文：路径好审计、好回滚，也避免把整份订阅
+// 塞进一次 IPC 请求里（几 MB 的 YAML 出错时连日志都难读）。
+func (s *ipcServer) configTransaction(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Path          string `json:"path"`
+		VerifySeconds int    `json:"verify_seconds"`
+		DryRun        bool   `json:"dry_run"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Path == "" {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf(`请求体应为 {"path":"<yaml>"}`))
+		return
+	}
+	if !cfgTxMu.TryLock() {
+		writeErr(w, http.StatusConflict, fmt.Errorf("已有配置事务在执行"))
+		return
+	}
+	defer cfgTxMu.Unlock()
+
+	rep, err := s.h.runConfigTransaction(body.Path, time.Duration(body.VerifySeconds)*time.Second, body.DryRun)
+	code := http.StatusOK
+	if err != nil {
+		code = http.StatusBadGateway
+	}
+	writeJSON(w, code, rep)
+}
+
+func (s *ipcServer) configTransactionGet(w http.ResponseWriter, r *http.Request) {
+	if rep := store.lastCfgTx(); rep != nil {
+		writeJSON(w, http.StatusOK, rep)
+		return
+	}
+	writeJSON(w, http.StatusOK, nil)
+}
+
+// configRollback 主动回退到 last-good（上一份提交成功的配置）。
+func (s *ipcServer) configRollback(w http.ResponseWriter, r *http.Request) {
+	if !cfgTxMu.TryLock() {
+		writeErr(w, http.StatusConflict, fmt.Errorf("已有配置事务在执行"))
+		return
+	}
+	defer cfgTxMu.Unlock()
+	rep, err := s.h.rollbackToLastGood()
+	code := http.StatusOK
+	if err != nil {
+		code = http.StatusBadGateway
+	}
+	writeJSON(w, code, rep)
+}
+
+func (s *ipcServer) configBackups(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, listConfigBackups(20))
+}
+
 // serviceStop 让服务自己停下来（GUI 的"退出"按钮）。//
 // 先回 202 再动手：如果在响应写出之前就 shutdown，GUI 拿到的是"连接被重置"而不是"好的，正在退出"。
 // 延迟 200ms 是给响应留出落地时间；真正的收尾（还原代理、杀内核、被 SCM 接走）都在退出的那条路上。
@@ -213,6 +274,46 @@ func (s *ipcServer) configs(w http.ResponseWriter, r *http.Request) {
 }
 
 // ---- 客户端（-ctl）----
+
+// ctlApplyConfig 供 GUI/命令行发起配置事务：siphonge-svc -apply-config <yaml>。
+//
+// 超时给到 3 分钟：重载要拉订阅、建出站、等节点探测，15s 会先于事务结束就断开。
+func ctlApplyConfig(path, sockPath string) error {
+	if _, err := os.Stat(path); err != nil {
+		return fmt.Errorf("配置文件不可读: %w", err)
+	}
+	cli := &http.Client{
+		Timeout: 3 * time.Minute,
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "unix", sockPath)
+			},
+		},
+	}
+	body, _ := json.Marshal(map[string]any{"path": path})
+	req, err := http.NewRequest(http.MethodPost, "http://pv/config/transaction", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := cli.Do(req)
+	if err != nil {
+		return fmt.Errorf("cannot reach service at %s: %w", sockPath, err)
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	var pretty bytes.Buffer
+	if err := json.Indent(&pretty, data, "", "  "); err == nil {
+		fmt.Println(pretty.String())
+	} else {
+		fmt.Println(string(data))
+	}
+	if resp.StatusCode >= 300 {
+		return fmt.Errorf("配置事务失败（%d）", resp.StatusCode)
+	}
+	return nil
+}
 
 // ctlCommand 供命令行/GUI 联调用：siphonge-svc -ctl status。
 func ctlCommand(cmd, sockPath string) error {
@@ -249,12 +350,18 @@ func ctlCommand(cmd, sockPath string) error {
 		method, path, body = http.MethodPost, "/core/tun/safe", `{"enable":true,"confirm_seconds":10,"dry_run":true}`
 	case "tun-report":
 		path = "/tun/transaction"
+	case "config-last":
+		path = "/config/transaction"
+	case "config-backups":
+		path = "/config/backups"
+	case "config-rollback":
+		method, path = http.MethodPost, "/config/rollback"
 	case "stop":
 		method, path = http.MethodPost, "/service/stop"
 	case "configs":
 		path = "/configs"
 	default:
-		return fmt.Errorf("unknown command %q (want: status|proxy-on|proxy-off|restart|tun-on|tun-off|tun-smoke|tun-smoke-dry|tun-report|stop|configs)", cmd)
+		return fmt.Errorf("unknown command %q (want: status|proxy-on|proxy-off|restart|tun-on|tun-off|tun-smoke|tun-smoke-dry|tun-report|config-last|config-backups|config-rollback|stop|configs)", cmd)
 	}
 
 	req, err := http.NewRequest(method, "http://pv"+path, bytes.NewReader([]byte(body)))

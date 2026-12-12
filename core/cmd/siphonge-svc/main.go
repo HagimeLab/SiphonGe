@@ -66,7 +66,8 @@ func main() {
 	flag.BoolVar(&opt.tun, "tun", false, "内核启动时直接接管 TUN（默认关；GUI 可用 PATCH /configs 随时开）")
 	flag.StringVar(&opt.tunState, "tun-state", "", "TUN 开关状态文件（默认同目录 siphonge-tun.state）")
 	flag.StringVar(&opt.ipcPath, "ipc", "", "GUI↔服务 的本地套接字（默认 %ProgramData%\\SiphonGe\\control.sock，传 none 关闭）")
-	flag.StringVar(&opt.ctl, "ctl", "", "客户端模式：status/proxy-on/proxy-off/restart/tun-on/tun-off/stop/configs")
+	flag.StringVar(&opt.ctl, "ctl", "", "客户端模式：status/proxy-on/proxy-off/restart/tun-on/tun-off/tun-smoke/tun-smoke-dry/tun-report/config-last/config-backups/config-rollback/stop/configs")
+	applyCfg := flag.String("apply-config", "", "客户端模式：对指定 YAML 发起配置事务（校验→备份→应用→验证→失败回滚）")
 	flag.Parse()
 
 	exe, _ := os.Executable()
@@ -97,6 +98,17 @@ func main() {
 		}
 		utf8Console() // conhost 默认 936，中文日志会变乱码
 		if err := ctlCommand(opt.ctl, opt.ipcPath); err != nil {
+			log.Fatalf("%v", err)
+		}
+		return
+	}
+
+	if *applyCfg != "" {
+		if opt.ipcPath == "" {
+			log.Fatal("-apply-config requires an IPC socket")
+		}
+		utf8Console()
+		if err := ctlApplyConfig(*applyCfg, opt.ipcPath); err != nil {
 			log.Fatalf("%v", err)
 		}
 		return
@@ -241,6 +253,9 @@ func (h *handler) start() error {
 	// 0.05 上次的 TUN 事务没走完，必须在内核启动之前收尾：
 	//      内核会按 tun.state 自动恢复 TUN，直接放它起来等于把用户塞回一张可能已坏掉的网络。
 	recoverTunTransaction()
+
+	// 0.06 配置事务同理：已替换但未验证的配置不能拿来启动内核。
+	recoverConfigTransaction()
 
 	// 0.1 先起 IPC 再起内核：GUI 不用等内核就绪就能连上，启动期也能看到进度和错误。
 	//    反过来说，内核起不来时服务会 return err，但 IPC 已经在了——GUI 至少能报"内核不可达"。

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"time"
 )
 
@@ -117,6 +118,65 @@ func (c *coreAPI) setTUN(on bool) error {
 	}
 	if code != http.StatusNoContent {
 		return fmt.Errorf("内核拒绝切换 TUN（%d）: %s", code, bytes.TrimSpace(data))
+	}
+	return nil
+}
+
+// reloadConfig 让内核按指定文件热重载配置。
+//
+// 走 long 客户端：重载要重新建出站、拉订阅、起 provider，几秒到几十秒都可能。
+// 内核侧 reload 失败会保留原配置（PUT /configs 的实现保证），所以调用方
+// 只需要按"新配置没生效"处理，不必担心内核已半途切换。
+func (c *coreAPI) reloadConfig(path string) error {
+	code, data, err := c.doT(c.long, http.MethodPut, "/configs", map[string]string{"path": path})
+	if err != nil {
+		return err
+	}
+	if code != http.StatusNoContent {
+		return fmt.Errorf("内核拒绝重载（%d）: %s", code, bytes.TrimSpace(data))
+	}
+	return nil
+}
+
+// proxySelections 取各策略组当前选中的节点名。
+//
+// 热重载会把 URLTest/Selector 的选择重置回默认成员；如果只是把配置文件换回去
+// 而不恢复选择，用户会遇到"配置回滚了，但代理指向一个挂掉的节点"。
+// 因此事务在动手前记录这份选择，回滚后按名字放回去。
+func (c *coreAPI) proxySelections() (map[string]string, error) {
+	code, data, err := c.do(http.MethodGet, "/proxies", nil)
+	if err != nil {
+		return nil, err
+	}
+	if code != http.StatusOK {
+		return nil, fmt.Errorf("/proxies 返回 %d", code)
+	}
+	var body struct {
+		Proxies map[string]struct {
+			Type string   `json:"type"`
+			Now  string   `json:"now"`
+			All  []string `json:"all"`
+		} `json:"proxies"`
+	}
+	if err := json.Unmarshal(data, &body); err != nil {
+		return nil, err
+	}
+	out := map[string]string{}
+	for name, p := range body.Proxies {
+		if p.Now != "" && len(p.All) > 0 {
+			out[name] = p.Now
+		}
+	}
+	return out, nil
+}
+
+func (c *coreAPI) selectProxy(group, name string) error {
+	code, data, err := c.do(http.MethodPut, "/proxies/"+url.PathEscape(group), map[string]string{"name": name})
+	if err != nil {
+		return err
+	}
+	if code != http.StatusNoContent && code != http.StatusOK {
+		return fmt.Errorf("切换 %s -> %s 失败（%d）: %s", group, name, code, bytes.TrimSpace(data))
 	}
 	return nil
 }
