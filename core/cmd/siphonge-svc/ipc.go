@@ -55,6 +55,7 @@ func newIPCServer(h *handler, sockPath string) (*ipcServer, error) {
 	s := &ipcServer{h: h, ln: ln}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /status", s.status)
+	mux.HandleFunc("POST /health/egress", s.healthEgress)
 	mux.HandleFunc("POST /sysproxy/enable", s.proxyEnable)
 	mux.HandleFunc("POST /sysproxy/disable", s.proxyDisable)
 	mux.HandleFunc("POST /core/restart", s.coreRestart)
@@ -106,6 +107,30 @@ func writeErr(w http.ResponseWriter, code int, err error) {
 
 func (s *ipcServer) status(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.h.status())
+}
+
+// healthEgress 是"用户主动检测出口"的唯一入口：同步跑一次真实探测并返回缓存结果。
+//
+// 与后台 ticker 共用 egressMonitor.check()：同一时刻只有一个探测，重复请求拿到的是
+// checking=true 的当前状态（202），不会堆叠请求把节点压垮。
+func (s *ipcServer) healthEgress(w http.ResponseWriter, r *http.Request) {
+	h := s.h
+	h.mu.Lock()
+	m := h.egress
+	h.mu.Unlock()
+	if m == nil {
+		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("出口探针未启动"))
+		return
+	}
+	rep, already := m.check()
+	code := http.StatusOK
+	if already {
+		code = http.StatusAccepted
+	} else if rep.Result == "failed" {
+		// 探测失败仍是"正常的检测结果"，不是服务错误；用 200 让 GUI 拿到完整报告。
+		code = http.StatusOK
+	}
+	writeJSON(w, code, rep)
 }
 
 func (s *ipcServer) proxyEnable(w http.ResponseWriter, r *http.Request) {
@@ -352,6 +377,8 @@ func ctlCommand(cmd, sockPath string) error {
 	method, path, body := http.MethodGet, "/status", ""
 	switch strings.ToLower(cmd) {
 	case "status":
+	case "egress-check":
+		method, path = http.MethodPost, "/health/egress"
 	case "proxy-on":
 		method, path = http.MethodPost, "/sysproxy/enable"
 	case "proxy-off":
@@ -381,7 +408,7 @@ func ctlCommand(cmd, sockPath string) error {
 	case "configs":
 		path = "/configs"
 	default:
-		return fmt.Errorf("unknown command %q (want: status|proxy-on|proxy-off|restart|tun-on|tun-off|tun-smoke|tun-smoke-dry|tun-report|config-last|config-backups|config-diagnostics|config-rollback|stop|configs)", cmd)
+		return fmt.Errorf("unknown command %q (want: status|egress-check|proxy-on|proxy-off|restart|tun-on|tun-off|tun-smoke|tun-smoke-dry|tun-report|config-last|config-backups|config-diagnostics|config-rollback|stop|configs)", cmd)
 	}
 
 	req, err := http.NewRequest(method, "http://pv"+path, bytes.NewReader([]byte(body)))

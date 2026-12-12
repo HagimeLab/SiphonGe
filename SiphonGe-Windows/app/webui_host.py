@@ -909,12 +909,25 @@ class Handler(BaseHTTPRequestHandler):
                         "mixedPort": core.get("mixed_port"),
                         "tun": bool(core.get("tun")),
                     },
+                    # 原样透出服务的八态与出口缓存：UI 不得把 proxy_path_ready 当"网络正常"
+                    "readiness": st.get("readiness") or {},
+                    "egress": st.get("egress") or {},
                 })
             pid = core_pid()
             return self._json(200, {
                 "running": pid > 0, "pid": pid, "apiAlive": api_alive(0.6),
                 "service": {"reachable": False, "installed": service_installed()},
+                "readiness": {}, "egress": {},
             })
+
+        if path == "/host/egress" and method == "POST":
+            if not svc.reachable():
+                return self._json(409, {"message": "服务未运行，无法做真实出口探测"})
+            rep = svc.egress_check()
+            if rep is None:
+                return self._json(502, {"message": "出口探测没有返回可解析结果"})
+            svc.invalidate()  # 下一次 /host/status 立刻反映这次检测
+            return self._json(200, rep)
 
         if path == "/host/service" and method == "GET":
             return self._json(200, service_state())

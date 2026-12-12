@@ -221,6 +221,10 @@ type handler struct {
 	// 这种启动不能当正常启动处理：不设置系统代理，并通过 /status 暴露给 GUI。
 	recoverBlocked bool
 	recoverReason  string
+
+	// egress 负责"代理路径就绪"之后的真实出口探测：后台 60s 一次，GUI 可主动触发。
+	// 它只记录结果，任何失败都不改变代理/TUN——这是与"自愈"分开的只读探针。
+	egress *egressMonitor
 }
 
 func (h *handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<- svc.Status) (bool, uint32) {
@@ -279,6 +283,13 @@ func (h *handler) start() error {
 	// 0.1 先起 IPC 再起内核：GUI 不用等内核就绪就能连上，启动期也能看到进度和错误。
 	//    反过来说，内核起不来时服务会 return err，但 IPC 已经在了——GUI 至少能报"内核不可达"。
 	h.startIPCLocked()
+
+	// 0.2 出口探针：只读、60s 一次、失败不改任何状态。放在内核启动之前起，
+	//     让 GUI 在启动早期也能看到"未验证"，而不是一个空字段。
+	if h.egress == nil {
+		h.egress = newEgressMonitor(h.mixedPortForProbe)
+		go h.egress.run(h.proxyPathReady)
+	}
 
 	// 1. 处理上次崩溃/关机留下的残留：如果系统代理还指着我们，先还原。
 	//    开机早期（尤其 delayed-auto）可能还没有活动控制台会话，Snapshot 会失败——
@@ -533,12 +544,17 @@ func (h *handler) shutdown() {
 	h.stopped = true
 	cmd := h.cmd
 	ipc := h.ipc
+	egress := h.egress
 	h.ipc = nil
 	h.mu.Unlock()
 
 	// 先关 IPC：GUI 立刻就知道服务在收尾，不会继续发请求
 	if ipc != nil {
 		ipc.Close()
+	}
+	// 停掉出口探针：服务正在退出，再发请求只会让日志出现"退出后还在探测"的噪音。
+	if egress != nil {
+		egress.stop()
 	}
 
 	// 先还原代理：最要紧的一步。关机阶段用户配置单元可能已在拆除，

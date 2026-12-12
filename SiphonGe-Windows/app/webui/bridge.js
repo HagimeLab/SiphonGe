@@ -47,7 +47,11 @@
     tickBusy: false,
     tickTimer: null,
     totalConns: 0,
-    proc: null
+    proc: null,
+    // 服务的 readiness 八态与出口缓存：proxy_path_ready 不等于"网络正常"
+    readiness: {},
+    egress: {},
+    egressBusy: false
   };
 
   // 首帧不要闪一下演示数据：先落到"正在连接内核"，真实数据回来再填
@@ -427,13 +431,21 @@
     }
     var age = UI.lastOkAt ? Math.round((Date.now() - UI.lastOkAt) / 1000) : -1;
     var stale = age < 0 || age > Math.max(8, Math.ceil(currentInterval() / 1000) * 3);
-    badge.textContent = stale ? ('内核在线 · 数据滞后 ' + age + 's') : ('内核在线 · ' + UI.rtt + 'ms');
+    var egl = egressLabel();
+    var egressSuffix = '';
+    var egressBad = false;
+    if (UI.readiness && UI.readiness.proxy_path_ready) {
+      if ((UI.egress || {}).result === 'failed') { egressSuffix = ' · 出口未通'; egressBad = true; }
+      else if ((UI.egress || {}).result !== 'ok') { egressSuffix = ' · 出口未验证'; }
+    }
+    badge.textContent = (stale ? ('内核在线 · 数据滞后 ' + age + 's') : ('内核在线 · ' + UI.rtt + 'ms')) + egressSuffix;
     badge.className = 'hidden lg:inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-mono border ' +
-      (stale
+      (stale || egressBad
         ? 'bg-amber-400/10 text-amber-300 border-amber-400/25'
         : 'bg-white/[0.04] text-zinc-400 border-white/[0.07]');
     badge.title = '最近一次成功同步：' + (UI.lastOkAt ? new Date(UI.lastOkAt).toTimeString().slice(0, 8) : '—') +
-      ' · 轮询间隔 ' + currentInterval() + 'ms · 失败次数 ' + UI.fails;
+      ' · 轮询间隔 ' + currentInterval() + 'ms · 失败次数 ' + UI.fails +
+      '\n出口：' + egl.text + (UI.egress && UI.egress.error ? '（' + UI.egress.error + '）' : '');
   }
 
   // 策略组/节点名/延迟就地刷新，避免每 15 秒整页重建把图表、滚动、悬停全打掉
@@ -491,6 +503,7 @@
     _syncChrome();
     ensurePowerButton();
     paintSyncChip();
+    paintEgressChip();
     var ver = document.querySelector('#coreVersionBadge span:last-child');
     if (ver) ver.textContent = state.svc.version;
     var lbl = document.getElementById('sgPowerLabel');
@@ -1033,7 +1046,65 @@
       } else {
         state.svc.pid = 0;
       }
+      if (s.readiness) UI.readiness = s.readiness;
+      if (s.egress) UI.egress = s.egress;
+      paintEgressChip();
+      paintSyncChip();
     }).catch(function () {});
+  }
+
+  // 出口状态严格按"验证结果"显示：没有探测过就写"未验证"，
+  // 绝不把 proxy_path_ready 说成网络正常。
+  function egressLabel() {
+    var r = UI.readiness || {};
+    var e = UI.egress || {};
+    if (UI.egressBusy || e.checking) return { text: '出口检测中…', dot: 'bg-amber-400', tone: 'text-amber-300' };
+    if (r.proxy_path_ready === false || r.state === 'degraded' || r.state === 'stopped' || r.state === 'blocked') {
+      return { text: '出口未验证', dot: 'bg-zinc-600', tone: 'text-zinc-400' };
+    }
+    if (e.result === 'ok' && Number(e.age_seconds) >= 0 && Number(e.age_seconds) <= 180) {
+      return { text: '出口已验证 · ' + (e.latency_ms || 0) + 'ms', dot: 'bg-emerald-400', tone: 'text-emerald-300' };
+    }
+    if (e.result === 'failed') return { text: '出口未通', dot: 'bg-rose-500', tone: 'text-rose-300' };
+    return { text: '出口未验证', dot: 'bg-zinc-600', tone: 'text-zinc-400' };
+  }
+
+  function paintEgressChip() {
+    var lab = document.getElementById('dashEgressValue');
+    var dot = document.getElementById('dashEgressDot');
+    if (!lab && !dot) return;
+    var l = egressLabel();
+    if (lab) {
+      lab.textContent = l.text;
+      lab.className = 'text-xs font-medium ' + l.tone;
+    }
+    if (dot) dot.className = 'w-1.5 h-1.5 rounded-full shrink-0 ' + l.dot;
+    var btn = document.getElementById('dashEgressCard');
+    if (btn) {
+      var e = UI.egress || {};
+      btn.title = '真实出口探测：' + (e.target || 'https://www.gstatic.com/generate_204') +
+        '\n最近检测：' + (e.last_check_at || '从未') +
+        '\n结果：' + (e.result || 'unknown') + (e.error ? '（' + e.error + '）' : '') +
+        '\n点击立即检测，失败不会关闭代理或 TUN';
+    }
+  }
+
+  function egressCheck() {
+    if (UI.egressBusy) return Promise.resolve(null);
+    UI.egressBusy = true;
+    paintEgressChip();
+    return host('/egress', 'POST').then(function (rep) {
+      UI.egressBusy = false;
+      if (rep) UI.egress = rep;
+      var l = egressLabel();
+      showToast('出口检测：' + l.text);
+      return loadHostStatus().then(function () { return rep; });
+    }).catch(function (e) {
+      UI.egressBusy = false;
+      paintEgressChip();
+      fail(e);
+      return null;
+    });
   }
 
   // 系统代理状态来自宿主读的真实注册表，不猜
@@ -1510,6 +1581,8 @@
     start: start,
     req: req,
     tick: function () { paintKpis(); },
+    egressCheck: egressCheck,
+    egressLabel: egressLabel,
     // 现场诊断：控制台执行 SG.debug() 就能看到同步链路是否健康
     debug: function () {
       return {
@@ -1529,7 +1602,9 @@
         procMB: UI.proc && UI.proc.core ? UI.proc.core.ws : null,
         heapInuseMB: state.memory.inuseMB,
         groups: state.groups.length,
-        nodes: state.nodes.length
+        nodes: state.nodes.length,
+        readiness: UI.readiness && UI.readiness.state,
+        egress: UI.egress && UI.egress.result
       };
     }
   };

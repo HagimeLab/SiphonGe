@@ -806,6 +806,12 @@
                 <span class="text-xs font-medium">WinTun</span>
                 <div class="toggle-track ${state.tunEnabled ? 'active' : ''}" style="transform: scale(0.85);"><div class="toggle-thumb"></div></div>
               </button>
+
+              <button id="dashEgressCard" class="flex items-center gap-2.5 px-3.5 py-2 rounded-2xl border bg-[#111111] border-white/[0.08] hover:border-white/20 transition" title="真实出口探测（未检测时显示“未验证”，不代表网络正常）">
+                <span id="dashEgressDot" class="w-1.5 h-1.5 rounded-full shrink-0 bg-zinc-600"></span>
+                <span id="dashEgressValue" class="text-xs font-medium text-zinc-400">出口未验证</span>
+                <i data-lucide="radar" class="w-3.5 h-3.5 text-zinc-500"></i>
+              </button>
             </div>
 
             ${renderModeSwitcherHtml()}
@@ -969,6 +975,18 @@
         syncChrome();
         showToast(state.tunEnabled ? 'POST /core/tun → pv-tun 已启用' : 'POST /core/tun → pv-tun 已关闭', state.tunEnabled ? 'success' : 'warn');
         renderCurrentView();
+      });
+      // 出口检测走服务端真实探测（5s 超时）；失败不会关闭代理/TUN
+      document.getElementById('dashEgressCard').addEventListener('click', () => {
+        if (window.SG && window.SG.egressCheck) {
+          window.SG.egressCheck().then(() => {
+            if (window.SG.egressLabel) {
+              const l = window.SG.egressLabel();
+              const el = document.getElementById('dashEgressValue');
+              if (el) el.textContent = l.text;
+            }
+          });
+        }
       });
       document.getElementById('toggleMaskIpBtn').addEventListener('click', () => {
         state.ipMasked = !state.ipMasked;

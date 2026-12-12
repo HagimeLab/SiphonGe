@@ -56,17 +56,22 @@ type ipcStatus struct {
 		StateSchema int    `json:"state_schema_version"`
 		IPCProtocol int    `json:"ipc_protocol_version"`
 	} `json:"versions"`
-	// Readiness 明确区分三件事：服务起来了 / 内核起来了 / 网络出口真的可用。
+	// Readiness 明确区分"服务起来了 / 内核起来了 / 代理路径指向我们 / 出口真的验证过"。
 	// SCM 显示 RUNNING 只说明第一件，把这个当"代理正常"是上一版本最误导用户的地方。
 	Readiness struct {
-		ServiceUp   bool     `json:"service_up"`
-		CoreReady   bool     `json:"core_ready"`
-		ProxyOurs   bool     `json:"proxy_ours"`
-		TunOn       bool     `json:"tun_on"`
-		EgressReady bool     `json:"egress_ready"`
-		Level       string   `json:"level"` // ready / degraded / blocked / stopped
-		Reasons     []string `json:"reasons,omitempty"`
+		ServiceUp       bool     `json:"service_up"`
+		CoreReady       bool     `json:"core_ready"`
+		ProxyOurs       bool     `json:"proxy_ours"`
+		TunOn           bool     `json:"tun_on"`
+		ProxyPathReady  bool     `json:"proxy_path_ready"`
+		EgressVerified  bool     `json:"egress_verified"`
+		EgressReady     bool     `json:"egress_ready"` // 兼容旧 GUI：等同 proxy_path_ready，不再代表真实出网
+		Level           string   `json:"level"`        // ready / degraded / blocked / stopped（兼容字段）
+		State           string   `json:"state"`        // 八态，见 readinessState()
+		Reasons         []string `json:"reasons,omitempty"`
 	} `json:"readiness"`
+	// Egress 是"最近一次真实出口探测"的缓存。GET /status 只读它，绝不现场探测。
+	Egress egressReport `json:"egress"`
 }
 
 func (h *handler) status() ipcStatus {
@@ -138,19 +143,112 @@ func (h *handler) status() ipcStatus {
 		reasons = append(reasons, "系统代理未指向本服务且 TUN 未开启")
 	}
 	st.Readiness.Reasons = reasons
-	st.Readiness.EgressReady = st.Readiness.CoreReady && !st.Recovery.Blocked &&
+	st.Readiness.ProxyPathReady = st.Readiness.CoreReady && !st.Recovery.Blocked &&
 		(st.Readiness.ProxyOurs || st.Readiness.TunOn)
+	// 兼容字段：老 GUI 只认 egress_ready。保留但**降级**为"代理路径就绪"，
+	// 它绝不代表真实出网——真实出网只看 egress_verified / egress.result。
+	st.Readiness.EgressReady = st.Readiness.ProxyPathReady
+	st.Egress = h.egressSnapshot()
+	st.Readiness.EgressVerified = st.Readiness.ProxyPathReady && st.Egress.Result == "ok" &&
+		st.Egress.AgeSeconds >= 0 && st.Egress.AgeSeconds <= int(egressStaleAfter.Seconds())
+	st.Readiness.State = readinessState(st)
 	switch {
 	case !st.Service.Running:
 		st.Readiness.Level = "stopped"
 	case st.Recovery.Blocked:
 		st.Readiness.Level = "blocked"
-	case st.Readiness.EgressReady:
+	case st.Readiness.ProxyPathReady:
 		st.Readiness.Level = "ready"
 	default:
 		st.Readiness.Level = "degraded"
 	}
+	if st.Readiness.ProxyPathReady && !st.Readiness.EgressVerified {
+		if st.Egress.Result == "unknown" {
+			reasons = append(reasons, "代理路径已就绪，但出口尚未验证（不是网络正常）")
+		} else if st.Egress.Result == "failed" {
+			reasons = append(reasons, "最近一次出口探测失败: "+st.Egress.Error)
+		}
+		st.Readiness.Reasons = reasons
+	}
 	return st
+}
+
+// readinessState 是界面可直接展示的八态。排序即优先级：越靠前越基础。
+//
+//	stopped          服务未运行
+//	blocked          配置恢复受阻，本服务不接管代理
+//	starting         服务在、内核未就绪
+//	degraded         内核在，但代理/TUN 都没指向我们
+//	proxy_path_ready 代理路径已就绪，出口未验证
+//	verifying        正在做一次真实出口探测
+//	egress_verified  最近一次真实探测成功且未过期
+//	egress_failed    最近一次真实探测失败（代理/TUN 保持不动）
+func readinessState(st ipcStatus) string {
+	switch {
+	case !st.Readiness.ServiceUp:
+		return "stopped"
+	case st.Recovery.Blocked:
+		return "blocked"
+	case !st.Readiness.CoreReady:
+		return "starting"
+	case !st.Readiness.ProxyPathReady:
+		return "degraded"
+	case st.Egress.Checking:
+		return "verifying"
+	case st.Readiness.EgressVerified:
+		return "egress_verified"
+	case st.Egress.Result == "failed":
+		return "egress_failed"
+	default:
+		return "proxy_path_ready"
+	}
+}
+
+func (h *handler) egressSnapshot() egressReport {
+	h.mu.Lock()
+	m := h.egress
+	h.mu.Unlock()
+	if m == nil {
+		return egressReport{Result: "unknown", AgeSeconds: -1, Target: egressProbeURL}
+	}
+	return m.snapshot()
+}
+
+// mixedPortForProbe 取内核**真实**端口；拿不到就返回 0（探测会记"未验证"，而不是瞎猜端口）。
+func (h *handler) mixedPortForProbe() int {
+	h.mu.Lock()
+	stopped := h.stopped
+	h.mu.Unlock()
+	if stopped {
+		return 0
+	}
+	if cfg, err := h.core().configs(); err == nil && cfg.MixedPort > 0 {
+		return cfg.MixedPort
+	}
+	return 0
+}
+
+// proxyPathReady 是后台探针的闸门：只有代理路径确实指向我们时才值得探测。
+// 探测本身不修改任何状态，这个判断也只读。
+func (h *handler) proxyPathReady() bool {
+	h.mu.Lock()
+	stopped, blocked := h.stopped, h.recoverBlocked
+	h.mu.Unlock()
+	if stopped || blocked {
+		return false
+	}
+	cfg, err := h.core().configs()
+	if err != nil || cfg.MixedPort <= 0 {
+		return false
+	}
+	if cfg.Tun.Enable {
+		return true
+	}
+	cur, err := sysproxy.Snapshot()
+	if err != nil {
+		return false
+	}
+	return sysproxy.IsOurs(cur, proxyAddrOf(cfg.MixedPort))
 }
 
 // CoreReachableOK 只是把 Core.Reachable 读成一个短名字，避免上面那行太长。

@@ -192,6 +192,21 @@ def diagnostics() -> dict | None:
         return None
 
 
+def egress_check(timeout: float = 12.0) -> dict | None:
+    """主动跑一次真实出口探测（服务端 5s 超时，客户端放宽到 12s）。
+
+    返回 egress 报告：result / latency_ms / last_check_at / error。
+    202 表示服务端已有探测在跑，返回的是 checking=true 的当前状态。
+    """
+    rc, text = _run("egress-check", timeout)
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None
+
+
 def service_stop() -> None:
     _post("stop", 10)
 
