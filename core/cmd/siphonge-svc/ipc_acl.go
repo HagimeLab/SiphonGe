@@ -251,11 +251,20 @@ var (
 	ipcHandler *handler
 )
 
-var errStaleSessionGen = errors.New("会话代次已过期，放弃写入")
+var (
+	errStaleSessionGen = errors.New("会话代次已过期，放弃写入")
+	errServiceStopped  = errors.New("Service 已进入停止流程，禁止恢复 IPC")
+)
+
+// ipcStopped 一旦置 1，任何路径都不允许再创建/注册 IPC 实例（P1-K）。
+var ipcStopped int32
+
+func serviceStopped() bool { return atomic.LoadInt32(&ipcStopped) == 1 }
 
 func bumpSessionGen() uint64 { return atomic.AddUint64(&sessionGen, 1) }
 
-// commitSessionACL 是唯一允许写 DACL 的函数：持锁 + 校验代次，过期任务不得写入。
+// commitSessionACL 只是"写一次 DACL"的内部原语（调用方持锁或单线程）：
+// 真正的会话切换必须走 commitSessionAuthorization，不允许直接用它绕过实例轮换。
 func commitSessionACL(gen uint64, sid string) error {
 	ipcACLMu.Lock()
 	defer ipcACLMu.Unlock()
@@ -265,21 +274,21 @@ func commitSessionACL(gen uint64, sid string) error {
 	return hardenIPCFn(ipcDirPath, ipcSockPath, sid)
 }
 
-// refreshIPCAcl 在会话变化时按新的交互用户重建 DACL。
+// refreshIPCAcl 在会话变化时按新的交互用户切换 IPC 授权。
 //
 // SESSIONCHANGE 到达时会话状态可能还没稳定（注销过程中 WTSQueryUserToken 仍能
 // 拿到旧用户），所以有界重试：最多 5 轮、每轮间隔 300ms，**连续两次读数一致**才算稳定。
 // 5 轮都不稳定 → 不使用"最后一次读到的值"，直接把 DACL 收紧到 SYSTEM/Admins。
 //
-// 失败关闭分三级（GPT P1-C）：
-//  1. 新 ACL 写入失败 → 立即尝试收紧为 SYSTEM/Admins（session_acl_closed），后台重试恢复；
-//  2. 收紧也失败 → 关闭 IPC 监听并删除套接字文件，不再让任何普通用户连（session_acl_closed）；
+// 失败关闭（GPT P1-C）：
+//  1. 新授权失败 → 收紧为 SYSTEM/Admins（只保留管理通道）；
+//  2. 收紧也失败 → 关闭监听 + 终止连接 + 删套接字；
 //  3. 恢复成功且回读通过 → session_acl_recovered。
 //
-// 并发（GPT P1-D）：所有写操作都走 commitSessionACL（同一把锁 + 代次校验），
-// 后台任务拿的是旧代次时写入前就会被丢弃，不会把 A 重新写回 B 的 ACL。
+// 会话 SID 变化时由事务负责"关闭旧实例（含连接）→ 按新 SID 重建"（P1-J），
+// 因此成功切换后旧会话的连接立刻不可用。
 func refreshIPCAcl() {
-	if ipcDirPath == "" || !runningElevated() {
+	if ipcDirPath == "" || !runningElevated() || serviceStopped() {
 		return
 	}
 	gen := bumpSessionGen()
@@ -291,23 +300,22 @@ func refreshIPCAcl() {
 	if stable && sid == lastIPCSID && ipcListenerAlive() {
 		return
 	}
-	if err := commitSessionACL(gen, sid); err == nil {
+	if err := commitSessionAuthorization(gen, sid); err == nil {
 		if !stable {
 			scheduleSessionRecheck(gen)
 		}
 		return
-	} else if errors.Is(err, errStaleSessionGen) {
+	} else if errors.Is(err, errStaleSessionGen) || errors.Is(err, errServiceStopped) {
 		return
 	} else {
-		log.Printf("session_acl_update_failed：新会话 DACL 写入失败: %v", err)
+		log.Printf("session_acl_update_failed：新会话授权失败: %v", err)
 	}
 
-	// 失败关闭第一步：先尝试收紧成"只读管理通道"
-	if err := commitSessionACL(gen, ""); errors.Is(err, errStaleSessionGen) {
+	// 失败关闭：收紧成"只读管理通道"（事务内已把旧监听关掉）
+	if err := commitSessionAuthorization(gen, ""); errors.Is(err, errStaleSessionGen) || errors.Is(err, errServiceStopped) {
 		return
 	} else if err != nil {
 		log.Printf("session_acl_update_failed：收紧为 SYSTEM/Administrators 也失败: %v", err)
-		// 失败关闭第二步：ACL 无法保证，就不能继续开放 IPC
 		closeIPCForUsers("DACL 收紧失败，暂停 IPC")
 	} else {
 		log.Printf("session_acl_closed：IPC 临时只允许 SYSTEM/Administrators")
@@ -354,6 +362,9 @@ func closeIPCForUsersLocked(reason string) {
 // 之后才 listen；任何一步失败它自己关监听、删套接字、把目录收回 SYSTEM/Admins。
 // 不存在"监听已开、ACL 还没写"的窗口。
 func reopenIPCIfClosedLocked(sid string) error {
+	if serviceStopped() {
+		return errServiceStopped // P1-K：Service 已停止，后台不得再创建监听
+	}
 	if ipcSrvRef != nil {
 		return nil
 	}
@@ -364,30 +375,60 @@ func reopenIPCIfClosedLocked(sid string) error {
 	if err != nil {
 		return err
 	}
+	if !ipcHandler.setIPCServer(s) {
+		// 注册被拒绝（Service 已停止）：把刚建好的实例立刻关掉，不留孤儿 Listener
+		_ = s.srv.Close()
+		_ = os.Remove(ipcSockPath)
+		return errServiceStopped
+	}
 	ipcSrvRef = s
-	ipcHandler.setIPCServer(s) // P1-H：让 shutdown 也能关到这个新实例
 	go s.Run()
 	return nil
 }
 
-// commitSessionAuthorization 是"会话授权 + 必要时重建监听"的唯一事务入口（P1-I）：
-// 同一把锁、同一代次；监听已在跑就只写一次 ACL，写不动就立即关闭监听；
-// 监听不在则按确认 sid 走"先授权后 listen"。
+// commitSessionAuthorization 是"会话授权 + 必要时轮换实例"的唯一事务入口（P1-I/P1-J）：
+// 同一把锁、同一代次。监听已在跑：
+//   - SID 未变 → 只写一次 ACL（幂等，不轮换连接）；
+//   - SID 变化 → 先关闭旧实例（含所有活跃连接），再按新 SID 重建；
+//   - ACL 写/回读失败 → 关闭监听，绝不让 ACL 状态不明的实例继续服务。
+//
+// 监听不在：由 newIPCServer 按已确认 SID 先授权、回读通过后才 listen。
+// Service 已进入停止流程时一律拒绝（P1-K）。
 func commitSessionAuthorization(gen uint64, sid string) error {
 	ipcACLMu.Lock()
 	defer ipcACLMu.Unlock()
+	if serviceStopped() {
+		return errServiceStopped
+	}
 	if atomic.LoadUint64(&sessionGen) != gen {
 		return errStaleSessionGen
 	}
-	if ipcSrvRef != nil {
-		if err := hardenIPCFn(ipcDirPath, ipcSockPath, sid); err != nil {
+	if ipcSrvRef != nil && sid != lastIPCSID {
+		// P1-J：撤权/变更时旧连接也必须失效，不能只改 ACL
+		closeIPCForUsersLocked("会话 SID 变更，轮换 IPC 实例")
+	}
+	if err := hardenIPCFn(ipcDirPath, ipcSockPath, sid); err != nil {
+		if ipcSrvRef != nil {
 			// ACL 状态无法确认：不能再让这个监听继续服务
 			closeIPCForUsersLocked(fmt.Sprintf("DACL 更新失败，关闭监听: %v", err))
-			return err
 		}
-		return nil
+		return err
 	}
-	return reopenIPCIfClosedLocked(sid)
+	if ipcSrvRef == nil {
+		return reopenIPCIfClosedLocked(sid)
+	}
+	return nil
+}
+
+// ipcShutdown 在 Service 停止时作废代次并串行关闭 IPC（P1-K）：
+// 先置 stopped（此后任何恢复/注册都被拒绝），再递增 generation 让在跑的旧任务失效，
+// 最后在 ipcACLMu 内关闭监听与所有连接。调用方不得持有 h.mu（锁顺序见 setIPCServer）。
+func ipcShutdown(reason string) {
+	atomic.StoreInt32(&ipcStopped, 1)
+	bumpSessionGen()
+	ipcACLMu.Lock()
+	defer ipcACLMu.Unlock()
+	closeIPCForUsersLocked(reason)
 }
 
 // stableSID 连续两次读数一致才认为稳定；rounds 轮都不一致返回 ("", false)。

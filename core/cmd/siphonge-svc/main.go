@@ -414,12 +414,21 @@ func (h *handler) startIPCLocked() {
 }
 
 // setIPCServer 同步 h.ipc（会话 ACL 关闭/重建时用）。
-// 注意锁顺序：调用方持有 ipcACLMu，这里再取 h.mu；反方向（h.mu → ipcACLMu）
-// 在代码里不存在，所以不会死锁。
-func (h *handler) setIPCServer(s *ipcServer) {
+// 返回 false 表示 Service 已停止、拒绝注册新实例（P1-K）。
+// 锁顺序：ipcACLMu → h.mu（调用方持 ipcACLMu）。反方向（h.mu → ipcACLMu）不存在，
+// shutdown 也是先释放 h.mu 再进 IPC 同步区，所以不会循环等待。
+func (h *handler) setIPCServer(s *ipcServer) bool {
 	h.mu.Lock()
+	defer h.mu.Unlock()
+	if s == nil {
+		h.ipc = nil
+		return true
+	}
+	if h.stopped {
+		return false
+	}
 	h.ipc = s
-	h.mu.Unlock()
+	return true
 }
 
 // core 返回访问内核控制面的客户端。
@@ -575,15 +584,13 @@ func (h *handler) shutdown() {
 	}
 	h.stopped = true
 	cmd := h.cmd
-	ipc := h.ipc
 	egress := h.egress
-	h.ipc = nil
 	h.mu.Unlock()
 
-	// 先关 IPC：GUI 立刻就知道服务在收尾，不会继续发请求
-	if ipc != nil {
-		ipc.Close()
-	}
+	// 先关 IPC：GUI 立刻就知道服务在收尾，不会继续发请求。
+	// P1-K：先置 ipcStopped + 递增 generation，让后台恢复任务立刻失效，再在
+	// ipcACLMu 内关闭监听与所有连接；这里不持 h.mu（锁顺序 ipcACLMu → h.mu）。
+	ipcShutdown("Service 停止，关闭 IPC")
 	// 停掉出口探针：服务正在退出，再发请求只会让日志出现"退出后还在探测"的噪音。
 	if egress != nil {
 		egress.stop()

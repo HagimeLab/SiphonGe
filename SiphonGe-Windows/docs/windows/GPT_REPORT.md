@@ -889,3 +889,67 @@ Host：test_host_peer.py 22/22
 ```
 
 **仍未验证**：真实注销 A→登录 B / 快速 A↔B 的 SCM 序列（人工演练）；IPv6 `::1`、开机未登录。
+
+---
+
+## 9.12.12 aclx7：P1-J 会话切换轮换实例 + P1-K 停止态不可恢复
+
+**构建**：`build_version=aclx7`，`bin\siphonge-svc.exe` 8,477,184 B，SHA256 `78B1544F451F434FBBB45899BAB8313629898EBA0578BAD83257F47A3E18E74E`。
+
+**改动**
+
+1. **P1-J（会话 SID 变更必须让旧实例与旧连接一起失效）**
+   - `commitSessionAuthorization(gen, sid)` 成为唯一授权事务：锁内先查 `serviceStopped()` 和代次；`ipcSrvRef != nil && sid != lastIPCSID` 时先 `closeIPCForUsersLocked()`（`srv.Close()` 关 listener + 终止全部活跃连接 + 删套接字 + `h.ipc=nil`），再由 `reopenIPCIfClosedLocked(sid)` 按**新确认 SID** 重建：先写目录/套接字 DACL 并回读校验，通过后才 `listen`。
+   - `refreshIPCAcl()` 主路径改走同一事务（不再直接调用 `commitSessionACL`）；监听关闭状态下也由该事务负责重建，主路径与后台 `recheckOnce()` 共用同一入口。
+   - `commitSessionACL` 降级为"只写一次 DACL 的内部原语"，注释明确禁止用于会话切换（生产已无调用方，仅单测验证加锁 + 代次）。
+   - 失败语义：ACL 写/回读失败且监听在跑 → 立即关闭监听与连接，不报 `session_acl_recovered`、不更新 `lastIPCSID`；重建失败 → 保持 IPC 关闭，不恢复旧 SID。
+   - 同一 SID 且授权未变 → 只幂等写一次 ACL，不轮换实例、不断连接。
+2. **P1-K（shutdown 与后台恢复的竞态）**
+   - 新增 `ipcStopped`（atomic）+ `serviceStopped()`；`ipcShutdown(reason)`：先置 stopped → `bumpSessionGen()` 作废在跑的代次 → 进 `ipcACLMu` 关闭实例与连接。
+   - `shutdown()` 在 `h.mu` 内只置 `stopped=true` 并取 `cmd`/`egress`，**释放 h.mu 后**才调用 `ipcShutdown`，不再持 `h.mu` 等 `ipcACLMu`（锁顺序固定 `ipcACLMu → h.mu`，反向不存在）。
+   - `reopenIPCIfClosedLocked()` 入口查 `serviceStopped()`；`setIPCServer()` 改为返回 `bool`，Service 已停止时拒绝注册；`newIPCServer` 成功后若注册被拒，立刻关 listener、删套接字并返回 `errServiceStopped`，不留孤儿 Listener。
+
+**测试（提权，真实 DACL + 真实 AF_UNIX Listener）**
+
+```
+TestSessionSwitchRotatesConnections（P1-J，新增）
+  同 SID → 实例指针不变（不无故轮换）
+  A→B  → 旧实例被替换；A 已建立的连接读操作返回非超时错误（被终止，非仅拒绝新连接）
+         新连接可连；套接字 DACL 回读只含 SYSTEM/Administrators/S-1-5-32-545
+  B→C  → B 的连接被终止；最终 DACL 只含 SYSTEM/Administrators/当前控制台 SID
+TestShutdownBlocksBackgroundRecovery（P1-K 时序一，新增）
+  后台 probe 阻塞在同步屏障内 → ipcShutdown → 放行
+  断言：ipcSrvRef==nil、h.ipc==nil、套接字文件不存在、新连接失败、shutdown 3s 内返回（不死锁）
+TestShutdownDuringReopenNoOrphan（P1-K 时序二，新增）
+  后台已持 ipcACLMu 卡在"授权→reopen"之前 → shutdown 先置 stopped 再抢锁 → 放行
+  断言：不产生孤儿 Listener、h.ipc==nil、套接字删除、不可连接、不死锁
+```
+
+**race detector（本机 gcc 13.2.0 / cgo 可用）**
+
+```
+go test ./cmd/siphonge-svc/ -race -run '<14 项 IPC/ACL 用例>'  → ok 3.857s，DATA RACE=0
+go test ./cmd/siphonge-svc/ -race -gcflags=all=-d=checkptr=0  → ok 5.829s，DATA RACE=0
+```
+
+首次 `-race` 暴露出 14 处竞争，全部落在"测试替换桩变量 ↔ 后台 goroutine 读取桩"：
+`hardenIPCFn`、`recheckProbe`、`recheckPause`、`recheckAttempts` 由测试直接赋值，而后台 `recheckLoop` 正在读。
+生产路径不写这些变量（只有测试写），但为了让 race 报告干净、并证明后台任务与关闭/重建的同步正确，测试侧引入 `waitRecheckIdle()`：
+以 `recheckMu` 的释放-获取作为同步点（loop 退出前最后一次持锁写 `run=false`），替换/恢复桩前后都等待调度器空闲；`TestRecheckSchedulerKeepsNewestRequest`、`TestSessionSwitchFaultRealIPC`、两个停止态用例的 cleanup 先等 idle 再恢复。
+**注意**：`-race` 默认开启 `checkptr`，全包跑会在既有 `tun_safe.go:129 adapterExists` 的 unsafe 指针转换上 `fatal error: checkptr: misaligned pointer conversion`（非本轮引入，与 IPC 无关）；因此全包 race 证据使用 `-gcflags=all=-d=checkptr=0` 取得，IPC 子集则用默认 checkptr 跑过。该 unsafe 问题已记录为后续清理项。
+
+**回归（aclx7 已部署，服务 RUNNING）**
+
+```
+Go 单测（提权）        14/14 PASS
+Host 单测              22/22 OK
+config-tx  UI          12/12 PASS  → config-tx-20261212-184300.json
+crossaccount           10/10 PASS  → crossaccount-20261212-184249.json
+session-acl            10/10 PASS  → session-acl-20261212-184249.json
+部署后 -ctl status     service RUNNING / core online / mixed 17890
+```
+
+**仍未验证**
+
+- 真实注销 A→登录 B、快速 A↔B 的 SCM 事件序列（会中断当前交互会话，需人工演练）。
+- 打包后人工点击验收、TUN 真机、IPv6 `::1`、开机未登录场景。

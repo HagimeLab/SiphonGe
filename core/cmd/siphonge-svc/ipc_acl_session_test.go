@@ -82,9 +82,30 @@ func (r *aclRecorder) count() int {
 	return len(r.writes)
 }
 
+// waitRecheckIdle 等后台调度器彻底退出（recheckRun=false 且队列空）。
+// 桩变量（hardenIPCFn/recheckProbe/recheckPause/recheckAttempts）不是锁保护的，
+// 只有在"确定没有后台 goroutine 在读它们"时替换/恢复才没有数据竞争；
+// recheckMu 的释放-获取在这里充当同步点（loop 退出前最后一次持锁写 run=false）。
+func waitRecheckIdle(timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		recheckMu.Lock()
+		idle := !recheckRun && recheckGen == 0
+		recheckMu.Unlock()
+		if idle {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 // withACLFake 把全局状态换成可观测替身，测试结束恢复。
 func withACLFake(t *testing.T) *aclRecorder {
 	t.Helper()
+	waitRecheckIdle(3 * time.Second)
 	oldDir, oldSock, oldFn := ipcDirPath, ipcSockPath, hardenIPCFn
 	oldGen := atomic.LoadUint64(&sessionGen)
 	oldSrv, oldHandler := ipcSrvRef, ipcHandler
@@ -94,6 +115,7 @@ func withACLFake(t *testing.T) *aclRecorder {
 	hardenIPCFn = rec.harden
 	ipcSrvRef, ipcHandler = nil, nil
 	t.Cleanup(func() {
+		waitRecheckIdle(3 * time.Second)
 		ipcDirPath, ipcSockPath, hardenIPCFn = oldDir, oldSock, oldFn
 		atomic.StoreUint64(&sessionGen, oldGen)
 		ipcSrvRef, ipcHandler = oldSrv, oldHandler
@@ -212,11 +234,13 @@ func TestCloseIPCForUsersState(t *testing.T) {
 // withRecheckFake 把后台调度的等待/探测换成可控桩，测试结束恢复。
 func withRecheckFake(t *testing.T, probeSID string) {
 	t.Helper()
+	waitRecheckIdle(3 * time.Second)
 	oldPause, oldProbe, oldAttempts := recheckPause, recheckProbe, recheckAttempts
 	recheckPause = func() {}
 	recheckProbe = func() (string, bool) { return probeSID, true }
 	recheckAttempts = 1
 	t.Cleanup(func() {
+		waitRecheckIdle(3 * time.Second)
 		recheckPause, recheckProbe, recheckAttempts = oldPause, oldProbe, oldAttempts
 		recheckMu.Lock()
 		recheckGen, recheckRun = 0, false
@@ -289,6 +313,9 @@ func TestRecheckSchedulerKeepsNewestRequest(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("B 代次的重试请求被丢弃了")
 	}
+	if !waitRecheckIdle(3 * time.Second) {
+		t.Fatal("后台调度器未在限定时间内退出")
+	}
 }
 
 // TestSessionSwitchFaultRealIPC 用真实 DACL + 真实监听验证 P1-C/P1-E 联合行为：
@@ -307,6 +334,7 @@ func TestSessionSwitchFaultRealIPC(t *testing.T) {
 	oldReader, oldAttempts, oldPause := ipcSIDReader, recheckAttempts, recheckPause
 	oldGen := atomic.LoadUint64(&sessionGen)
 	t.Cleanup(func() {
+		waitRecheckIdle(3 * time.Second)
 		ipcSrvRef, ipcHandler, ipcSockPath, ipcDirPath = oldSrv, oldHandler, oldSock, oldDir
 		ipcSIDReader, recheckAttempts, recheckPause = oldReader, oldAttempts, oldPause
 		atomic.StoreUint64(&sessionGen, oldGen)
@@ -333,6 +361,9 @@ func TestSessionSwitchFaultRealIPC(t *testing.T) {
 	ipcSIDReader = func() string { return me }
 	recheckAttempts, recheckPause = 1, func() {}
 	refreshIPCAcl()
+	if !waitRecheckIdle(3 * time.Second) {
+		t.Fatal("refresh 触发的后台重试未退出")
+	}
 
 	if ipcSrvRef != nil {
 		t.Fatal("收紧失败后必须关闭监听")
@@ -451,6 +482,329 @@ func TestIPCCloseAndReopenRealListener(t *testing.T) {
 	_ = c2.Close()
 	if h.ipc == nil || h.ipc != ipcSrvRef {
 		t.Fatal("重新开放后 h.ipc 必须指向新实例")
+	}
+}
+
+// TestSessionSwitchRotatesConnections（P1-J）：成功切换 SID 时旧实例及其连接
+// 必须立即失效，新实例按新 SID 重建；同 SID 不无故轮换。
+func TestSessionSwitchRotatesConnections(t *testing.T) {
+	if !runningElevated() {
+		t.Skip("需要提权才能写入 DACL")
+	}
+	me := sidForSessionTest()
+	if me == "" {
+		t.Skip("取不到会话 SID")
+	}
+	other := "S-1-5-32-545" // BUILTIN\Users：真实可解析、且不与 SYSTEM/Administrators 白名单重合
+
+	oldSrv, oldHandler, oldSock, oldDir := ipcSrvRef, ipcHandler, ipcSockPath, ipcDirPath
+	oldGen := atomic.LoadUint64(&sessionGen)
+	oldStopped := atomic.LoadInt32(&ipcStopped)
+	oldLast := lastIPCSID
+	t.Cleanup(func() {
+		if ipcSrvRef != nil && ipcSrvRef.srv != nil {
+			_ = ipcSrvRef.srv.Close()
+		}
+		ipcSrvRef, ipcHandler, ipcSockPath, ipcDirPath = oldSrv, oldHandler, oldSock, oldDir
+		atomic.StoreUint64(&sessionGen, oldGen)
+		atomic.StoreInt32(&ipcStopped, oldStopped)
+		lastIPCSID = oldLast
+	})
+
+	p := shortSock(t, "rt")
+	h := &handler{}
+	s, err := newIPCServer(h, p, me)
+	if err != nil {
+		t.Fatalf("启动 IPC 失败: %v", err)
+	}
+	ipcHandler, ipcSrvRef = h, s
+	if !h.setIPCServer(s) {
+		t.Fatal("启动阶段注册 IPC 失败")
+	}
+	go s.Run()
+
+	connA, err := net.Dial("unix", p)
+	if err != nil {
+		t.Fatalf("A 连接失败: %v", err)
+	}
+
+	// 同 SID：不应轮换实例
+	instBefore := ipcSrvRef
+	if err := commitSessionAuthorization(bumpSessionGen(), me); err != nil {
+		t.Fatalf("同 SID 事务失败: %v", err)
+	}
+	if ipcSrvRef != instBefore {
+		t.Fatal("同 SID 不应无故轮换实例")
+	}
+
+	// A → B：旧连接必须断开，新实例按 B 授权
+	if err := commitSessionAuthorization(bumpSessionGen(), other); err != nil {
+		t.Fatalf("A→B 切换失败: %v", err)
+	}
+	if ipcSrvRef == instBefore {
+		t.Fatal("SID 变化必须轮换实例")
+	}
+	if err := connA.SetReadDeadline(time.Now().Add(2 * time.Second)); err == nil {
+		buf := make([]byte, 8)
+		if _, rerr := connA.Read(buf); rerr == nil {
+			t.Fatal("A 的连接必须被终止")
+		} else if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
+			t.Fatal("A 的连接仍存活（读超时）")
+		}
+	}
+	_ = connA.Close()
+
+	connB, err := net.Dial("unix", p)
+	if err != nil {
+		t.Fatalf("B 应可连接: %v", err)
+	}
+	aclB, err := readDACL(p)
+	if err != nil {
+		t.Fatalf("读取 B 阶段套接字 ACL 失败: %v", err)
+	}
+	for _, e := range aclB {
+		if e.sid != sidSystem && e.sid != sidAdmins && e.sid != other {
+			t.Fatalf("B 阶段不得残留其它 SID: %+v", aclB)
+		}
+	}
+
+	// B → C（切回 me）：B 的连接断开，最终只授权 C
+	if err := commitSessionAuthorization(bumpSessionGen(), me); err != nil {
+		t.Fatalf("B→C 切换失败: %v", err)
+	}
+	if err := connB.SetReadDeadline(time.Now().Add(2 * time.Second)); err == nil {
+		buf := make([]byte, 8)
+		if _, rerr := connB.Read(buf); rerr == nil {
+			t.Fatal("B 的连接必须被终止")
+		} else if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
+			t.Fatal("B 的连接仍存活（读超时）")
+		}
+	}
+	_ = connB.Close()
+	aclC, err := readDACL(p)
+	if err != nil {
+		t.Fatalf("读取 C 阶段套接字 ACL 失败: %v", err)
+	}
+	hasMe := false
+	for _, e := range aclC {
+		if e.sid == me {
+			hasMe = true
+		}
+		if e.sid != sidSystem && e.sid != sidAdmins && e.sid != me {
+			t.Fatalf("C 阶段不得残留其它 SID: %+v", aclC)
+		}
+	}
+	if !hasMe {
+		t.Fatalf("C 阶段必须授权当前 SID: %+v", aclC)
+	}
+}
+
+// TestShutdownBlocksBackgroundRecovery（P1-K）：后台恢复卡在探测中时 shutdown，
+// 放行后不得再创建/注册监听，socket 不存在，新连接失败，且不死锁。
+func TestShutdownBlocksBackgroundRecovery(t *testing.T) {
+	if !runningElevated() {
+		t.Skip("需要提权才能写入 DACL")
+	}
+	me := sidForSessionTest()
+	if me == "" {
+		t.Skip("取不到会话 SID")
+	}
+
+	oldSrv, oldHandler, oldSock, oldDir := ipcSrvRef, ipcHandler, ipcSockPath, ipcDirPath
+	oldGen := atomic.LoadUint64(&sessionGen)
+	oldStopped := atomic.LoadInt32(&ipcStopped)
+	oldProbe, oldPause, oldAttempts := recheckProbe, recheckPause, recheckAttempts
+	t.Cleanup(func() {
+		waitRecheckIdle(3 * time.Second)
+		ipcSrvRef, ipcHandler, ipcSockPath, ipcDirPath = oldSrv, oldHandler, oldSock, oldDir
+		atomic.StoreUint64(&sessionGen, oldGen)
+		atomic.StoreInt32(&ipcStopped, oldStopped)
+		recheckProbe, recheckPause, recheckAttempts = oldProbe, oldPause, oldAttempts
+		recheckMu.Lock()
+		recheckGen, recheckRun = 0, false
+		recheckMu.Unlock()
+		if ipcSrvRef != nil && ipcSrvRef.srv != nil {
+			_ = ipcSrvRef.srv.Close()
+		}
+	})
+
+	p := shortSock(t, "sd")
+	h := &handler{}
+
+	// 上一个用例可能还有后台调度器在 probe 里，且它的代次与本用例新代次可能撞号
+	// （每个用例 cleanup 都会把 sessionGen 复位）。先把代次推远，再等它退出。
+	atomic.AddUint64(&sessionGen, 1000)
+	for i := 0; i < 30; i++ {
+		recheckMu.Lock()
+		running := recheckRun
+		recheckMu.Unlock()
+		if !running {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	s, err := newIPCServer(h, p, me)
+	if err != nil {
+		t.Fatalf("启动 IPC 失败: %v", err)
+	}
+	ipcHandler, ipcSrvRef = h, s
+	if !h.setIPCServer(s) {
+		t.Fatal("启动阶段注册 IPC 失败")
+	}
+	go s.Run()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	recheckPause = func() {}
+	recheckProbe = func() (string, bool) {
+		once.Do(func() { close(entered) })
+		<-release
+		return me, true
+	}
+	recheckAttempts = 3
+
+	gen := bumpSessionGen()
+	scheduleSessionRecheck(gen)
+	select {
+	case <-entered: // 后台任务已进入恢复流程（阻塞在探测）
+	case <-time.After(3 * time.Second):
+		recheckMu.Lock()
+		qg, qr := recheckGen, recheckRun
+		recheckMu.Unlock()
+		close(release)
+		t.Fatalf("后台未进入恢复流程: gen=%d recheckGen=%d run=%v sessionGen=%d",
+			gen, qg, qr, atomic.LoadUint64(&sessionGen))
+	}
+
+	done := make(chan struct{})
+	go func() {
+		ipcShutdown("测试：Service 停止")
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("shutdown 死锁（3s 未返回）")
+	}
+	close(release) // 放行后台任务
+	time.Sleep(500 * time.Millisecond)
+
+	if ipcSrvRef != nil {
+		t.Fatal("shutdown 后不得残留监听实例")
+	}
+	if h.ipc != nil {
+		t.Fatal("shutdown 后 h.ipc 必须为 nil")
+	}
+	if fileExists(p) {
+		t.Fatal("shutdown 后套接字文件必须删除")
+	}
+	if c, derr := net.Dial("unix", p); derr == nil {
+		_ = c.Close()
+		t.Fatal("shutdown 后不得再接受连接")
+	}
+}
+// TestShutdownDuringReopenNoOrphan（P1-K 第二时序）：后台已进入"授权→重建监听"
+// 阶段时 shutdown 到达，无论谁先拿到 ipcACLMu，最终都不得留下孤儿 Listener。
+func TestShutdownDuringReopenNoOrphan(t *testing.T) {
+	if !runningElevated() {
+		t.Skip("需要提权才能写入 DACL")
+	}
+	me := sidForSessionTest()
+	if me == "" {
+		t.Skip("取不到会话 SID")
+	}
+
+	oldSrv, oldHandler, oldSock, oldDir := ipcSrvRef, ipcHandler, ipcSockPath, ipcDirPath
+	oldGen := atomic.LoadUint64(&sessionGen)
+	oldStopped := atomic.LoadInt32(&ipcStopped)
+	oldProbe, oldPause, oldAttempts, oldHarden := recheckProbe, recheckPause, recheckAttempts, hardenIPCFn
+	t.Cleanup(func() {
+		waitRecheckIdle(3 * time.Second)
+		hardenIPCFn = oldHarden
+		recheckProbe, recheckPause, recheckAttempts = oldProbe, oldPause, oldAttempts
+		atomic.StoreInt32(&ipcStopped, oldStopped)
+		atomic.StoreUint64(&sessionGen, oldGen)
+		if ipcSrvRef != nil && ipcSrvRef.srv != nil {
+			_ = ipcSrvRef.srv.Close()
+		}
+		ipcSrvRef, ipcHandler, ipcSockPath, ipcDirPath = oldSrv, oldHandler, oldSock, oldDir
+		recheckMu.Lock()
+		recheckGen, recheckRun = 0, false
+		recheckMu.Unlock()
+	})
+
+	p := shortSock(t, "sd2")
+	h := &handler{}
+	atomic.AddUint64(&sessionGen, 2000)
+	for i := 0; i < 30; i++ {
+		recheckMu.Lock()
+		running := recheckRun
+		recheckMu.Unlock()
+		if !running {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	s, err := newIPCServer(h, p, me)
+	if err != nil {
+		t.Fatalf("启动 IPC 失败: %v", err)
+	}
+	ipcHandler, ipcSrvRef = h, s
+	if !h.setIPCServer(s) {
+		t.Fatal("启动阶段注册 IPC 失败")
+	}
+	go s.Run()
+	// 制造"IPC 已关闭、需要由后台恢复"的前置状态
+	closeIPCForUsers("测试：先关闭构成恢复前置")
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	recheckPause = func() {}
+	recheckProbe = func() (string, bool) { return me, true }
+	recheckAttempts = 3
+	hardenIPCFn = func(dir, sock, sid string) error {
+		once.Do(func() { close(entered) })
+		<-release // 已持 ipcACLMu，卡在 reopen 之前
+		return hardenIPC(dir, sock, sid)
+	}
+
+	scheduleSessionRecheck(bumpSessionGen())
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("后台未进入授权阶段")
+	}
+
+	shutdownDone := make(chan struct{})
+	go func() {
+		ipcShutdown("测试：重建途中停止")
+		close(shutdownDone)
+	}()
+	time.Sleep(100 * time.Millisecond) // 让 shutdown 先置 stopped 再抢锁
+	close(release)
+
+	select {
+	case <-shutdownDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("shutdown 与后台重建死锁")
+	}
+	time.Sleep(300 * time.Millisecond)
+
+	if ipcSrvRef != nil {
+		t.Fatal("重建途中停止后不得留下监听实例")
+	}
+	if h.ipc != nil {
+		t.Fatal("h.ipc 必须为 nil")
+	}
+	if fileExists(p) {
+		t.Fatal("套接字文件必须删除")
+	}
+	if c, derr := net.Dial("unix", p); derr == nil {
+		_ = c.Close()
+		t.Fatal("停止后不得再接受连接")
 	}
 }
 

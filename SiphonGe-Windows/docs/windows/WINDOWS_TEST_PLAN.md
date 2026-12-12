@@ -481,3 +481,23 @@ C:\go\bin\go.exe test ./cmd/siphonge-svc/ -count=1 -run 'TestCommitSessionACLGen
 ```
 C:\go\bin\go.exe test ./cmd/siphonge-svc/ -count=1 -run 'TestIPCCloseAndReopenRealListener|TestCommitAuthorizationClosesListenerOnACLFault|TestRecheckSchedulerKeepsNewestRequest|TestRecheckOnceRespectsGeneration' -v
 ```
+
+### 10.19 aclx7：会话切换轮换实例 / 停止态不可恢复
+
+| 用例 | 做法 | 通过判据 |
+| --- | --- | --- |
+| ACL-D1 旧连接被终止 | `TestSessionSwitchRotatesConnections`（提权，真实 AF_UNIX） | A→B 后 A 的 `Read` 立刻报错且非超时 |
+| ACL-D2 新实例按新 SID 授权 | 同上 | `ipcSrvRef` 被替换；新连接可连；套接字 DACL 只含 SYSTEM/Admins/B |
+| ACL-D3 连续切换只留最后一个 | 同上（B→C） | B 连接被终止；最终 DACL 只含 SYSTEM/Admins/C |
+| ACL-D4 同 SID 不轮换 | 同上 | `commitSessionAuthorization(gen, me)` 前后 `ipcSrvRef` 指针不变 |
+| ACL-D5 恢复途中停止不留孤儿（屏障 A） | `TestShutdownBlocksBackgroundRecovery` | 后台 probe 阻塞中 shutdown → 放行后 `ipcSrvRef==nil`、`h.ipc==nil`、套接字不存在、不可连接、3s 内返回 |
+| ACL-D6 重建途中停止不留孤儿（屏障 B） | `TestShutdownDuringReopenNoOrphan` | 后台已持锁进入授权阶段时 shutdown → 无孤儿 Listener、不可连接、不死锁 |
+| ACL-D7 并发零竞争 | `go test -race`（本机 cgo + gcc 13.2.0） | IPC 子集 `DATA RACE=0`；全包 `-gcflags=all=-d=checkptr=0` 亦 `DATA RACE=0` |
+
+跑法：
+```
+C:\go\bin\go.exe test ./cmd/siphonge-svc/ -count=1 -run 'TestSessionSwitchRotatesConnections|TestShutdownBlocksBackgroundRecovery|TestShutdownDuringReopenNoOrphan' -v
+$env:CGO_ENABLED='1'; C:\go\bin\go.exe test ./cmd/siphonge-svc/ -count=1 -race -run 'TestSessionSwitchRotatesConnections|TestShutdownBlocksBackgroundRecovery' -v
+```
+
+已知限制：`-race` 默认开启 `checkptr`，全包会在既有 `tun_safe.go:129` 的 unsafe 转换上 `fatal error: checkptr`（非本阶段引入）；全包 race 证据使用 `-d=checkptr=0`，checkptr 合规修复另立任务。
