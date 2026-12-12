@@ -216,7 +216,7 @@ icacls C:\ProgramData\SiphonGe\config\backups
 | --- | --- | --- |
 | 全新安装策略 | `build\test-service-policy.ps1` T1 | `sc qc` 为 `AUTO_START (DELAYED)`，`sc qfailure` 含 RESTART |
 | 重装幂等 | 同上 T2 | 卸载重装后仍 delayed-auto |
-| demand→delayed 迁移 | 同上 T3 | `-service-repair` 后 delayed，`service-history.json` 记录 `DEMAND_START → AUTO_START (DELAYED)` |
+| 默认不改 / 显式迁移 | 同上 T3 | 不带 `-start-type` 的 repair 保持 `DEMAND_START`；带 `-start-type delayed-auto` 才迁移并记账 |
 | 修复副作用 | 同上 T4 | BinaryPathName、last-good、active.json、config.yaml 哈希不变 |
 | 修复后可用 | 同上 T5 | readiness=ready、egress=204、代理指向 17890 |
 | 防回退闸门 | `go test -run TestInstallServiceDelayedAutoStartGuard` | 改回 StartManual 必须 FAIL |
@@ -234,4 +234,5 @@ icacls C:\ProgramData\SiphonGe\config\backups
 判定口径修正：Windows 关闭代理只改 `ProxyEnable`、保留 `ProxyServer` 字符串，因此三个脚本统一改为
 "按是否生效判定"，禁用态下的残留字符串只记录；服务侧 `sanitizeDisabledProxy` 保证这种残留在快照里
 按"未设置"保存（仅当地址恰为本服务端口）。
+
 

@@ -77,20 +77,31 @@ try {
     $t2 = Test-Delayed
     Add-Case 'T2 卸载重装后仍为 delayed-auto' $t2 ([ordered]@{ sc_qc = (Get-Qc) }) @('svc -uninstall', 'svc -install', 'sc qc 核对')
 
-    # ---------- T3 demand → delayed-auto 迁移 ----------
+    # ---------- T3 demand → 默认 repair 不改 → 显式 -start-type 才迁移 ----------
     sc.exe config $svcName start= demand | Out-Null
     $wasDemand = Test-Demand
-    $repairOut = (& $svcExe -service-repair 2>&1 | Out-String)
-    $t3 = $wasDemand -and (Test-Delayed)
-    $hist = if (Test-Path $history) { Get-Content $history -Raw | ConvertFrom-Json } else { @() }
-    $last = @($hist) | Select-Object -Last 1
+    $repairKeep = (& $svcExe -service-repair 2>&1 | Out-String)
+    $stillDemand = Test-Demand
+    $keepHist = if (Test-Path $history) { @(Get-Content $history -Raw | ConvertFrom-Json) } else { @() }
+    $keepRec = $keepHist | Select-Object -Last 1
+
+    $repairOut = (& $svcExe -service-repair -start-type delayed-auto 2>&1 | Out-String)
+    $migrated = Test-Delayed
+    $hist = if (Test-Path $history) { @(Get-Content $history -Raw | ConvertFrom-Json) } else { @() }
+    $last = $hist | Select-Object -Last 1
     $t3b = ($last.old_start_type -eq 'DEMAND_START') -and ($last.new_start_type -eq 'AUTO_START (DELAYED)') -and ($last.result -eq 'ok')
     $failures3 = (sc.exe qfailure $svcName | Out-String)
     $t3c = ($failures3 -match 'Delay = 3000') -and ($failures3 -match 'Delay = 5000') -and ($failures3 -match 'Delay = 10000')
-    Add-Case 'T3 demand 服务经 -service-repair 迁移为 delayed-auto 并记账' ($t3 -and $t3b -and $t3c) ([ordered]@{
-            was_demand = $wasDemand; sc_qc_after = (Get-Qc); repair_output = $repairOut
+    $t3d = ($keepRec.target_policy -eq '') -and ($keepRec.result -eq 'ok') -and ($keepRec.old_start_type -eq 'DEMAND_START')
+    Add-Case 'T3 demand 服务默认 repair 不改策略、显式 -start-type 才迁移并记账' ($wasDemand -and $stillDemand -and $t3d -and $migrated -and $t3b -and $t3c) ([ordered]@{
+            was_demand = $wasDemand; after_default_repair_is_demand = $stillDemand
+            default_repair_output = $repairKeep; default_repair_history = $keepRec
+            sc_qc_after = (Get-Qc); repair_output = $repairOut
             history_last = $last; qfailure = $failures3
-        }) @('sc config SiphonGe start= demand', 'svc -service-repair（默认 delayed-auto）', 'sc qc / service-history.json / sc qfailure 核对')
+        }) @('sc config SiphonGe start= demand',
+        'svc -service-repair（不带 -start-type）→ 断言仍为 DEMAND_START，历史记录 target_policy 为空',
+        'svc -service-repair -start-type delayed-auto → 迁移并记账',
+        'sc qc / service-history.json / sc qfailure 核对')
 
     # ---------- T4 修复不动其它东西 ----------
     $hashAfter = [ordered]@{ last_good = (Hash $lastGood); active_json = (Hash $activeJson); config = (Hash $cfgPath) }

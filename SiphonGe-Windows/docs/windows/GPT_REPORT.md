@@ -271,10 +271,12 @@ DNS 自噬检测（`feat(config): detect tun dns bootstrap conflicts`）：
 - `installService()`：`StartType: mgr.StartAutomatic` + `DelayedAutoStart: true`。
   `mgr.CreateService` 对 `DelayedAutoStart` 走 `ChangeServiceConfig2(SERVICE_CONFIG_DELAYED_AUTO_START_INFO)`，
   不是拿普通 Automatic 冒充。
-- `-service-repair`（新增控制面动作）+ `-start-type`（默认 `delayed-auto`）：唯一允许改动"已存在服务"
-  启动策略的路径。步骤固定：`Config()` 读旧值 → 写 `state\service-history.json` 记账 → `UpdateConfig()`
-  → `Config()` 回读校验 → 重投恢复动作。记账失败即中止（不留"改过但说不清原来是什么"的状态）；
-  回读不一致直接报错，不打印"已修复"。
+- `-service-repair`（新增控制面动作）+ `-start-type`：唯一允许改动"已存在服务"启动策略的路径。
+  **不带 `-start-type` 时不动现有 StartType**，只重投并回读失败恢复动作；只有显式 `-start-type delayed-auto`
+  才迁移。步骤固定：`Config()` + `QueryServiceConfig2(FAILURE_ACTIONS)` 读旧值 → 原子写
+  `state\service-history.json` 记账 → （迁移时）`UpdateConfig()` → `Config()` 回读校验 → `SetRecoveryActions()`
+  → **再次回读恢复动作逐项比对**。记账失败即中止（不留"改过但说不清原来是什么"的状态）；
+  任一回读不一致直接报错，不打印"已修复"。
 - 普通 GUI 启动/停服路径完全不碰 SCM 配置。
 
 ### 9.7.2 防回退闸门
@@ -340,5 +342,6 @@ DNS 自噬检测（`feat(config): detect tun dns bootstrap conflicts`）：
   但需要你再安排一次真实重启才能出证据；
 - 睡眠/唤醒、断网开机、多用户快速切换、连续多次重启；
 - 跨版本升级与升级中断（无旧版本安装包）、MSI 安装器、卸载失败分支实机注入。
+
 
 

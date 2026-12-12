@@ -133,6 +133,31 @@ func TestStartPolicyMapping(t *testing.T) {
 	if _, _, err := startPolicy("auto-delayed"); err == nil {
 		t.Error("未知策略名必须报错，不能静默当作默认值")
 	}
+	// 空字符串 = 不改动，必须被 startPolicy 接受（repairService 据此跳过迁移）
+	if st, delayed, err := startPolicy(""); err != nil || st != 0 || delayed {
+		t.Errorf(`startPolicy("") = (%d,%v,%v)，期望 (0,false,nil)`, st, delayed, err)
+	}
+}
+
+// TestRecoveryMatches 钉住"回读恢复动作"的判定：条数、类型、延迟、重置窗口都要一致。
+func TestRecoveryMatches(t *testing.T) {
+	want := recoveryActions()
+	good := recoveryState{ResetPeriodSeconds: 60, Actions: []recoveryAction{
+		{Type: 1, DelayMS: 3000}, {Type: 1, DelayMS: 5000}, {Type: 1, DelayMS: 10000},
+	}}
+	if !recoveryMatches(good, want) {
+		t.Error("标准 3s/5s/10s 应判定一致")
+	}
+	bad := []recoveryState{
+		{ResetPeriodSeconds: 0, Actions: good.Actions},
+		{ResetPeriodSeconds: 60, Actions: good.Actions[:2]},
+		{ResetPeriodSeconds: 60, Actions: []recoveryAction{{Type: 1, DelayMS: 3000}, {Type: 1, DelayMS: 5000}, {Type: 1, DelayMS: 60000}}},
+	}
+	for i, b := range bad {
+		if recoveryMatches(b, want) {
+			t.Errorf("第 %d 组异常恢复动作被误判为一致", i+1)
+		}
+	}
 }
 
 // TestRepairServiceRejectsUnknownPolicy 确保非法参数在碰 SCM 之前就被拒绝。

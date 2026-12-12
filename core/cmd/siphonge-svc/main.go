@@ -56,7 +56,7 @@ func main() {
 		uninstall = flag.Bool("uninstall", false, "卸载服务（需管理员）")
 		cleanup   = flag.Bool("cleanup", false, "清理系统代理残留后退出")
 		repair    = flag.Bool("service-repair", false, "修复已存在服务的启动策略与失败恢复动作（需管理员，不改启动参数与配置）")
-		newStart  = flag.String("start-type", defaultServicePolicy, "配合 -service-repair：目标启动策略 demand / automatic / delayed-auto")
+		newStart  = flag.String("start-type", "", "配合 -service-repair：仅在显式填写时迁移启动类型（demand / automatic / delayed-auto）；留空表示不改现有策略")
 	)
 	flag.StringVar(&opt.cfg, "f", "", "Clash 配置路径")
 	flag.IntVar(&opt.mixed, "mixed", 7890, "混合入站端口")

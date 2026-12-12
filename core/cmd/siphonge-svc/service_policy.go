@@ -7,8 +7,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
+	"unsafe"
 
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc/mgr"
 )
 
@@ -38,8 +41,11 @@ func recoveryActions() []mgr.RecoveryAction {
 const recoveryResetPeriod = 60
 
 // startPolicy 把人类可读的策略名翻成 SCM 的 (StartType, DelayedAutoStart)。
+// 空字符串表示"不改动"，由 repairService 解释为只修恢复动作。
 func startPolicy(name string) (uint32, bool, error) {
 	switch name {
+	case "":
+		return 0, false, nil
 	case policyDemand:
 		return mgr.StartManual, false, nil
 	case policyAutomatic:
@@ -80,6 +86,66 @@ type serviceHistoryRecord struct {
 	Error    string `json:"error,omitempty"`
 }
 
+// recoveryState 是"回读出来的失败恢复配置"，用于证明 SetRecoveryActions 真的生效。
+type recoveryState struct {
+	ResetPeriodSeconds uint32
+	Actions            []recoveryAction
+}
+
+type recoveryAction struct {
+	Type    uint32
+	DelayMS uint32
+}
+
+// queryRecovery 读 SCM 的失败恢复动作。
+//
+// SetRecoveryActions 只有写没有读，所以"写成功"不等于"真生效"——必须回读，
+// 否则迁移动完 SCM 却仍是旧恢复策略时，没人会发现。
+func queryRecovery(s *mgr.Service) (recoveryState, error) {
+	var st recoveryState
+	n := uint32(4096)
+	var buf []byte
+	var err error
+	for i := 0; i < 3; i++ {
+		buf = make([]byte, n)
+		err = windows.QueryServiceConfig2(s.Handle, windows.SERVICE_CONFIG_FAILURE_ACTIONS, &buf[0], n, &n)
+		if err == nil {
+			break
+		}
+		if err != syscall.ERROR_INSUFFICIENT_BUFFER {
+			return st, err
+		}
+	}
+	if err != nil {
+		return st, err
+	}
+	fa := (*windows.SERVICE_FAILURE_ACTIONS)(unsafe.Pointer(&buf[0]))
+	st.ResetPeriodSeconds = fa.ResetPeriod
+	if fa.Actions == nil || fa.ActionsCount == 0 {
+		return st, nil
+	}
+	base := unsafe.Pointer(fa.Actions)
+	size := unsafe.Sizeof(windows.SC_ACTION{})
+	for i := uint32(0); i < fa.ActionsCount; i++ {
+		a := (*windows.SC_ACTION)(unsafe.Pointer(uintptr(base) + uintptr(i)*size))
+		st.Actions = append(st.Actions, recoveryAction{Type: a.Type, DelayMS: a.Delay})
+	}
+	return st, nil
+}
+
+// recoveryMatches 比对回读值与产品期望（3 条 restart、3s/5s/10s、60s 重置）。
+func recoveryMatches(got recoveryState, want []mgr.RecoveryAction) bool {
+	if got.ResetPeriodSeconds != recoveryResetPeriod || len(got.Actions) != len(want) {
+		return false
+	}
+	for i, a := range want {
+		if got.Actions[i].Type != uint32(a.Type) || got.Actions[i].DelayMS != uint32(a.Delay/time.Millisecond) {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *stateStore) serviceHistoryPath() string {
 	return filepath.Join(s.dir, "service-history.json")
 }
@@ -108,13 +174,16 @@ func recordServiceHistory(s *stateStore, rec serviceHistoryRecord) error {
 // repairService 是唯一允许改动"已存在服务"启动策略的路径。
 //
 // 只在明确的安装/升级/修复流程里被调用；GUI 的启动/停服逻辑一律不碰 SCM 配置。
-// 步骤固定：读旧值 → 落账 → 写新值 → 回读校验 → 重投恢复策略。任何一步失败
-// 都返回错误，绝不打印"已修复"。
+//
+// policy 为空 = **不改动现有 StartType**，只重投并回读验证失败恢复动作；
+// 只有调用方显式写明目标策略时才迁移启动类型。这样"跑一次修复"不会被理解成
+// "悄悄改了用户的启动方式"。
 func repairService(policy string) error {
 	startType, delayed, err := startPolicy(policy)
 	if err != nil {
 		return err
 	}
+	migrate := policy != ""
 	m, err := mgr.Connect()
 	if err != nil {
 		return fmt.Errorf("连接服务管理器失败（需要管理员权限）: %w", err)
@@ -130,9 +199,17 @@ func repairService(policy string) error {
 	if err != nil {
 		return fmt.Errorf("读取当前服务配置失败: %w", err)
 	}
+	oldRec, err := queryRecovery(s)
+	if err != nil {
+		return fmt.Errorf("读取当前失败恢复动作失败: %w", err)
+	}
 	oldDesc := describeStart(old.StartType, old.DelayedAutoStart)
-	targetDesc := describeStart(startType, delayed)
-	fmt.Printf("服务 %s：当前 %s，目标 %s\n", serviceName, oldDesc, targetDesc)
+	targetDesc := "保持 " + oldDesc
+	if migrate {
+		targetDesc = describeStart(startType, delayed)
+	}
+	fmt.Printf("服务 %s：当前 %s（目标 %s），恢复动作 %d 条/重置 %ds\n",
+		serviceName, oldDesc, targetDesc, len(oldRec.Actions), oldRec.ResetPeriodSeconds)
 
 	rec := serviceHistoryRecord{
 		At:       time.Now().Format(time.RFC3339),
@@ -145,41 +222,60 @@ func repairService(policy string) error {
 		return fmt.Errorf("记录原启动策略失败，已中止修复: %w", err)
 	}
 
-	cfg := old
-	cfg.StartType = startType
-	cfg.DelayedAutoStart = delayed
-	if err := s.UpdateConfig(cfg); err != nil {
-		rec.Result, rec.Error = "failed", "写入启动策略失败: "+err.Error()
-		_ = recordServiceHistory(store, rec)
-		return fmt.Errorf("写入启动策略失败: %w", err)
+	if migrate {
+		cfg := old
+		cfg.StartType = startType
+		cfg.DelayedAutoStart = delayed
+		if err := s.UpdateConfig(cfg); err != nil {
+			rec.Result, rec.Error = "failed", "写入启动策略失败: "+err.Error()
+			_ = recordServiceHistory(store, rec)
+			return fmt.Errorf("写入启动策略失败: %w", err)
+		}
+
+		got, err := s.Config()
+		if err != nil {
+			rec.Result, rec.Error = "unverified", "回读配置失败: "+err.Error()
+			_ = recordServiceHistory(store, rec)
+			return fmt.Errorf("回读服务配置失败（改动结果未知，需要人工 sc qc %s 核对）: %w", serviceName, err)
+		}
+		if got.StartType != startType || got.DelayedAutoStart != delayed {
+			gotDesc := describeStart(got.StartType, got.DelayedAutoStart)
+			rec.Result, rec.Error = "failed", "回读不一致: "+gotDesc
+			_ = recordServiceHistory(store, rec)
+			return fmt.Errorf("启动策略回读不一致：期望 %s，实际 %s", targetDesc, gotDesc)
+		}
+		rec.NewStart = describeStart(got.StartType, got.DelayedAutoStart)
+	} else {
+		rec.NewStart = oldDesc
 	}
 
-	got, err := s.Config()
-	if err != nil {
-		rec.Result, rec.Error = "unverified", "回读配置失败: "+err.Error()
-		_ = recordServiceHistory(store, rec)
-		return fmt.Errorf("回读服务配置失败（改动结果未知，需要人工 sc qc %s 核对）: %w", serviceName, err)
-	}
-	if got.StartType != startType || got.DelayedAutoStart != delayed {
-		gotDesc := describeStart(got.StartType, got.DelayedAutoStart)
-		rec.Result, rec.Error = "failed", "回读不一致: "+gotDesc
-		_ = recordServiceHistory(store, rec)
-		return fmt.Errorf("启动策略回读不一致：期望 %s，实际 %s", targetDesc, gotDesc)
-	}
-	rec.NewStart = describeStart(got.StartType, got.DelayedAutoStart)
-
-	if err := s.SetRecoveryActions(recoveryActions(), recoveryResetPeriod); err != nil {
+	want := recoveryActions()
+	if err := s.SetRecoveryActions(want, recoveryResetPeriod); err != nil {
 		rec.Result, rec.Error = "failed", "重投恢复策略失败: "+err.Error()
 		_ = recordServiceHistory(store, rec)
-		return fmt.Errorf("启动策略已生效，但重投失败恢复动作失败: %w", err)
+		return fmt.Errorf("启动策略已生效（%s），但重投失败恢复动作失败: %w", rec.NewStart, err)
+	}
+
+	// 回读恢复动作：SetRecoveryActions 没有返回值证明"真的写进去了"。
+	gotRec, err := queryRecovery(s)
+	if err != nil {
+		rec.Result, rec.Error = "unverified", "回读恢复动作失败: "+err.Error()
+		_ = recordServiceHistory(store, rec)
+		return fmt.Errorf("启动策略已生效（%s），但回读失败恢复动作失败: %w", rec.NewStart, err)
+	}
+	if !recoveryMatches(gotRec, want) {
+		rec.Result, rec.Error = "failed", fmt.Sprintf("恢复动作回读不一致: %d 条/重置 %ds", len(gotRec.Actions), gotRec.ResetPeriodSeconds)
+		_ = recordServiceHistory(store, rec)
+		return fmt.Errorf("失败恢复动作回读不一致：期望 3 条 restart（3s/5s/10s）/重置 %ds，实际 %d 条/重置 %ds",
+			recoveryResetPeriod, len(gotRec.Actions), gotRec.ResetPeriodSeconds)
 	}
 
 	rec.Result = "ok"
 	if err := recordServiceHistory(store, rec); err != nil {
 		// 改动已经生效且回读通过，记账失败只降级为告警：不谎报"没改"。
-		fmt.Printf("警告：启动策略已生效（%s），但修复记录写入失败：%v\n", rec.NewStart, err)
+		fmt.Printf("警告：修复已生效（%s），但修复记录写入失败：%v\n", rec.NewStart, err)
 	}
-	fmt.Printf("服务 %s 启动策略已统一为 %s（原 %s），恢复动作 3s/5s/10s 已重投\n",
+	fmt.Printf("服务 %s 启动策略 %s（原 %s），恢复动作 3s/5s/10s 已回读确认\n",
 		serviceName, rec.NewStart, oldDesc)
 	return nil
 }
