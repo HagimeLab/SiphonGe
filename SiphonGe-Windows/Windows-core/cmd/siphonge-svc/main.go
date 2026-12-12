@@ -411,6 +411,22 @@ func (h *handler) startIPCLocked() {
 	ipcSrvRef = s
 	go s.Run()
 	log.Printf("IPC 已监听 %s", opt.ipcPath)
+	writeIPCDescriptor()
+}
+
+// writeIPCDescriptor 把"真实管道名"落到状态目录，供宿主发现。
+//
+// -ipc 允许传文件路径（历史配置），那种情况真实管道名是 FNV 哈希后的
+// \\.\pipe\SiphonGe\<hex>；宿主只认死名字会连不上，于是由服务把答案写下来。
+// 只写名字、不写任何凭据：读到它的进程仍需通过管道 DACL + 对端 SID 校验。
+func writeIPCDescriptor() {
+	if opt.stateDir == "" || ipcSockPath == "" {
+		return
+	}
+	p := filepath.Join(opt.stateDir, "ipc.txt")
+	if err := os.WriteFile(p, []byte(ipcSockPath+"\n"), 0o644); err != nil {
+		log.Printf("写 IPC 描述文件失败（宿主将退回默认管道名）: %v", err)
+	}
 }
 
 // setIPCServer 同步 h.ipc（会话 ACL 关闭/重建时用）。

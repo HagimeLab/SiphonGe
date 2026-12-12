@@ -65,6 +65,10 @@ func newIPCServer(h *handler, sockPath, userSID string) (*ipcServer, error) {
 	mux.HandleFunc("POST /sysproxy/enable", s.proxyEnable)
 	mux.HandleFunc("POST /sysproxy/disable", s.proxyDisable)
 	mux.HandleFunc("POST /core/restart", s.coreRestart)
+	// M3：宿主需要"内核开始/停止"这两个会话级动作（Clash 桌面端的启动/停止按钮），
+	// 之前只有 restart，GUI 只能靠"重启"假装停止，语义不对。
+	mux.HandleFunc("POST /core/start", s.coreStart)
+	mux.HandleFunc("POST /core/stop", s.coreStop)
 	mux.HandleFunc("POST /core/tun", s.coreTUN)
 	mux.HandleFunc("POST /core/tun/safe", s.coreTunSafe)
 	mux.HandleFunc("GET /tun/transaction", s.tunTransaction)
@@ -163,8 +167,57 @@ func (s *ipcServer) coreRestart(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *ipcServer) coreTUN(w http.ResponseWriter, r *http.Request) {
-	var body struct {
+// coreStart 让内核起来（已在跑就是 409，不重复起进程）。
+func (s *ipcServer) coreStart(w http.ResponseWriter, r *http.Request) {
+	h := s.h
+	h.mu.Lock()
+	if h.stopped {
+		h.mu.Unlock()
+		writeErr(w, http.StatusServiceUnavailable, fmt.Errorf("服务正在停止"))
+		return
+	}
+	if h.cmd != nil && h.cmd.Process != nil {
+		h.mu.Unlock()
+		writeErr(w, http.StatusConflict, fmt.Errorf("内核已在运行（pid=%d）", h.cmd.Process.Pid))
+		return
+	}
+	err := h.startCoreLocked()
+	port := 0
+	if err == nil {
+		port = h.waitCorePortLocked(10 * time.Second)
+	}
+	h.mu.Unlock()
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err)
+		return
+	}
+	log.Printf("内核已启动（IPC 请求），真实端口=%d", port)
+	writeJSON(w, http.StatusOK, map[string]any{"started": true, "port": port})
+}
+
+// coreStop 停内核但保留服务本身：把 h.cmd 置空表示"被手动接管"，
+// watcher 看到 superseded 就不会自动重启（否则用户点了停止，两秒后又自己起来）。
+func (s *ipcServer) coreStop(w http.ResponseWriter, r *http.Request) {
+	h := s.h
+	h.mu.Lock()
+	old := h.cmd
+	h.cmd = nil
+	h.mu.Unlock()
+	if old == nil || old.Process == nil {
+		writeErr(w, http.StatusConflict, fmt.Errorf("内核未在运行"))
+		return
+	}
+	_ = old.Process.Kill()
+	_, _ = old.Process.Wait()
+	// 内核没了，系统代理还指着它就会整机断网：先还原再回报。
+	if err := h.restoreProxyErr(); err != nil {
+		log.Printf("停内核后还原系统代理失败: %v", err)
+	}
+	log.Printf("内核已停止（IPC 请求）")
+	writeJSON(w, http.StatusOK, map[string]any{"stopped": true})
+}
+
+func (s *ipcServer) coreTUN(w http.ResponseWriter, r *http.Request) {	var body struct {
 		Enable *bool `json:"enable"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Enable == nil {

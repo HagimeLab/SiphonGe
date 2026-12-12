@@ -514,7 +514,12 @@ func (r *Router) build(c *config.Config, eng *rule.Engine) (*Snapshot, error) {
 // 平台层没注入实现时，这两种规则是"编译得进去、永远不命中"。不报警的话，
 // 用户只会看到"配置里写了分流，实际全都走了 MATCH"，几乎不可能自己定位。
 func warnProcessRules(goos string, c *config.Config, eng *rule.Engine) {
-	if c == nil || eng == nil || procinfo.Available() {
+	if c == nil || eng == nil {
+		return
+	}
+	// Android 无论如何都没有 in-VPN 的进程反查：即便平台层注入了 lookup，
+	// PROCESS-* 在 Android 上也只会落空，因此不能按 procinfo.Available() 提前返回。
+	if goos != "android" && procinfo.Available() {
 		return
 	}
 	bad := eng.ProcessRules()
@@ -526,12 +531,14 @@ func warnProcessRules(goos string, c *config.Config, eng *rule.Engine) {
 		shown = shown[:3]
 	}
 	hint := "按应用分流请由平台层注入进程反查实现（procinfo.SetLookup）"
+	lead := "当前平台没有进程反查能力"
 	if goos == "android" {
 		hint = "按应用分流请改用 VpnService 的 per-app 白/黑名单"
+		lead = "Android 不支持进程反查"
 	}
 	c.Stats.Warnings = append(c.Stats.Warnings, fmt.Sprintf(
-		"当前平台没有进程反查能力，PROCESS-NAME/PROCESS-PATH 不会生效（共 %d 条，前几条：%s）；%s",
-		len(bad), strings.Join(shown, " | "), hint))
+		"%s，PROCESS-NAME/PROCESS-PATH 不会生效（共 %d 条，前几条：%s）；%s",
+		lead, len(bad), strings.Join(shown, " | "), hint))
 }
 
 // proxyFingerprint 把一份节点配置压成指纹：名字 + 配置内容的序列化结果。
