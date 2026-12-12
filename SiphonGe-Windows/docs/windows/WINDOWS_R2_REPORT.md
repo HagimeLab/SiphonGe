@@ -3,7 +3,7 @@
 | 项 | 值 |
 | --- | --- |
 | 阶段 | R2（R1.2 `a87f656` 放行后执行） |
-| 提交 | M1 `9ae3a02`、M2 `27aceae` |
+| 提交 | M1 `9ae3a02`、M2 `27aceae`、M2 修复 `（见 §10）`、报告 `d850563` |
 | 范围 | `internal/platform` 最小集（网卡/路由）+ 事件订阅替代 2s 轮询 |
 | 未做（按约定不夹带） | 无 Rebuild/reclaim（R3）、无 IPv6 DNS 旁路（R4） |
 
@@ -100,3 +100,14 @@ NotifyIpInterfaceChange / NotifyRouteChange2   (系统线程)
 ## 9. 下一步（R3，需审核放行）
 
 `Tun.Rebuild()` + `reclaim()` + `tun.lastfail`，按 R1.2 §8 实施；基准测试同时建立（吞吐/RTT/分配次数/GC），改造前基线用 `a87f656` 二进制。
+
+## 10. M2 审核修复（27aceae 之后）
+
+审核逐行审 diff 时抓到两处，均已修并补回归测试：
+
+| # | 问题 | 原因 | 修复 |
+| --- | --- | --- | --- |
+| 1 | 首次去抖触发后，后续换网永久失效 | `case <-debC:` 只把 `debC` 置 nil，`deb` 仍非 nil；下一轮事件走 else 分支只 `Reset`，从不重新挂 `debC`，`<-debC` 再不触发 | `case <-debC:` 同时 `deb = nil`；`TestWatchNetEventsDebounces` 增加第二轮断言（两轮各重绑 1 次，共 2 次） |
+| 2 | 轮询与事件交错时 `tunMiss == limit` 可能漏触发 OnFatal | 轮询先把 `tunMiss` 推到 1~2，事件把它推到 2~3，而 fast 路径 `limit=1`，相等判断永远不成立 | 改 `>=`，加 `fatalSent` 只报一次，适配器恢复时复位；新增 `TestNetTickFatalOnceAcrossPollAndEvent`（轮询→事件→事件→轮询，OnFatal 恰好 1 次） |
+
+修复后实测：`TestWatchNetEventsDebounces` PASS（两轮重绑，`事件 → 重绑 768ms`）、`TestNetTickFatalOnceAcrossPollAndEvent` PASS、`-race`（tun + platform，4.8s/3.4s）通过、`go test ./internal/...` 全绿。

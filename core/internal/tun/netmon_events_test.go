@@ -94,6 +94,61 @@ func TestWatchNetEventsDebounces(t *testing.T) {
 	if n := sink.countContains("出口网卡变化"); n != 1 {
 		t.Fatalf("5 条事件应合并成 1 次重绑，实际 %d 次", n)
 	}
+
+	// 第二轮：审核抓到的 bug 就在这里——首轮去抖触发后若只清 debC 不清 deb，
+	// 后续事件只 Reset 而不再挂 debC，换网从此永久失效。
+	netx.BindToInterface(real + 12346) // 再制造一次失效
+	for i := 0; i < 3; i++ {
+		ch <- platform.Event{Kind: platform.EventInterfaceChange, At: time.Now()}
+		time.Sleep(50 * time.Millisecond)
+	}
+	deadline2 := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline2) {
+		if netx.BoundInterface() == real && sink.countContains("出口网卡变化") >= 2 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := netx.BoundInterface(); got != real {
+		t.Fatalf("第二轮事件没有重绑（当前 %d，期望 %d）——去抖只工作一次", got, real)
+	}
+	if n := sink.countContains("出口网卡变化"); n != 2 {
+		t.Fatalf("两轮事件应各重绑 1 次（共 2），实际 %d 次", n)
+	}
+}
+
+// 轮询先累加 tunMiss、事件后到（fast，limit=1）也必须触发 OnFatal，且只触发一次。
+func TestNetTickFatalOnceAcrossPollAndEvent(t *testing.T) {
+	real, err := physicalInterfaceIndex()
+	if err != nil {
+		t.Skipf("当前环境探测不到物理出口，跳过: %v", err)
+	}
+	defer netx.BindToInterface(0)
+	netx.BindToInterface(real) // 绑定正常，排除重绑干扰
+
+	var fatal int
+	tu := &Tun{
+		cfg: Config{
+			Name: "pv-tun-does-not-exist",
+			Logf: t.Logf,
+			OnFatal: func(string) {
+				fatal++
+			},
+		},
+		done: make(chan struct{}),
+	}
+	st := &netWatchState{}
+
+	tu.netTick(st, false, time.Time{}) // tunMiss = 1
+	tu.netTick(st, true, time.Time{})  // tunMiss = 2，limit=1：必须触发
+	if fatal != 1 {
+		t.Fatalf("轮询+事件交错后应触发 1 次 OnFatal，实际 %d", fatal)
+	}
+	tu.netTick(st, true, time.Time{}) // 不应重复触发
+	tu.netTick(st, false, time.Time{})
+	if fatal != 1 {
+		t.Fatalf("OnFatal 重复触发，实际 %d 次", fatal)
+	}
 }
 
 func (s *logSink) countContains(sub string) int {

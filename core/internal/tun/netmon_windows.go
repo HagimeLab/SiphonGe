@@ -114,7 +114,11 @@ func (t *Tun) watchNetEvents(events <-chan platform.Event) {
 			}
 
 		case <-debC:
+			// 关键：deb 与 debC 必须一起清空。只清 debC 而保留 deb，
+			// 下一轮事件会走 else 分支只 Reset 而不重新挂 debC，去抖从此永不触发
+			//（审核在 27aceae 抓到的问题，回归测试：TestWatchNetEventsDebounces 第二轮）。
 			debC = nil
+			deb = nil
 			t.netTick(st, true, evAt)
 
 		case <-tick.C:
@@ -132,6 +136,7 @@ func (t *Tun) watchNetEvents(events <-chan platform.Event) {
 type netWatchState struct {
 	noNet     int
 	tunMiss   int
+	fatalSent bool
 	lastRoute time.Time
 }
 
@@ -173,7 +178,11 @@ func (t *Tun) netTick(st *netWatchState, fast bool, at time.Time) {
 		if fast {
 			limit = 1 // 事件路径：删网卡一定伴随事件，不需要再等两轮
 		}
-		if st.tunMiss == limit {
+		// 用 >= 而不是 ==：轮询可能先把 tunMiss 推到 1~2，随后事件把它推到 2~3，
+		// 而此时 limit 已是 1，用 == 会跳过 OnFatal（审核在 27aceae 抓到的第二个问题）。
+		// fatalSent 保证只报一次，适配器恢复时复位。
+		if st.tunMiss >= limit && !st.fatalSent {
+			st.fatalSent = true
 			msg := "TUN 网卡 " + t.cfg.Name + " 已消失（睡眠唤醒或网卡驱动重置），当前分流已失效"
 			t.logf("[TUN] %s", msg)
 			if t.cfg.OnFatal != nil {
@@ -185,6 +194,7 @@ func (t *Tun) netTick(st *netWatchState, fast bool, at time.Time) {
 			t.logf("[TUN] TUN 网卡已恢复")
 		}
 		st.tunMiss = 0
+		st.fatalSent = false
 	}
 }
 
