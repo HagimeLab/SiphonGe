@@ -9,9 +9,9 @@
 
 | 位置 | 说明 |
 | --- | --- |
-| `kernel/internal/tun/tun_fd.go` | `newFDDevice(fd)`，无 build tag，吃任意 fd |
-| `kernel/internal/tun/tun_swap.go` | `(*Tun).ReplaceFD(fd)` |
-| `kernel/internal/tun/external_fd_other.go` | 当前 `ExternalFD = false` |
+| `Linux-core/internal/tun/tun_fd.go` | `newFDDevice(fd)`，无 build tag，吃任意 fd |
+| `Linux-core/internal/tun/tun_swap.go` | `(*Tun).ReplaceFD(fd)` |
+| `Linux-core/internal/tun/external_fd_other.go` | 当前 `ExternalFD = false` |
 
 ## 开工时必须动的地方
 

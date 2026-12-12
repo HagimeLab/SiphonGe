@@ -29,7 +29,7 @@ $tpl     = Join-Path $root 'bin\config.template.yaml'
 $local   = Join-Path $root 'bin\config.yaml'
 $py      = 'python'   # 走 PATH；Get-Command 在 AppExecutionAlias 上取不到 .Source
 
-if (-not (Test-Path $coreExe)) { throw "缺少 bin\siphonge-core.exe，先从 kernel 构建" }
+if (-not (Test-Path $coreExe)) { throw "缺少 bin\siphonge-core.exe，先跑 build\build-core.ps1（从 Windows-core 编译）" }
 if (-not (Test-Path $tpl) -and -not $WithLocalConfig) {
     throw "缺少 bin\config.template.yaml；禁止把含订阅凭证的 bin\config.yaml 打进分发产物"
 }

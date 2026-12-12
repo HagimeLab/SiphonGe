@@ -4,7 +4,7 @@
 # 而 siphonge-core 是 Go 编译出来的二进制。把两者分开，改 UI 的人不必装 Go，
 # 改内核的人也不必碰 PyInstaller。
 #
-# 内核来源：SiphonGe-Windows\Windows-core\（SiphonGe-core 的平台副本）。
+# 内核来源：SiphonGe-Windows\Windows-core\（Windows 端自有内核，直接改这里）。
 # 这里已经不再有 siphonge-svc：服务守护、系统代理、建网卡全归平台层，
 # 内核只提供数据面，TUN 通过外部 fd 接入。
 #

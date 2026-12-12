@@ -9,7 +9,7 @@ Windows 完全体分支：内核 + PyQt6 桌面壳 + 打包链路。
 
 ```
 SiphonGe-Windows/
-├── kernel/                 上游内核副本（sync-kernel.ps1 生成，勿手改）
+├── Windows-core/           Windows 内核（本端自有，构建源）
 ├── app/                    桌面端源码
 │   ├── main.py             入口：单实例 / 托盘 / 主窗口
 │   ├── core_client.py      控制面 REST + SSE 客户端（纯标准库）
@@ -77,19 +77,22 @@ mode after patch: global → 恢复 rule
 - **单实例保护缺失**：重复启动会开两个窗口（托盘图标同理）。
 - `app/` 未做自动化测试，行为靠离屏渲染 + 打包存活 + 上面的接口联调验证。
 
-## 内核同步
+## 内核
 
-`kernel/` 是上游 `D:\desktop\代理组件\SiphonGe` 的只读副本，版本记在 `kernel/KERNEL-COMMIT`：
+`Windows-core/` 是 Windows 端自己的内核，直接在这里改，不再有"同步覆盖"。
+基线来源与时间记在 `Windows-core/KERNEL-COMMIT`（source / commit / dirty / synced_at），
+只作追溯用，不影响构建。
 
 ```powershell
-& D:\desktop\代理组件\tools\sync-kernel.ps1 -Only Windows
+.\build\build-core.ps1          # 从 Windows-core 编 siphonge-core.exe 并同步进 dist
 ```
 
-要改内核逻辑，去上游仓库改，再同步下来；直接改 `kernel/` 会在下次同步被覆盖。
+需要吸收上游 `SiphonGe-core` 的修复时，用三方合并（base = `KERNEL-COMMIT` 里的 commit）合进来，
+冲突人工解决，不整目录覆盖。
 
-升级内核后重新打包（`bin/` 里的 exe 从 `kernel` 构建）：
+手工编译等价于：
 
 ```powershell
-cd kernel
-go build -trimpath -ldflags "-s -w" -o ..\bin\siphonge-core.exe .\cmd\siphonge-core
+cd Windows-core
+go build -trimpath -ldflags "-s -w" -o bin\siphonge-core.exe .\cmd\siphonge-core
 ```

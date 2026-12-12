@@ -7,8 +7,8 @@ Android 完全体分支：VpnService 壳 + gomobile 桥 + Compose 首页。
 
 ```
 SiphonGe-Android/
-├── kernel/                      上游内核副本（勿手改）
-├── bridge/                      gomobile bind 入口（独立 module，replace 到 ../kernel）
+├── Android-core/                Android 内核（本端自有，独立演进）
+├── bridge/                      gomobile bind 入口（独立 module，replace 到 ../Android-core）
 │   ├── bridge.go                Init/AttachFD/Start/ReplaceFD/ResetNetwork/Stop
 │   └── go.mod
 ├── app/

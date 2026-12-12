@@ -4,35 +4,37 @@
 
 ```
 SiphonGe/
-├── core/                 # 内核本体：数据面、规则、DNS、控制面 API
+├── SiphonGe-core/        # 上游内核：数据面、规则、DNS、控制面 API（补丁来源）
 ├── SiphonGe-Windows/     # 桌面端：PyQt6 壳 + 打包链路（可运行）
+│   └── Windows-core/     # Windows 端内核（本端自有）
 ├── SiphonGe-Android/     # 移动端：gomobile 桥 + VpnService + Compose
-├── SiphonGe-Linux/       # Linux 端：占位（未开工）
-└── tools/
-    └── sync-kernel.ps1   # core/ → 各平台 kernel/ 的单向同步
+│   └── Android-core/     # Android 端内核（本端自有）
+└── SiphonGe-Linux/       # Linux 端：占位（未开工）
+    └── Linux-core/       # Linux 端内核（本端自有）
 ```
 
 ## 分支模型
 
-内核只有一份真源：`core/`。三份平台工程各自带一份 `kernel/` 只读副本，
-用 `tools/sync-kernel.ps1` 从 `core/` 单向刷下来，每次同步在副本里写
-`KERNEL-COMMIT`（source / commit / dirty / synced_at）。
+三端各自持有**自己的内核**（`Windows-core` / `Android-core` / `Linux-core`），
+按各系统的适配与优化直接在该端修改、独立演进，互不覆盖。
 
-平台层只依赖内核的公开面（控制面 REST、`tun`/`netx` 的接入点），不反向改 `kernel/`。
-要改内核逻辑，改 `core/`，再同步。
-
-```powershell
-.\tools\sync-kernel.ps1                # 三份全同步
-.\tools\sync-kernel.ps1 -Only Windows
-```
+`SiphonGe-core/` 是共用的上游内核，只当**补丁来源**：它修好的通用问题要吸收时，
+以 `KERNEL-COMMIT` 里的 commit 为 base 做三方合并（base / 本次平台改动 / 新上游），
+冲突人工解决。没有"整目录同步覆盖"这回事。
 
 ## 各份构建
 
-内核：
+各端只编自己的内核：
 
 ```powershell
-cd core
-go build -trimpath -ldflags "-s -w" -o bin\siphonge-core.exe .\cmd\siphonge-core
+.\SiphonGe-Windows\build\build-core.ps1     # Windows-core → bin\siphonge-core.exe
+.\SiphonGe-Android\build\build-bridge.ps1   # bridge（replace ../Android-core）→ app\libs\bridge.aar
+```
+
+上游内核单独验证时：
+
+```powershell
+cd SiphonGe-core
 go test ./...
 ```
 
