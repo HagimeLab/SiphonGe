@@ -60,7 +60,7 @@ function Get-Recovery {
         raw        = $txt
     }
 }
-function Get-Status { try { return ((& $svcExe -ctl status 2>$null | Out-String) | ConvertFrom-Json) } catch { return $null } }
+function Get-Status { try { return ((& $svcExe -ctl status 2>$null | Out-String -Width 8192) | ConvertFrom-Json) } catch { return $null } }
 function Egress {
     $c = 0
     for ($i = 0; $i -lt 4; $i++) {
@@ -197,3 +197,4 @@ finally {
     Write-Host ("服务启动策略验收: {0}；证据 {1}" -f $(if ($result.pass) { 'PASS' } else { 'FAIL' }), $OutFile)
 }
 if (-not $result.pass) { exit 1 }
+

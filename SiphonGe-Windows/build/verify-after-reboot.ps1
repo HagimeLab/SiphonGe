@@ -26,7 +26,7 @@ if (-not $ExpectBuild) {
 }
 
 function Get-Status {
-    $raw = & $svcExe -ctl status 2>$null | Out-String
+    $raw = & $svcExe -ctl status 2>$null | Out-String -Width 8192
     if (-not $raw.Trim()) { return $null }
     try { return ($raw | ConvertFrom-Json) } catch { return $null }
 }
@@ -105,3 +105,4 @@ Write-Host ("重启后验证: {0}" -f $(if ($report.pass) { 'PASS' } else { 'FAI
 if ($problems.Count) { $problems | ForEach-Object { Write-Host (" - " + $_) } }
 Write-Host ("证据: " + $OutFile)
 if (-not $report.pass) { exit 1 }
+

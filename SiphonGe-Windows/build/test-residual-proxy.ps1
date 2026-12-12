@@ -48,7 +48,7 @@ function Wait-Ready([int]$t = 45) {
     return (Get-Status)
 }
 function Get-Status {
-    try { return ((& $svcExe -ctl status 2>$null | Out-String) | ConvertFrom-Json) } catch { return $null }
+    try { return ((& $svcExe -ctl status 2>$null | Out-String -Width 8192) | ConvertFrom-Json) } catch { return $null }
 }
 function Proxy { $p = Get-ItemProperty $regPath; [pscustomobject]@{ enable = [int]$p.ProxyEnable; server = "$($p.ProxyServer)" } }
 function Egress {
@@ -204,3 +204,4 @@ finally {
     Write-Host ("残留代理用例: {0}；证据 {1}" -f $(if ($result.pass) { 'PASS' } else { 'FAIL' }), $OutFile)
 }
 if (-not $result.pass) { exit 1 }
+

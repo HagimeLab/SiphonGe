@@ -42,7 +42,7 @@ function Wait-SvcState([string]$want, [int]$timeoutSec = 40) {
 
 function Get-Status {
     try {
-        $raw = & $svcExe -ctl status 2>$null | Out-String
+        $raw = & $svcExe -ctl status 2>$null | Out-String -Width 8192
         return ($raw | ConvertFrom-Json)
     } catch { return $null }
 }
@@ -105,10 +105,27 @@ function Add-Case($name, $ok, $steps, $before, $after, $notes) {
     }
     $tag = if ($ok) { 'PASS' } else { 'FAIL' }
     Write-Host ("[{0}] {1}" -f $tag, $name)
+    Save-Partial
+}
+
+# 每完成一个用例就落一次盘：即使后面的阶段异常退出，也能留下已完成部分的证据，
+# 不会只剩一个 exit code（这是上一轮 15:44 那次"全 PASS 却没有 JSON"的直接教训）。
+function Save-Partial {
+    $snap = [pscustomobject]@{
+        generated_at = (Get-Date).ToString('o')
+        host = $env:COMPUTERNAME
+        partial = $true
+        pass = @($script:cases | Where-Object pass).Count
+        total = $script:cases.Count
+        cases = $script:cases
+    }
+    try { $snap | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $OutFile -Encoding utf8 }
+    catch { "[persist-fail] $($_.Exception.GetType().FullName): $($_.Exception.Message)" | Add-Content -LiteralPath (Join-Path $env:TEMP 'sg-lifecycle-persist.log') -Encoding utf8 }
 }
 
 try {
     # ---------- T1 GUI 未运行，服务独立工作 ----------
+    Write-Host ("[stage] T1 start " + (Get-Date -Format "HH:mm:ss"))
     $before = Snapshot 'T1-before'
     $py = @(Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" -ErrorAction SilentlyContinue)
     $st = Get-Status
@@ -133,6 +150,7 @@ try {
     ) $t1 (Snapshot 'T1-after') '否'
 
     # ---------- T3 recovery_blocked 启动不接管系统代理 ----------
+    Write-Host ("[stage] T3 start " + (Get-Date -Format "HH:mm:ss"))
     $before = Snapshot 'T3-before'
     $stash = Join-Path $tmp 'config-stash'
     New-Item -ItemType Directory -Path $stash -Force | Out-Null
@@ -172,6 +190,7 @@ try {
     Start-Sleep -Seconds 3
 
     # ---------- T4 卸载 → 核对 → 重装 ----------
+    Write-Host ("[stage] T4 start " + (Get-Date -Format "HH:mm:ss"))
     $before = Snapshot 'T4-before'
     $uninstallOut = (& $svcExe -uninstall 2>&1 | Out-String)
     Start-Sleep -Seconds 1
@@ -198,6 +217,7 @@ try {
         "重装后 StartType=delayed:$startDelayed，readiness=$($after.readiness)，egress=$($after.egress_http)"
     ) $before $after '否'
 
+    Write-Host ("[stage] summary start " + (Get-Date -Format "HH:mm:ss"))
     $summary = [pscustomobject]@{
         generated_at = (Get-Date).ToString('o')
         host = $env:COMPUTERNAME
@@ -205,10 +225,16 @@ try {
         pass = @($cases | Where-Object pass).Count
         total = $cases.Count
     }
-    $summary | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $OutFile -Encoding utf8
+    try { $summary | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $OutFile -Encoding utf8 } catch { Write-Host ("[summary-fail] " + $_.Exception.GetType().FullName + ": " + $_.Exception.Message); throw }
     Write-Host ("结果: {0}/{1} PASS，证据 {2}" -f $summary.pass, $summary.total, $OutFile)
     if ($summary.pass -ne $summary.total) { exit 1 }
 }
 finally {
+    # 退出前再保底落一次已完成用例：中途异常时不至于只剩一个 exit code。
+    Save-Partial
     Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
 }
+
+
+
+
