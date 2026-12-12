@@ -1,13 +1,15 @@
 # 重启后验证：Service 是否真的把网络恢复回来（需管理员）
 #
-# 判定不看 SCM 的 RUNNING，而是看四件事同时成立：
+# 判定不看 SCM 的 RUNNING，而是看五件事同时成立：
 #   1. 服务在本次开机后自己起来了（不是用户手动 start）
 #   2. 内核控制面可达且拿到真实 mixed 端口
 #   3. 系统代理确实指向本服务（或 TUN 已开）
 #   4. 经代理真实出网 204
+#   5. 运行的 build_version 等于待验收版本（否则这次重启不算该版本的回归证据）
 # 另核对：配置与 last-good 未被改动、没有残留事务、开机日志里有无恢复动作。
 param(
-    [string]$OutFile = (Join-Path $PSScriptRoot ("..\docs\windows\reboot-verify-{0}.json" -f (Get-Date -Format 'yyyyMMdd-HHmmss')))
+    [string]$OutFile = (Join-Path $PSScriptRoot ("..\docs\windows\reboot-verify-{0}.json" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))),
+    [string]$ExpectBuild = ''   # 待验收版本；留空则取当前 git HEAD
 )
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
@@ -18,6 +20,10 @@ $cfgPath = 'D:\desktop\代理组件\SiphonGe\SiphonGe-Windows\dist\SiphonGe\bin\
 $stateDir = 'C:\ProgramData\SiphonGe\state'
 $cfgDir = 'C:\ProgramData\SiphonGe\config'
 $svcLog = 'C:\ProgramData\SiphonGe\siphonge-svc.log'
+
+if (-not $ExpectBuild) {
+    $ExpectBuild = (& git -C 'D:\desktop\代理组件\SiphonGe' rev-parse --short HEAD).Trim()
+}
 
 function Get-Status {
     $raw = & $svcExe -ctl status 2>$null | Out-String
@@ -59,6 +65,8 @@ if (Test-Path $svcLog) {
     } | Select-Object -Last 30
 }
 
+$runningBuild = if ($status) { $status.versions.build_version } else { '' }
+
 $problems = @()
 if (-not $svc -or $svc.Status -ne 'Running') { $problems += "服务未运行（$($svc.Status)）" }
 if (-not $status) { $problems += 'IPC 不可达：服务起来了但控制面没起来' }
@@ -68,6 +76,9 @@ else {
 }
 if ($egress -ne 204) { $problems += "经代理出网失败（$egress）" }
 if ($qc -notmatch 'DELAYED') { $problems += 'StartType 不是 delayed-auto（本次开机自恢复的实验前提没成立）' }
+if ($status -and $runningBuild -ne $ExpectBuild) {
+    $problems += "运行版本 build=$runningBuild 与待验收版本 $ExpectBuild 不一致：这次重启不能当作该版本的重启回归证据"
+}
 if (Test-Path (Join-Path $stateDir 'config.transaction')) { $problems += '存在未完成配置事务' }
 if (Test-Path (Join-Path $stateDir 'tun.transaction')) { $problems += '存在未完成 TUN 事务' }
 
@@ -75,6 +86,8 @@ $report = [ordered]@{
     generated_at   = $now.ToString('o')
     boot_time      = $boot.ToString('o')
     uptime_minutes = [math]::Round(($now - $boot).TotalMinutes, 1)
+    expect_build   = $ExpectBuild
+    build_version  = $runningBuild
     pass           = ($problems.Count -eq 0)
     problems       = $problems
     service        = @{ state = "$($svc.Status)"; qc = $qc; failure = $fail }

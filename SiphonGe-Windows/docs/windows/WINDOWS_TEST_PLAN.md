@@ -222,4 +222,16 @@ icacls C:\ProgramData\SiphonGe\config\backups
 | 防回退闸门 | `go test -run TestInstallServiceDelayedAutoStartGuard` | 改回 StartManual 必须 FAIL |
 | 残留 + 无会话 | `build\test-residual-proxy.ps1 -ExpectBuild <sha>` | 场景 A/B 均 PASS，`build_version` 等于待验收版本 |
 
-结果与证据见本节表格下方（实机执行后补）。
+**实测结果（2026-12-12，运行版本 a3dd01c）**
+
+| 用例 | 结果 | 证据 |
+| --- | --- | --- |
+| 安装/重装/迁移/副作用/出网 | 5/5 PASS | `docs\windows\service-policy-20261212-152518.json` |
+| 残留代理 + 用户会话不可读 | 2/2 PASS | `docs\windows\residual-proxy-20261212-152919.json` |
+| 生命周期（T1 进程数=0 / T3 blocked / T4 重装即 delayed） | 3/3 PASS | `docs\windows\lifecycle-20261212-152940.json` |
+| Go 单测（含防回退闸门） | 46 PASS / 0 FAIL | `go test ./cmd/siphonge-svc/ -count=1 -v` |
+
+判定口径修正：Windows 关闭代理只改 `ProxyEnable`、保留 `ProxyServer` 字符串，因此三个脚本统一改为
+"按是否生效判定"，禁用态下的残留字符串只记录；服务侧 `sanitizeDisabledProxy` 保证这种残留在快照里
+按"未设置"保存（仅当地址恰为本服务端口）。
+
