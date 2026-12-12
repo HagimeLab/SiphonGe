@@ -413,6 +413,15 @@ func (h *handler) startIPCLocked() {
 	log.Printf("IPC 已监听 %s", opt.ipcPath)
 }
 
+// setIPCServer 同步 h.ipc（会话 ACL 关闭/重建时用）。
+// 注意锁顺序：调用方持有 ipcACLMu，这里再取 h.mu；反方向（h.mu → ipcACLMu）
+// 在代码里不存在，所以不会死锁。
+func (h *handler) setIPCServer(s *ipcServer) {
+	h.mu.Lock()
+	h.ipc = s
+	h.mu.Unlock()
+}
+
 // core 返回访问内核控制面的客户端。
 func (h *handler) core() *coreAPI { return newCoreAPI(opt.api, opt.secret) }
 

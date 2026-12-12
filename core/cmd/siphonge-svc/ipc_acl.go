@@ -325,12 +325,25 @@ func ipcListenerAlive() bool {
 func closeIPCForUsers(reason string) {
 	ipcACLMu.Lock()
 	defer ipcACLMu.Unlock()
+	closeIPCForUsersLocked(reason)
+}
+
+// closeIPCForUsersLocked 关闭监听 + 所有已建立的连接（P1-G：只关 listener 挡不住旧连接），
+// 删除套接字文件，并同步 handler.ipc（P1-H：shutdown 读的是 h.ipc）。
+func closeIPCForUsersLocked(reason string) {
 	if ipcSrvRef != nil {
-		_ = ipcSrvRef.ln.Close()
+		if ipcSrvRef.srv != nil {
+			_ = ipcSrvRef.srv.Close() // 关 listener 且立即终止活跃连接
+		} else if ipcSrvRef.ln != nil {
+			_ = ipcSrvRef.ln.Close()
+		}
 		ipcSrvRef = nil
 	}
 	if ipcSockPath != "" {
 		_ = os.Remove(ipcSockPath)
+	}
+	if ipcHandler != nil {
+		ipcHandler.setIPCServer(nil)
 	}
 	log.Printf("session_acl_closed：%s", reason)
 }
@@ -352,8 +365,29 @@ func reopenIPCIfClosedLocked(sid string) error {
 		return err
 	}
 	ipcSrvRef = s
+	ipcHandler.setIPCServer(s) // P1-H：让 shutdown 也能关到这个新实例
 	go s.Run()
 	return nil
+}
+
+// commitSessionAuthorization 是"会话授权 + 必要时重建监听"的唯一事务入口（P1-I）：
+// 同一把锁、同一代次；监听已在跑就只写一次 ACL，写不动就立即关闭监听；
+// 监听不在则按确认 sid 走"先授权后 listen"。
+func commitSessionAuthorization(gen uint64, sid string) error {
+	ipcACLMu.Lock()
+	defer ipcACLMu.Unlock()
+	if atomic.LoadUint64(&sessionGen) != gen {
+		return errStaleSessionGen
+	}
+	if ipcSrvRef != nil {
+		if err := hardenIPCFn(ipcDirPath, ipcSockPath, sid); err != nil {
+			// ACL 状态无法确认：不能再让这个监听继续服务
+			closeIPCForUsersLocked(fmt.Sprintf("DACL 更新失败，关闭监听: %v", err))
+			return err
+		}
+		return nil
+	}
+	return reopenIPCIfClosedLocked(sid)
 }
 
 // stableSID 连续两次读数一致才认为稳定；rounds 轮都不一致返回 ("", false)。
@@ -442,7 +476,8 @@ func recheckOnce(gen uint64) bool {
 		if !stable {
 			continue
 		}
-		err := commitSessionACL(gen, sid)
+		// 单一事务：已运行的就只写一次 ACL（失败即关监听），没运行的先授权再 listen。
+		err := commitSessionAuthorization(gen, sid)
 		if errors.Is(err, errStaleSessionGen) {
 			return true
 		}
@@ -450,33 +485,11 @@ func recheckOnce(gen uint64) bool {
 			log.Printf("session_acl_update_failed（后台重试）: %v", err)
 			continue
 		}
-		if err := commitCloseOrReopen(gen, sid); err != nil {
-			if errors.Is(err, errStaleSessionGen) {
-				return true
-			}
-			log.Printf("session_acl_update_failed（重建 IPC）: %v", err)
-			continue
-		}
 		log.Printf("session_acl_recovered：%s", sid)
 		return true
 	}
 	log.Printf("session_acl_unstable：后台重新核对 %d 次仍未恢复，继续保持收紧状态", recheckAttempts)
 	return true
-}
-
-// commitCloseOrReopen 在锁内重建监听，全程受 generation 校验保护（P1-E）。
-// 监听不存在时由 newIPCServer 用已确认的 sid 先授权、回读通过后才 listen；
-// 监听已存在则只重写 DACL（已有监听，不存在"先开放"问题）。
-func commitCloseOrReopen(gen uint64, sid string) error {
-	ipcACLMu.Lock()
-	defer ipcACLMu.Unlock()
-	if atomic.LoadUint64(&sessionGen) != gen {
-		return errStaleSessionGen
-	}
-	if ipcSrvRef != nil {
-		return hardenIPCFn(ipcDirPath, ipcSockPath, sid)
-	}
-	return reopenIPCIfClosedLocked(sid)
 }
 
 // hardenSnapshot 给事务快照文件本身设置精确 DACL（只有 SYSTEM/Administrators）。

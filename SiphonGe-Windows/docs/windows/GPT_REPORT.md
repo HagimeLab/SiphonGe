@@ -861,3 +861,31 @@ Host：test_host_peer.py 22/22
 
 - 真实注销 A → 登录 B / 快速 A↔B 的 SCM 事件序列：仍需人工演练（会中断当前会话）。
 - IPv6 `::1` 真实调用者、开机未登录场景：同前。
+
+### 9.12.11 aclx6（基线 25fee65）：P1-G 撤权关连接 + P1-H 实例同步 + P1-I 单一事务
+
+**改动**
+
+1. **P1-G**：`closeIPCForUsersLocked` 改用 `ipcSrvRef.srv.Close()`（关 listener + 终止所有活跃 HTTP 连接），不再只关 listener；已建立的连接会立即断开，旧会话无法继续调用接口。
+2. **P1-H**：新增 `handler.setIPCServer()`，关闭时把 `h.ipc` 置 nil、重建时指向新实例；`shutdown()` 读到的始终是当前实例，不会关旧实例、删新实例的套接字。
+3. **P1-I**：新增 `commitSessionAuthorization(gen, sid)` 作为唯一事务入口——同一把锁 + 同一代次；监听在跑就只写一次 ACL，写/回读失败立即 `closeIPCForUsersLocked`（关监听 + 关连接 + 删文件）；监听不在则按已确认 SID 先授权再 listen。`recheckOnce` 不再先写 ACL 再独立重建（去掉重复写入与"失败不关闭"的路径）。
+4. 测试补强：`TestRecheckSchedulerKeepsNewestRequest` 改为同步屏障（A 阻塞在重试中，B 才到达），严格证明旧任务不吞新代次。
+
+**证据**
+
+```
+Go（提权）全绿：
+  TestIPCCloseAndReopenRealListener → 启动可连、h.ipc 指向实例；
+    关闭后文件删除、连接被拒、已建立连接被终止（非超时）、h.ipc==nil；
+    重建后可连且 h.ipc 指向新实例
+  TestCommitAuthorizationClosesListenerOnACLFault → 运行中注入 sock-read：
+    返回错误、监听关闭、套接字删除、不可连接
+  TestRecheckOnceRespectsGeneration / TestRecheckSchedulerKeepsNewestRequest（同步屏障）
+  其余（ExactDACL / StableSID / CommitSessionACLGeneration / Monotonic /
+    CloseIPCForUsersState / NormalizeTxSHA / SessionSwitchFaultRealIPC）全 PASS
+Host：test_host_peer.py 22/22
+回归：config-tx 12/12（182042）、crossaccount 10/10（182225）、session-acl 10/10（182226）
+部署：build_version=aclx6、service RUNNING
+```
+
+**仍未验证**：真实注销 A→登录 B / 快速 A↔B 的 SCM 序列（人工演练）；IPv6 `::1`、开机未登录。

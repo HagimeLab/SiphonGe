@@ -229,6 +229,8 @@ func withRecheckFake(t *testing.T, probeSID string) {
 func TestRecheckOnceRespectsGeneration(t *testing.T) {
 	rec := withACLFake(t)
 	withRecheckFake(t, "S-1-5-21-9-9-9-1003")
+	// 监听"已在运行"：走只写 ACL 的分支（真实恢复里没有监听时会先重建再授权）
+	ipcSrvRef = &ipcServer{}
 	_ = rec
 
 	const (
@@ -254,31 +256,39 @@ func TestRecheckOnceRespectsGeneration(t *testing.T) {
 	}
 }
 
-// TestRecheckSchedulerKeepsNewestRequest：A 的重试还在跑时 B 到来，
-// B 不能被全局 running 标记吞掉；旧任务退出后必须执行 B 的请求。
+// TestRecheckSchedulerKeepsNewestRequest：用同步屏障严格证明时序——
+// A 已进入重试并阻塞时 B 才到达；A 退出后 B 的请求必须被执行（不能被 running 标记吞掉）。
 func TestRecheckSchedulerKeepsNewestRequest(t *testing.T) {
-	rec := withACLFake(t)
-	rec.failAny = true // 让每次写入都失败，任务会一直重试
+	_ = withACLFake(t)
 	withRecheckFake(t, "S-1-5-21-9-9-9-2002")
 
 	sidB := "S-1-5-21-9-9-9-2002"
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	probes := make(chan struct{}, 4)
+	var once sync.Once
+	recheckPause = func() {
+		once.Do(func() { close(entered) })
+		<-release
+	}
+	recheckProbe = func() (string, bool) {
+		probes <- struct{}{}
+		return sidB, true
+	}
+
 	gA := bumpSessionGen()
 	scheduleSessionRecheck(gA)
+	<-entered // A 确实已经进入重试（此时 A 阻塞在 pause）
 	gB := bumpSessionGen()
-	scheduleSessionRecheck(gB)
+	scheduleSessionRecheck(gB) // B 到达时 A 仍在跑
+	close(release)             // 放行 A
 
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if rec.attempted(sidB) {
-			// B 的请求确实被执行过，且因为注入失败没有落盘
-			if rec.count() != 0 {
-				t.Fatalf("失败时不得留下任何成功写入，实际 %d 次、最后 %q", rec.count(), rec.last())
-			}
-			return
-		}
-		time.Sleep(20 * time.Millisecond)
+	select {
+	case <-probes:
+		// B 的探测被执行：说明 B 的请求没有被丢弃
+	case <-time.After(3 * time.Second):
+		t.Fatal("B 代次的重试请求被丢弃了")
 	}
-	t.Fatal("B 代次的重试请求被丢弃了")
 }
 
 // TestSessionSwitchFaultRealIPC 用真实 DACL + 真实监听验证 P1-C/P1-E 联合行为：
@@ -387,31 +397,50 @@ func TestIPCCloseAndReopenRealListener(t *testing.T) {
 		t.Fatalf("首次启动 IPC 失败: %v", err)
 	}
 	ipcHandler, ipcSrvRef = h, s
+	h.setIPCServer(s) // 与 startIPCLocked 一致
 	go s.Run()
 	t.Cleanup(func() {
 		if ipcSrvRef != nil {
-			_ = ipcSrvRef.ln.Close()
+			if ipcSrvRef.srv != nil {
+				_ = ipcSrvRef.srv.Close()
+			} else if ipcSrvRef.ln != nil {
+				_ = ipcSrvRef.ln.Close()
+			}
 		}
 	})
 
-	// 1) 正常状态可连接
+	// 1) 正常状态可连接；h.ipc 必须指向同一实例（P1-H）
 	c, err := net.Dial("unix", p)
 	if err != nil {
 		t.Fatalf("启动后应可连接: %v", err)
 	}
-	_ = c.Close()
+	if h.ipc != s {
+		t.Fatal("启动后 h.ipc 必须指向当前实例")
+	}
 
-	// 2) 关闭：文件删除 + 不可连接
+	// 2) 关闭：文件删除 + 不可连接 + 已建立的连接被终止（P1-G）+ h.ipc 清空（P1-H）
 	closeIPCForUsers("单测关闭")
 	if fileExists(p) {
 		t.Fatal("关闭后必须删除套接字文件")
 	}
+	if err := c.SetReadDeadline(time.Now().Add(2 * time.Second)); err == nil {
+		buf := make([]byte, 16)
+		if _, rerr := c.Read(buf); rerr == nil {
+			t.Fatal("关闭后已有连接必须被终止")
+		} else if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
+			t.Fatal("连接仍然存活（读超时），说明 srv.Close 没有生效")
+		}
+	}
+	_ = c.Close()
 	if c, err := net.Dial("unix", p); err == nil {
 		_ = c.Close()
 		t.Fatal("关闭后不得再接受连接")
 	}
+	if h.ipc != nil {
+		t.Fatal("关闭后 h.ipc 必须为 nil")
+	}
 
-	// 3) 重新开放（先授权后监听）：可连接
+	// 3) 重新开放（先授权后监听）：可连接 + h.ipc 指向新实例
 	if err := reopenIPCIfClosedLocked(""); err != nil {
 		t.Fatalf("重新开放失败: %v", err)
 	}
@@ -420,6 +449,59 @@ func TestIPCCloseAndReopenRealListener(t *testing.T) {
 		t.Fatalf("重新开放后应可连接: %v", err)
 	}
 	_ = c2.Close()
+	if h.ipc == nil || h.ipc != ipcSrvRef {
+		t.Fatal("重新开放后 h.ipc 必须指向新实例")
+	}
+}
+
+// TestCommitAuthorizationClosesListenerOnACLFault（P1-I）：监听已经在跑时
+// ACL 写入/回读失败，必须关闭这个监听（而不是写完就返回错误继续服务）。
+func TestCommitAuthorizationClosesListenerOnACLFault(t *testing.T) {
+	if !runningElevated() {
+		t.Skip("需要提权才能写入 DACL")
+	}
+	me := sidForSessionTest()
+	if me == "" {
+		t.Skip("取不到会话 SID")
+	}
+	oldSrv, oldHandler, oldSock, oldDir := ipcSrvRef, ipcHandler, ipcSockPath, ipcDirPath
+	oldGen := atomic.LoadUint64(&sessionGen)
+	oldFn := hardenIPCFn
+	t.Cleanup(func() {
+		ipcSrvRef, ipcHandler, ipcSockPath, ipcDirPath = oldSrv, oldHandler, oldSock, oldDir
+		atomic.StoreUint64(&sessionGen, oldGen)
+		hardenIPCFn = oldFn
+		setFaultOverride("ipc-acl-sock-read", false)
+		if ipcSrvRef != nil {
+			_ = ipcSrvRef.ln.Close()
+			ipcSrvRef = nil
+		}
+	})
+
+	p := shortSock(t, "ie")
+	h := &handler{}
+	s, err := newIPCServer(h, p, "")
+	if err != nil {
+		t.Fatalf("启动 IPC 失败: %v", err)
+	}
+	ipcHandler, ipcSrvRef = h, s
+	go s.Run()
+
+	setFaultOverride("ipc-acl-sock-read", true)
+	gen := bumpSessionGen()
+	if err := commitSessionAuthorization(gen, me); err == nil {
+		t.Fatal("注入 DACL 回读失败时必须返回错误")
+	}
+	if ipcSrvRef != nil {
+		t.Fatal("已运行监听在 ACL 更新失败后必须被关闭")
+	}
+	if fileExists(p) {
+		t.Fatal("关闭后套接字文件必须删除")
+	}
+	if c, derr := net.Dial("unix", p); derr == nil {
+		_ = c.Close()
+		t.Fatal("关闭后不得再接受连接")
+	}
 }
 
 

@@ -466,3 +466,18 @@ C:\go\bin\go.exe test ./cmd/siphonge-svc/ -count=1 -run 'TestCommitSessionACLGen
 C:\go\bin\go.exe test ./cmd/siphonge-svc/ -count=1 -run 'TestCommitSessionACLGeneration|TestRecheckOnceRespectsGeneration|TestRecheckSchedulerKeepsNewestRequest|TestIPCCloseAndReopenRealListener|TestSessionSwitchFaultRealIPC' -v
 ```
 （ACL-B1/B2 需管理员，普通权限会 skip。）
+
+### 10.18 aclx6：撤权关连接 / 实例同步 / 单一恢复事务
+
+| 用例 | 做法 | 通过判据 |
+| --- | --- | --- |
+| ACL-C1 已建立连接被终止 | `TestIPCCloseAndReopenRealListener`（提权） | 关闭后 `Read` 立即报错且不是超时（`srv.Close` 生效） |
+| ACL-C2 `h.ipc` 同步 | 同上 | 启动/重建后 `h.ipc == ipcSrvRef`；关闭后 `h.ipc == nil` |
+| ACL-C3 运行中 ACL 失败即关监听 | `TestCommitAuthorizationClosesListenerOnACLFault` | 返回错误 + 监听关闭 + 套接字删除 + 不可连接 |
+| ACL-C4 新代次不丢（严格时序） | `TestRecheckSchedulerKeepsNewestRequest`（同步屏障） | A 阻塞期间 B 到达，放行后 B 的 probe 被执行 |
+| ACL-C5 旧代次不写 | `TestRecheckOnceRespectsGeneration` | A/B 过期不写，C 落盘 |
+
+跑法：
+```
+C:\go\bin\go.exe test ./cmd/siphonge-svc/ -count=1 -run 'TestIPCCloseAndReopenRealListener|TestCommitAuthorizationClosesListenerOnACLFault|TestRecheckSchedulerKeepsNewestRequest|TestRecheckOnceRespectsGeneration' -v
+```
