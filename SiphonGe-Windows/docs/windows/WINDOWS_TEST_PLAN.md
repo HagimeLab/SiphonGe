@@ -287,3 +287,25 @@ icacls C:\ProgramData\SiphonGe\config\backups
 3. 带空格的参数（如 `-ExpectBuild egress1`）不要经 `Start-Process -ArgumentList` 透传，写成硬编码包装脚本。
 
 现在每个用例结束都会落一次"部分证据"，`finally` 再保底写一次，异常时也不会只剩退出码。
+
+### 10.10 配置事务（提交 2）用例
+
+脚本 `build/test-config-ui.ps1`（无需管理员；自带 Host `--no-open --no-tray --port 17998`，从 `meta[name=siphon-token]` 取实例令牌，`finally` 停 Host 并落 JSON）。
+
+| 用例 | 断言 | 实测（20261212-163115） |
+|---|---|---|
+| CFG1 状态快照 | `service_up`、`paths.candidates` 命中、`recovery.blocked=false`、`backups` 可读 | PASS |
+| CFG0 事务前基线 | 活动配置 / last-good / 备份数落盘 | PASS `active_sha=814f13338ca5` |
+| CFG2 合法候选暂存 | 200、路径在候选目录、sha256、诊断可用 | PASS `dead-node.yaml 322 B diag=ok` |
+| CFG3 非法 YAML | **422 rejected** + 活动配置 sha 不变 + last-good sha 不变 | PASS `sha_equal=True lg_equal=True` |
+| CFG4 坏节点 | 事务失败并自动回滚（`rolled_back*`）、活动配置复原 | PASS `rolled_back steps=11` |
+| CFG5 合法提交 | `committed`、sha 命中、备份 +2、last-good 更新 | PASS 20→22 |
+| CFG6 并发提交 | 一成一 409 busy | PASS `200/409` |
+| CFG7 备份一致性 | Service 列表 = 磁盘文件 | PASS 20=20 |
+| CFG8 路径边界 | 绝对路径 / 穿越 / 兄弟前缀均 400 | PASS `400/400` |
+| CFG9 last-good 回退 | `rolled_back_to_last_good`，活动 sha = last-good sha | PASS |
+| CFG10 事后健康 | 事务后服务在线、`/status` 可读 | PASS `len=1928` |
+
+人工界面验证（17998 + 内置浏览器）：候选成功卡（`cfg-candidate-ok.png`）、ERROR 拦截卡（`cfg-candidate-error.png`、按钮 disabled）、Settings 事务面板（`cfg-transaction-panel.png`，含 11 步、last-good、20 条备份）。
+
+未覆盖：打包后 WebView2 原生窗口内的点击、`recovery_blocked` 真机复现、候选目录来源可信性（继承 `Users:M` 的残留风险）。

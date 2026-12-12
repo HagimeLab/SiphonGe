@@ -291,3 +291,34 @@ proxy_path_ready / verifying / egress_verified / egress_failed`。`level`（read
 - 探测无副作用。 失败只更新报告与日志，不改系统代理、不关 TUN、不重启内核、不切节点。
 - 防重入优先于"保证拿到最新值"。 已有探测在飞时返回 202 + `checking=true`，不排队。
 - 失败不降级路径。 `egress_failed` 下 `proxy_path_ready` 仍为 true：路径还在，只是出口不通，两者要能分别呈现。
+
+### 8.8 配置事务桌面接入（提交 2）
+
+分工只有一条线：**候选由 Host 暂存，事务只由 Service 执行。**
+
+| 层 | 权限 | 允许做 | 明确不做 |
+|---|---|---|---|
+| WebUI | 无文件系统权 | 选文件/粘贴、展示诊断、发起事务、展示结果 | 不写 config.yaml、不自己热重载、不自己复制 last-good |
+| Desktop Host | 普通用户 | 写候选目录、调白名单 IPC（`config/transaction`、`config/diagnostics`、`config/backups`、`config/rollback`） | 不写活动配置、不删事务 journal、不改状态目录、不绕过 recovery_blocked |
+| Service（SYSTEM） | 服务账户 | 校验候选路径、跑 11 步事务、备份、写 last-good、回滚、清理系统网络资源 | 不信任 Host 传来的任意路径（一律 `validateCandidatePath`） |
+
+候选路径边界（服务端强制，Host 只是镜像提示）：
+
+1. 绝对化 + `Clean` 后必须位于 `<data-dir>\candidates`（兄弟前缀 `candidates2` 也算越界）。
+2. 扩展名仅 `.yaml/.yml`，普通文件，1 B – 8 MiB。
+3. 逐级 `rejectReparseChain`：任一层是 reparse point（symlink/junction）即拒绝。
+4. 事务入口与诊断入口**同一套校验**，不给"诊断能读、事务不能写"留缝隙。
+
+提交门槛（Host，2026-12-12 增加）：
+
+- `svc.diagnostics(path)` 返回空 → `503 diagnostics_unavailable`（不假装通过）。
+- `level=error` → `422 rejected`（附 findings）；UI 同步置灰按钮。
+
+状态优先级仍是"Service 说的算"：窗口重开、Host 重启、页面刷新后，事务结果、last-good、备份列表全部重新从 Service 读，Host 不做本地缓存判定。
+
+新增契约（`/host` 层）：
+
+- `GET /host/config/state` → `service_up / recovery{blocked,reason} / paths{...} / last_tx / backups[] / last_good{exists,bytes,mtime} / busy`
+- `POST /host/config/stage {name, content|content_b64}` → `{name, path, bytes, sha256, diagnostics|diagnostics_error}`（**不代表已提交**）
+- `POST /host/config/apply {path, verify_seconds, dry_run}` → Service 事务报告；`409 unreachable/blocked/busy`、`400 rejected`、`422 rejected(ERROR)`、`503 diagnostics_unavailable`
+- `POST /host/config/rollback {}` → 仍走完整事务，不是文件拷贝

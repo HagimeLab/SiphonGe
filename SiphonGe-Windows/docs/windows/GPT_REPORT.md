@@ -469,3 +469,45 @@ T1 `gui_process_count=0 / build_version=p11fix / readiness=ready / egress_http=2
 - 打包后的 WebView2 原生窗口里"出口"按钮只做了语法检查与 HTTP 层实测，**尚未人工点击**。
 - `p11fix / egress1` 的真实重启回归仍未做（发布前门槛）。
 - 出口探测依赖外网 204：企业网/强制门户环境下会长期处于 `egress_failed`，此时语义正确但需要在 UI 文案上说明"探测目标不可达 ≠ 代理坏"。
+
+### 9.10 轮次 5 提交 2：YAML 导入 → Service 配置事务（桌面接入）
+
+#### 9.10.1 做了什么
+
+- **Go（build `cfgui1`）**：新增 `config_candidate.go`（候选目录 `%ProgramData%\SiphonGe\candidates`、路径校验、reparse 链拦截、`stageCandidateFromFile`）；
+  `ipc.go` 的 `POST /config/transaction` 与 `GET /config/diagnostics?path=` 落库前统一过 `validateCandidatePath`；
+  `-ctl` 支持 `config-diagnostics <path>`；`/status` 新增 `paths.{candidates,config,last_good,backups}`。
+- **Host**：`/host/config/{state,stage,apply,rollback}` 四条接口；stage 支持 `content` / `content_b64`，落盘用 `.part` + `os.replace`，暂存后立刻调 Service 诊断；不新增任何"Host 直写配置 / 直热重载 / 直复制 last-good"的旁路。
+- **WebUI**：代理页"导入订阅与配置"拆成 `订阅链接 / 本地 / 剪贴板` 两页签；本地页只做"暂存为候选"，候选卡展示文件名、大小、sha256、诊断级别与逐条建议；Settings 新增"配置事务（Service 托管）"面板（最近事务 + 11 步流程 + last-good + 历史备份 + 回退按钮）。
+  原件（index.html 内联 `renderProfilesBody`）被 `bridge.js` 覆盖，所以本次真正生效的渲染写在 `bridge.js`，内联副本保持原样不动。
+
+#### 9.10.2 新增的门槛：诊断 ERROR 直接拒绝提交
+
+Host 在拿到候选后、进事务前，用 **Service 的** `-ctl config-diagnostics <path>` 复核：
+
+- 诊断拿不到（Service 无返回）→ `503 diagnostics_unavailable`，不允许"看起来成功"。
+- `level=error` → `422 rejected`，附完整 `diagnostics`；UI 侧 `应用候选配置` 按钮同时置灰（双重拦截，不靠单点）。
+
+实测（`ui-broken.yaml` = `proxies: [ {`）：
+
+```
+POST /host/config/apply → 422 {"result":"rejected","error":"候选配置存在 ERROR，禁止提交",
+  "diagnostics":{"level":"error","findings":[{"severity":"ERROR","code":"config_unparsable",
+  "message":"配置无法解析…yaml: line 1: did not find expected node content"}]}}
+```
+
+#### 9.10.3 实机结果
+
+- Go 单测：73 PASS / 0 FAIL（新增 `config_candidate_test.go` 8 条）。
+- `test-config-ui.ps1`：**11/11 PASS**，证据 `docs/windows/config-tx-20261212-163115.json`。
+  CFG3 语义随新门槛改写：非法 YAML 现在由 Host 以 422 拒绝（不再进事务），断言改为 `apply_code=422 & result=rejected & 活动配置 sha 不变 & last-good sha 不变`（实测 `sha_equal=True lg_equal=True`）。
+- 界面人工验证（17998 实例，`--no-open --no-tray`）：
+  - 候选成功：`docs/windows/cfg-candidate-ok.png`（216 B / sha256 前缀 / `OK` + 1 条 INFO "dns.enable=false" / "候选已载入 ≠ 配置已提交"）。
+  - 诊断 ERROR：`docs/windows/cfg-candidate-error.png`（红色 ERROR 块 + 按钮置灰）。
+  - 事务面板：`docs/windows/cfg-transaction-panel.png`（显示 `cfg-rollback-…` → `COMMITTED · rolled_back_to_last_good`、`回退:写入 last-good 522348 字节 4ms`、`回退:验证 mixed_port=17890 317ms`、last-good 510 KB、20 条历史备份）。
+
+#### 9.10.4 未验证 / 风险
+
+- 打包后的 **WebView2/PyQt 原生窗口**只验证到 HTTP 层与浏览器访问的 `--no-open` Host，**原生窗口里的候选卡尚未人工点过**（与 9.9.5 的"出口"按钮同一类待办）。
+- 候选目录继承 `C:\ProgramData\SiphonGe` 的 `Users:(OI)(CI)(M)`：**任何本机用户可替换候选文件内容**。服务端能保证"路径在候选目录内、非 reparse、是普通 .yaml"，但**不能保证来源可信**；候选进入事务后仍要过内核解析 + 真实出网验证 + 失败回滚，故定为残留风险而非阻塞项。
+- `recovery_blocked` 分支仍只有代码路径与 UI 展示，未人为制造未完成事务做真机复现（风险高，留待发布前专项）。
