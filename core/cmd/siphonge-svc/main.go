@@ -55,6 +55,8 @@ func main() {
 		install   = flag.Bool("install", false, "安装为 Windows 服务（需管理员）")
 		uninstall = flag.Bool("uninstall", false, "卸载服务（需管理员）")
 		cleanup   = flag.Bool("cleanup", false, "清理系统代理残留后退出")
+		repair    = flag.Bool("service-repair", false, "修复已存在服务的启动策略与失败恢复动作（需管理员，不改启动参数与配置）")
+		newStart  = flag.String("start-type", defaultServicePolicy, "配合 -service-repair：目标启动策略 demand / automatic / delayed-auto")
 	)
 	flag.StringVar(&opt.cfg, "f", "", "Clash 配置路径")
 	flag.IntVar(&opt.mixed, "mixed", 7890, "混合入站端口")
@@ -126,7 +128,13 @@ func main() {
 		if err := installService(exe); err != nil {
 			log.Fatalf("安装服务失败: %v", err)
 		}
-		fmt.Println("已安装服务", serviceName, "，可用 `sc start SiphonGe` 启动")
+		fmt.Println("已安装服务", serviceName, "，启动策略", defaultServicePolicy, "（可用 `sc qc SiphonGe` 核对）")
+		return
+	case *repair:
+		utf8Console()
+		if err := repairService(*newStart); err != nil {
+			log.Fatalf("修复服务启动策略失败: %v", err)
+		}
 		return
 	case *uninstall:
 		if err := uninstallService(); err != nil {
@@ -484,6 +492,11 @@ func (h *handler) watch(c *exec.Cmd) {
 // 开机/登录早期这一步会失败（没有活动会话），所以不能一次失败就放弃：
 // 放弃的代价是把残留代理误记为用户原始设置。
 func (h *handler) snapshotUserProxy(wait time.Duration) (sysproxy.State, error) {
+	// 注入点：立刻当作"没有活动会话"，用于在正常机器上验证"读不到就不覆盖快照"。
+	// 正常路径下 fault.point 不存在，这里只多一次 os.ReadFile。
+	if faultActive("snapshot-unavailable") {
+		return sysproxy.State{}, fmt.Errorf("故障注入 snapshot-unavailable：模拟读不到登录用户的 Internet Settings")
+	}
 	deadline := time.Now().Add(wait)
 	var last error
 	for {
@@ -631,20 +644,20 @@ func installService(exe string) error {
 	s, err := m.CreateService(serviceName, exe, mgr.Config{
 		DisplayName: "SiphonGe Proxy Core",
 		Description: "SiphonGe 代理内核守护进程：崩溃自愈、关机/停服自动还原系统代理",
-		// 保持 demand（手动）：开机自动启动意味着"没人登录也改系统网络"，
-		// 在真实验证开机网络恢复（Core 起不来时不自锁）之前不设 Automatic。
-		StartType: mgr.StartManual,
+		// 产品默认 delayed-auto：开机由 SCM 拉起（不依赖用户登录 GUI），但延后到
+		// 网络栈就绪之后；开机早期"没有活动控制台会话"的代理快照保护已在
+		// snapshotUserProxy 里覆盖，并用真实重启验证过。
+		// mgr.CreateService 对 DelayedAutoStart 会走 ChangeServiceConfig2
+		// (SERVICE_CONFIG_DELAYED_AUTO_START_INFO)，不是拿普通 Automatic 冒充。
+		StartType:        mgr.StartAutomatic,
+		DelayedAutoStart: true,
 	}, args...)
 	if err != nil {
 		return err
 	}
 	defer s.Close()
 	// 失败自动重启（1 分钟内 3 次）
-	_ = s.SetRecoveryActions([]mgr.RecoveryAction{
-		{Type: mgr.ServiceRestart, Delay: 3 * time.Second},
-		{Type: mgr.ServiceRestart, Delay: 5 * time.Second},
-		{Type: mgr.ServiceRestart, Delay: 10 * time.Second},
-	}, 60)
+	_ = s.SetRecoveryActions(recoveryActions(), recoveryResetPeriod)
 	return nil
 }
 

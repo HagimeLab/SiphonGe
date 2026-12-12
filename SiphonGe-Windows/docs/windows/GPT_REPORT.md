@@ -256,3 +256,44 @@ DNS 自噬检测（`feat(config): detect tun dns bootstrap conflicts`）：
 **StartType 结论更新**：本轮一次真实重启证明 `AUTO_START (DELAYED)` 能完成"开机→起内核→接管代理→204"，
 且开机早期无会话的坑已被上面两条保护覆盖，因此推荐产品默认 **delayed-auto**（不是立即 Automatic：
 立即启动会更早撞上网络栈未就绪）。仍只有一次重启样本，睡眠/唤醒、断网开机、多用户切换未验证。
+
+## 9.7 补充任务：delayed-auto 安装策略统一
+
+轮次 4 审核指出两处"证据边界"：`installService()` 仍是 `mgr.StartManual`，而本机 SCM 是
+`AUTO_START (DELAYED)`；重启证据的 `build_version` 是 `11e8073`（在 `532ff72` 之前）。本轮补充任务只做
+"把策略落进代码 + 把迁移做成显式流程"，不碰其它功能。
+
+### 9.7.1 代码改动
+
+- `service_policy.go`（新增）：`policyDemand / policyAutomatic / policyDelayedAuto` 三个策略常量、
+  `startPolicy()` 映射、`describeStart()` 输出（`AUTO_START (DELAYED)` / `DEMAND_START`）、
+  `recoveryActions()`（3s/5s/10s、60s 重置）集中一处，安装与修复共用同一份定义。
+- `installService()`：`StartType: mgr.StartAutomatic` + `DelayedAutoStart: true`。
+  `mgr.CreateService` 对 `DelayedAutoStart` 走 `ChangeServiceConfig2(SERVICE_CONFIG_DELAYED_AUTO_START_INFO)`，
+  不是拿普通 Automatic 冒充。
+- `-service-repair`（新增控制面动作）+ `-start-type`（默认 `delayed-auto`）：唯一允许改动"已存在服务"
+  启动策略的路径。步骤固定：`Config()` 读旧值 → 写 `state\service-history.json` 记账 → `UpdateConfig()`
+  → `Config()` 回读校验 → 重投恢复动作。记账失败即中止（不留"改过但说不清原来是什么"的状态）；
+  回读不一致直接报错，不打印"已修复"。
+- 普通 GUI 启动/停服路径完全不碰 SCM 配置。
+
+### 9.7.2 防回退闸门
+
+`service_policy_test.go` 用 `go/ast` 解析 `main.go`：`installService()` 的 `mgr.Config` 必须同时含
+`StartType: mgr.StartAutomatic` 与 `DelayedAutoStart: true`，且函数体内不得出现 `mgr.StartManual`。
+实测把代码改回 `StartManual` 时该测试立刻失败（报出 `main.go:644` 行号），改回后恢复 PASS——
+这条闸门不依赖管理员权限，也不依赖某台机器的 SCM 现状。
+
+### 9.7.3 测试口径修正
+
+- `test-lifecycle.ps1` T1：进程数为 0 变成 PASS 的必要条件（旧版只记录数量，证据里还是 1）；
+- `test-lifecycle.ps1` T4：去掉 `sc config start= demand`，改为断言"装出来就是 delayed-auto"；
+- `test-residual-proxy.ps1` 重写：断言运行中 `build_version == 待验收版本`、快照 `enable=0`、
+  只用本次测试的日志字节区间并记录时间窗、结束前必须回到 ready；新增场景 B
+  "读不到用户会话"（注入点 `snapshot-unavailable`）断言快照 SHA256 不被改写；
+- 新增 `build\test-service-policy.ps1`：T1 全新安装、T2 重装、T3 demand→delayed 迁移 + 记账、
+  T4 修复不动 BinaryPathName/last-good/active.json/config、T5 启动并真实出网。
+
+### 9.7.4 实测结果
+
+待本轮实机执行后补（见 9.7.5）。

@@ -248,3 +248,18 @@
 3. 关机阶段还原失败是预期内的（用户配置单元在拆除），日志必须如实记录，下次启动按快照纠正。
 
 StartType 用 delayed-auto：给网络栈与会话留出就绪窗口，代价是开机后约 1–2 分钟才接管代理。
+
+### 8.6 服务启动策略（delayed-auto）与迁移边界
+
+产品默认 `AUTO_START (DELAYED)`，由 `service_policy.go` 单点定义，安装与修复共用：
+
+| 入口 | 行为 |
+| --- | --- |
+| `-install` | 新装即 delayed-auto；服务已存在则拒绝（不隐式改配置） |
+| `-service-repair` | 幂等修复：读旧值 → 记账 → 写新值 → 回读校验 → 重投 3s/5s/10s |
+| GUI 启动/停服 | 只 start/stop，不改 SCM 配置 |
+| 卸载 | 不删 `state\`、`config\`，策略随服务一起消失 |
+
+记账文件 `%ProgramData%\SiphonGe\state\service-history.json` 记录 `at / action / target_policy /
+old_start_type / new_start_type / result / error`，用于回答"这台机器原来是什么策略、谁改的"。
+`-service-repair` 只在明确的安装/升级/修复流程里调用；`state_schema_version` 不变。

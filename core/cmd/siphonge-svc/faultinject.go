@@ -21,6 +21,25 @@ import (
 // 触发文件放在状态目录（ACL 只允许 SYSTEM/Administrators 写）：
 // %ProgramData%\SiphonGe\state\fault.point，内容形如 "config-apply-hold 8"。
 // 没有这个文件时函数只做一次 os.ReadFile（失败即返回），不影响正常路径。
+
+// faultActive 报告某个注入点是否激活（只读文件，不挂起）。
+//
+// 给"必须失败但不能等"的场景用：模拟开机早期没有活动控制台会话，让 Snapshot
+// 立刻失败。有了它，正常机器也能复现"读不到用户代理"这条分支，不必真的等到
+// 开机那一刻。
+func faultActive(point string) bool {
+	if store == nil {
+		return false
+	}
+	b, err := os.ReadFile(filepath.Join(store.dir, "fault.point"))
+	if err != nil {
+		return false
+	}
+	fields := strings.Fields(strings.TrimSpace(string(b)))
+	return len(fields) > 0 && strings.EqualFold(fields[0], point)
+}
+
+// faultHold 在事务关键阶段挂起，等待外部强杀。
 func faultHold(point string) {
 	path := filepath.Join(store.dir, "fault.point")
 	b, err := os.ReadFile(path)

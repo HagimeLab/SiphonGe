@@ -101,10 +101,11 @@ try {
     $before = Snapshot 'T1-before'
     $py = @(Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" -ErrorAction SilentlyContinue)
     $st = Get-Status
-    $ok = ($st -ne $null) -and $st.service.running -and $st.core.reachable -and $st.readiness.level -eq 'ready' -and $before.egress_http -eq 204
+    # 进程数为 0 是 PASS 的必要条件：只把数量记进证据、不参与判定，
+    # 等于"GUI 可能还开着"也算通过。
+    $ok = ($st -ne $null) -and $st.service.running -and $st.core.reachable -and $st.readiness.level -eq 'ready' -and $before.egress_http -eq 204 -and ($py.Count -eq 0)
     Add-Case 'T1 关闭 GUI 后服务独立运行' $ok @(
-        '确认无 python/pythonw 宿主进程',
-        "python 进程数=$($py.Count)",
+        "确认无 python/pythonw 宿主进程（实测进程数=$($py.Count)，须为 0）",
         'svc -ctl status 读取 service/core/readiness',
         'curl -x 127.0.0.1:17890 generate_204'
     ) $before (Snapshot 'T1-after') '否'
@@ -154,20 +155,22 @@ try {
     $stateKept = (Test-Path $lastGood) -and (Test-Path $backupsDir)
     $proxyRestored = -not ($proxyAfter.enable -eq 1 -and $proxyAfter.server -eq '127.0.0.1:17890')
 
-    # 重装（与服务原部署参数一致）
+    # 重装（与服务原部署参数一致）。故意不再 sc config start= demand：
+    # 安装代码本身就是 delayed-auto，这里要验证"装出来就是 delayed-auto"。
     & $svcExe -install -f $cfgPath -mixed 17890 -api 127.0.0.1:19190 -secret siphon `
         -tun-state (Join-Path $stateDir 'tun.state') -state-dir $stateDir -ipc 'C:\ProgramData\SiphonGe\control.sock' | Out-Null
-    sc.exe config $svcName start= demand | Out-Null
+    $qc = (sc.exe qc $svcName | Out-String)
+    $startDelayed = [bool]($qc -match 'AUTO_START\s*\(DELAYED\)')
     sc.exe start $svcName | Out-Null
     $null = Wait-SvcState 'RUNNING'
     Start-Sleep -Seconds 4
     $after = Snapshot 'T4-after-reinstall'
-    $ok = $svcGone -and $proxyRestored -and $stateKept -and ($after.readiness -eq 'ready') -and ($after.egress_http -eq 204)
+    $ok = $svcGone -and $proxyRestored -and $stateKept -and $startDelayed -and ($after.readiness -eq 'ready') -and ($after.egress_http -eq 204)
     Add-Case 'T4 卸载安全还原并保留状态目录，重装回到 ready' $ok @(
         'svc -uninstall（停服→还原代理→回读核对→删服务）',
         "服务已删除=$svcGone；代理已还原=$proxyRestored；状态目录保留=$stateKept",
-        'svc -install 同参数 → sc config start= demand → sc start',
-        "重装后 readiness=$($after.readiness)，egress=$($after.egress_http)"
+        'svc -install 同参数（不再手工改 StartType）',
+        "重装后 StartType=delayed:$startDelayed，readiness=$($after.readiness)，egress=$($after.egress_http)"
     ) $before $after '否'
 
     $summary = [pscustomobject]@{

@@ -209,3 +209,17 @@ icacls C:\ProgramData\SiphonGe\config\backups
 证据：`docs\windows\reboot-verify-20261212.json`、`docs\windows\residual-proxy-20261212.json`。
 
 仍未覆盖：睡眠/唤醒、断网开机、多用户快速切换、连续多次重启。
+
+### 10.6 启动策略与残留代理补强（待填实测）
+
+| 用例 | 命令 | 判定 |
+| --- | --- | --- |
+| 全新安装策略 | `build\test-service-policy.ps1` T1 | `sc qc` 为 `AUTO_START (DELAYED)`，`sc qfailure` 含 RESTART |
+| 重装幂等 | 同上 T2 | 卸载重装后仍 delayed-auto |
+| demand→delayed 迁移 | 同上 T3 | `-service-repair` 后 delayed，`service-history.json` 记录 `DEMAND_START → AUTO_START (DELAYED)` |
+| 修复副作用 | 同上 T4 | BinaryPathName、last-good、active.json、config.yaml 哈希不变 |
+| 修复后可用 | 同上 T5 | readiness=ready、egress=204、代理指向 17890 |
+| 防回退闸门 | `go test -run TestInstallServiceDelayedAutoStartGuard` | 改回 StartManual 必须 FAIL |
+| 残留 + 无会话 | `build\test-residual-proxy.ps1 -ExpectBuild <sha>` | 场景 A/B 均 PASS，`build_version` 等于待验收版本 |
+
+结果与证据见本节表格下方（实机执行后补）。
