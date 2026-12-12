@@ -183,11 +183,11 @@ func (t *Tun) netTick(st *netWatchState, fast bool, at time.Time) {
 		// fatalSent 保证只报一次，适配器恢复时复位。
 		if st.tunMiss >= limit && !st.fatalSent {
 			st.fatalSent = true
-			msg := "TUN 网卡 " + t.cfg.Name + " 已消失（睡眠唤醒或网卡驱动重置），当前分流已失效"
-			t.logf("[TUN] %s", msg)
-			if t.cfg.OnFatal != nil {
-				t.cfg.OnFatal(msg)
-			}
+			msg := "TUN 网卡 " + t.cfg.Name + " 已消失（睡眠唤醒或网卡驱动重置）"
+			t.logf("[TUN] %s，开始原地重建", msg)
+			// R3：先自愈（1s/2s/4s 重建 + 补路由），连续失败才交给 OnFatal。
+			// 必须另起协程：这里在自愈循环里，重建要等 wg/done，不能自己等自己。
+			go t.selfHeal(msg)
 		}
 	} else {
 		if st.tunMiss >= 3 {

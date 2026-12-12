@@ -114,6 +114,9 @@ type Config struct {
 	// OnFatal 在"内核自己已经救不回来"的情况下被调用（目前是 TUN 网卡被系统删掉）。
 	// 上层据此退出进程并让守护进程（siphonge-svc）重建内核，而不是留一个假分流在跑。
 	OnFatal func(string)
+	// OnRebuilt 在 TUN 设备被自愈重建成功后调用（网卡被删/驱动重置后的 reclaim）。
+	// 上层用它重置出站持久连接与 DNS 缓存——旧连接挂在已经不存在的网卡上。
+	OnRebuilt func()
 }
 
 func (c *Config) fill() {
@@ -221,6 +224,19 @@ type Tun struct {
 	perMu    sync.Mutex
 	perDst   map[string]int // 每个目的 IP 当前的 UDP 会话数（防单个 App 的 QUIC 重试吃满全表）
 	bufPool  sync.Pool
+	// pktPool 是回包组包的复用缓冲（NAT 下行热路径）：每个回包都要一块
+	// MTU 级的头部+载荷空间，走池子才能做到 0 分配。
+	pktPool sync.Pool
+
+	// 设备自愈（R3）：rebuildMu 串行化重建，healing 保证同一时刻只有一条自愈链，
+	// onDevErr 是读循环发现"设备真坏了"时上交的钩子（nil = 不处理，保持旧行为）。
+	rebuildMu sync.Mutex
+	healing   atomic.Bool
+	onDevErr  func(error)
+	// 自愈的三个可调项（单测注入；生产环境留空走 Rebuild / 默认退避 / ProgramData）。
+	healDelays      []time.Duration
+	rebuildHook     func(*Tun) error
+	failPathOverride string
 
 	// 累计上下行字节数（API /traffic 与运行态日志用）。
 	// 早先 TUN 侧把 Bidirectional 的两个返回值都丢了，/traffic 的 down 恒为 0。
@@ -303,4 +319,20 @@ func (t *Tun) putBuf(b []byte) {
 	}
 	b = b[:65535]
 	t.bufPool.Put(&b)
+}
+
+// getPkt / putPkt 是 NAT 回包组包专用的复用缓冲（读循环的 buf 不能同时当输出用）。
+func (t *Tun) getPkt() []byte {
+	if v := t.pktPool.Get(); v != nil {
+		return *(v.(*[]byte))
+	}
+	return make([]byte, 65535)
+}
+
+func (t *Tun) putPkt(b []byte) {
+	if cap(b) < 65535 {
+		return
+	}
+	b = b[:65535]
+	t.pktPool.Put(&b)
 }

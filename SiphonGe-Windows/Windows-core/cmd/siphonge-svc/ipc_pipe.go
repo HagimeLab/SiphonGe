@@ -52,6 +52,9 @@ const (
 	pipeUnlimitedInst    = 255
 	fileFlagOverlappedIO = 0x40000000
 	errorPipeConnected   = 535 // ERROR_PIPE_CONNECTED
+	// FILE_FLAG_FIRST_PIPE_INSTANCE：只允许创建同名管道的"第一条"实例。
+	// 首实例带上它，才能把"低权限进程提前抢占同名管道"挡在启动阶段。
+	fileFlagFirstPipeInstance = 0x00080000
 )
 
 // pipeNameFor 把 -ipc 的取值规整成管道名：
@@ -88,8 +91,10 @@ type pipeListener struct {
 	once sync.Once
 
 	mu      sync.Mutex
+	seed    windows.Handle              // 首实例（FIRST_PIPE_INSTANCE），交给第一个 acceptLoop
 	pending map[windows.Handle]struct{} // 正在 ConnectNamedPipe 的实例，Close 时取消
 	conns   map[windows.Handle]*pipeConn // 已接上、尚未关闭的连接：Close 时一并收掉
+	wg      sync.WaitGroup              // acceptLoop 的退出等待：Close 必须等实例全收干净
 	closed  bool
 }
 
@@ -107,23 +112,36 @@ func listenPipe(name, userSID string) (*pipeListener, error) {
 		pending: map[windows.Handle]struct{}{},
 		conns:   map[windows.Handle]*pipeConn{},
 	}
-	// 起工作协程之前先同步建一条"探针实例"：DACL 写得进、回读得过，才允许对外监听。
-	// 这样"授权失败"在启动阶段就暴露，而不是等到客户端连上来才发现每条实例都作废。
-	if err := probePipeSecurity(name, userSID); err != nil {
+	// 首实例用 FILE_FLAG_FIRST_PIPE_INSTANCE 抢注：名字一旦已被别的进程占住，
+	// Windows 直接拒绝创建，而不是让我们接到别人的管道后面。
+	seed, err := createPipeInstanceEx(name, pipeSDDL(), fileFlagFirstPipeInstance)
+	if err != nil {
+		return nil, fmt.Errorf("创建 IPC 管道首实例失败（同名管道可能已被占用）: %w", err)
+	}
+	// 授权失败要在"对外可连"之前暴露：DACL 回读不过就整条管道不对外。
+	if err := verifyPipeInstance(seed); err != nil {
+		_ = windows.CloseHandle(seed)
 		return nil, err
 	}
+	l.mu.Lock()
+	l.pending[seed] = struct{}{}
+	l.mu.Unlock()
+	l.seed = seed
+
 	// 4 个并发实例：GUI 的长连接 + -ctl 的一次性命令 + 面板轮询不会互相排队。
 	for i := 0; i < 4; i++ {
+		l.wg.Add(1)
 		go l.acceptLoop()
 	}
 	return l, nil
 }
 
-// probePipeSecurity 建一条不可连接的实例，回读 DACL 校验后立刻关掉。
-func probePipeSecurity(name, userSID string) error {
-	h, err := createPipeInstance(name, pipeSDDL())
+// probePipeSecurity 用 FILE_FLAG_FIRST_PIPE_INSTANCE 试建一条实例并回读 DACL，
+// 验证"这个管道名当前能否被本进程独占"，失败即拒绝对外监听。
+func probePipeSecurity(name string) error {
+	h, err := createPipeInstanceEx(name, pipeSDDL(), fileFlagFirstPipeInstance)
 	if err != nil {
-		return fmt.Errorf("IPC 管道实例创建失败: %w", err)
+		return fmt.Errorf("IPC 管道首实例创建失败: %w", err)
 	}
 	defer windows.CloseHandle(h)
 	return verifyPipeInstance(h)
@@ -143,11 +161,18 @@ func (l *pipeListener) Close() error {
 		l.mu.Lock()
 		l.closed = true
 		close(l.done)
+		// 首实例如果还没被任何 acceptLoop 取走，属主就是这里的 Close（取走后 seed 归零，
+		// 由那条 acceptLoop 自己关）。
+		if l.seed != 0 {
+			_ = windows.CloseHandle(l.seed)
+			l.seed = 0
+		}
+		// 只取消 IO，不在这里关句柄：句柄的唯一属主是创建它的 acceptLoop
+		// （见 acceptLoop 的退出路径）。两边都关同一个句柄值 = 双 CloseHandle，
+		// 句柄值一旦被系统回收给 Go runtime，就会炸在 runtime.semasleep 里。
 		for h := range l.pending {
 			_, _, _ = procCancelIoEx.Call(uintptr(h), 0)
-			_ = windows.CloseHandle(h)
 		}
-		l.pending = map[windows.Handle]struct{}{}
 		live := make([]*pipeConn, 0, len(l.conns))
 		for _, c := range l.conns {
 			live = append(live, c)
@@ -165,6 +190,9 @@ func (l *pipeListener) Close() error {
 			case c := <-l.ch:
 				_ = c.Close()
 			default:
+				// 实例句柄由各自的 acceptLoop 关闭；等它们全部退出，Close 返回时
+				// 这个名字下就真的没有任何实例了（测试与 -ctl 都依赖这个语义）。
+				l.wg.Wait()
 				return
 			}
 		}
@@ -224,6 +252,7 @@ func (l *pipeListener) createTracked() (windows.Handle, error) {
 
 // acceptLoop 是单实例的生命周期：建实例 → 回读 DACL → 等连接 → 校验对端 → 交付。
 func (l *pipeListener) acceptLoop() {
+	defer l.wg.Done()
 	for {
 		select {
 		case <-l.done:
@@ -231,7 +260,11 @@ func (l *pipeListener) acceptLoop() {
 		default:
 		}
 
-		h, err := l.createTracked()
+		h, seeded := l.takeSeed()
+		var err error
+		if !seeded {
+			h, err = l.createTracked()
+		}
 		if err != nil {
 			if l.isClosed() {
 				return
@@ -248,7 +281,7 @@ func (l *pipeListener) acceptLoop() {
 			time.Sleep(500 * time.Millisecond)
 			continue
 		}
-		if err := connectPipe(h); err != nil {
+		if err := connectPipe(h, l.done); err != nil {
 			l.trackPending(h, false)
 			_ = windows.CloseHandle(h)
 			if l.isClosed() {
@@ -258,6 +291,11 @@ func (l *pipeListener) acceptLoop() {
 		}
 		// 句柄继续留在 pending 里，直到连接自己被关闭：这样 Close 一定能
 		// 覆盖"刚连上、还没来得及交给 http.Server"的实例，不存在关不掉的口子。
+		if l.isClosed() {
+			l.trackPending(h, false)
+			_ = windows.CloseHandle(h)
+			return
+		}
 		if !l.peerAllowed(h) {
 			l.trackPending(h, false)
 			_ = windows.CloseHandle(h)
@@ -310,7 +348,23 @@ func (l *pipeListener) peerAllowed(h windows.Handle) bool {
 
 var ipcDeniedPeers int64
 
+// takeSeed 把首实例交给第一个 acceptLoop（只交付一次）。
+func (l *pipeListener) takeSeed() (windows.Handle, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.seed == 0 || l.closed {
+		return 0, false
+	}
+	h := l.seed
+	l.seed = 0
+	return h, true
+}
+
 func createPipeInstance(name, sddl string) (windows.Handle, error) {
+	return createPipeInstanceEx(name, sddl, 0)
+}
+
+func createPipeInstanceEx(name, sddl string, extraOpenMode uintptr) (windows.Handle, error) {
 	p, err := windows.UTF16PtrFromString(name)
 	if err != nil {
 		return 0, err
@@ -327,7 +381,7 @@ func createPipeInstance(name, sddl string) (windows.Handle, error) {
 	}
 	r, _, e := procCreateNamedPipeW.Call(
 		uintptr(unsafe.Pointer(p)),
-		uintptr(pipeAccessDuplex|fileFlagOverlappedIO),
+		uintptr(pipeAccessDuplex|fileFlagOverlappedIO)|extraOpenMode,
 		uintptr(pipeTypeByte|pipeReadmodeByte|pipeWait|pipeRejectRemote),
 		uintptr(pipeUnlimitedInst),
 		64*1024, 64*1024, 0, uintptr(unsafe.Pointer(sa)))
@@ -343,7 +397,7 @@ func createPipeInstance(name, sddl string) (windows.Handle, error) {
 }
 
 // connectPipe 等一个客户端连上来（阻塞，Close 时由 CancelIoEx 打断）。
-func connectPipe(h windows.Handle) error {
+func connectPipe(h windows.Handle, done <-chan struct{}) error {
 	ov := &windows.Overlapped{}
 	ev, err := windows.CreateEvent(nil, 1, 0, nil)
 	if err != nil {
@@ -360,8 +414,21 @@ func connectPipe(h windows.Handle) error {
 	case windows.ERROR_PIPE_CONNECTED:
 		return nil
 	case windows.ERROR_IO_PENDING:
-		if s, _ := windows.WaitForSingleObject(ev, windows.INFINITE); s != windows.WAIT_OBJECT_0 {
-			return fmt.Errorf("等待管道连接失败")
+		// 分片等待而不是 INFINITE：Close 里的 CancelIoEx 与"刚发起 ConnectNamedPipe"
+		// 之间有窗口期（取消发给一个还没有 pending IO 的句柄），用 INFINITE 会永久挂住，
+		// Close 等 acceptLoop 退出就变成死等。这里每 200ms 检查一次关闭信号。
+		for {
+			select {
+			case <-done:
+				_, _, _ = procCancelIoEx.Call(uintptr(h), uintptr(unsafe.Pointer(ov)))
+				var n uint32
+				_ = windows.GetOverlappedResult(h, ov, &n, true)
+				return net.ErrClosed
+			default:
+			}
+			if s, _ := windows.WaitForSingleObject(ev, 200); s == windows.WAIT_OBJECT_0 {
+				break
+			}
 		}
 		var n uint32
 		return windows.GetOverlappedResult(h, ov, &n, false)
@@ -481,7 +548,7 @@ func (c *pipeConn) Read(p []byte) (int, error) {
 	if err == windows.ERROR_IO_PENDING {
 		s, _ := windows.WaitForSingleObject(ev, waitMs(dl))
 		if s == uint32(windows.WAIT_TIMEOUT) {
-			_, _, _ = procCancelIoEx.Call(uintptr(c.h), uintptr(unsafe.Pointer(ov)))
+			drainCanceledIO(c.h, ov)
 			return 0, pipeTimeout{}
 		}
 		if s != windows.WAIT_OBJECT_0 {
@@ -512,7 +579,7 @@ func (c *pipeConn) Write(p []byte) (int, error) {
 	if err == windows.ERROR_IO_PENDING {
 		s, _ := windows.WaitForSingleObject(ev, waitMs(dl))
 		if s == uint32(windows.WAIT_TIMEOUT) {
-			_, _, _ = procCancelIoEx.Call(uintptr(c.h), uintptr(unsafe.Pointer(ov)))
+			drainCanceledIO(c.h, ov)
 			return 0, pipeTimeout{}
 		}
 		if s != windows.WAIT_OBJECT_0 {
@@ -558,6 +625,16 @@ func (c *pipeConn) SetWriteDeadline(t time.Time) error {
 	c.writeDL = t
 	c.mu.Unlock()
 	return nil
+}
+
+// drainCanceledIO 取消未完成的 IO 并等它真正收尾。
+// Read/Write 的 defer 立刻关掉事件句柄与 Overlapped；若内核仍在往那块内存写，
+// 就是 use-after-free（panic 位置随机，-race 也未必抓得到）。GetOverlappedResult
+// 传 bWait=true 返回时这次 IO 已终结，之后释放才安全。
+func drainCanceledIO(h windows.Handle, ov *windows.Overlapped) {
+	_, _, _ = procCancelIoEx.Call(uintptr(h), uintptr(unsafe.Pointer(ov)))
+	var n uint32
+	_ = windows.GetOverlappedResult(h, ov, &n, true)
 }
 
 func newOverlappedEvent() (*windows.Overlapped, windows.Handle, error) {

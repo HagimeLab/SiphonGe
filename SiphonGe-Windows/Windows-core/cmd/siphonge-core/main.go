@@ -322,9 +322,25 @@ func main() {
 	}
 	// 网卡被系统删掉这类"自己救不回来"的情况：退出进程，交给 siphonge-svc 重建，
 	// 而不是留一个假分流在跑（用户会以为流量还在走代理）。
+	// tc 在后面才构造（TUN 自愈回调不早于 Start 触发），所以用指针延迟取。
+	var tcRef *tunCtl
 	tunCfg.OnFatal = func(msg string) {
-		log.Printf("[TUN] 致命错误，退出以便守护进程重建: %s", msg)
+		log.Printf("[TUN] 自愈失败，退出以便守护进程重建: %s", msg)
+		// 先把 tun.state 记为 false：否则守护进程按旧状态把 TUN 拉起来，
+		// 又会重新踩一遍"网卡建不出来"的循环。
+		if tcRef != nil {
+			tcRef.save(false)
+		}
 		os.Exit(3)
+	}
+	// R3：设备被原地重建成功（睡眠唤醒/驱动重置）后，旧连接挂在已经不存在的
+	// 网卡上，出站持久连接与 DNS 缓存必须一起重置，否则表现为"看着恢复了但全超时"。
+	tunCfg.OnRebuilt = func() {
+		if tcRef == nil {
+			return
+		}
+		closed, reset := tcRef.ResetNetwork()
+		log.Printf("[TUN] 自愈后已重置网络：断开 %d 条连接、重置 %d 个出站", closed, reset)
 	}
 	if *tunVerbose {
 		tunCfg.Logf = log.Printf
@@ -535,6 +551,7 @@ func main() {
 	// TUN 放在入站/API 都起来之后：它一开就接管系统流量，前面任何一步失败都不该先把网断掉。
 	// 运行期由 tunCtl 管：-tun 决定启动时是否直接接管，PATCH /configs 可以随时起停。
 	tc := &tunCtl{cfg: tunCfg, r: r, tm: tm, statePath: *tunState, dns: dnsEng}
+	tcRef = tc
 	as.SetTUN(tc)
 	as.SetTUNFD(tc)        // 换 fd 热替换（平台层重新 establish 之后 PUT /tun/fd）
 	as.SetNetworkReset(tc) // POST /network/reset：不换 fd 也能把出站赶回新网络

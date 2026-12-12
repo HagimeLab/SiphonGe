@@ -71,6 +71,6 @@ if (-not $SkipSyncDist) {
         Write-Host "已同步两个产物到 $distBin"
     }
 }
-Get-ChildItem (Join-Path $goDir 'bin\*.exe') |
-    Select-Object Name, @{n = 'MB'; e = { [math]::Round($_.Length / 1MB, 2) } }, LastWriteTime |
-    Format-Table -AutoSize
+Get-ChildItem (Join-Path $goDir 'bin\*.exe') | ForEach-Object {
+    '{0,-22} {1,7:N2} MB  {2:yyyy-MM-dd HH:mm}' -f $_.Name, ($_.Length / 1MB), $_.LastWriteTime
+}

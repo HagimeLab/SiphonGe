@@ -121,7 +121,16 @@ func parseUDPFrame(b []byte) (udpFrame, bool) {
 
 // buildUDPReply 按"源 = 真实对端、目的 = 应用侧源地址"造一个回包。
 // 两者地址族不一致（远端 v4、应用 v6）时返回 nil——这种组合只能丢。
+//
+// 这个包装给"一次性调用"（单测、诊断）用；收包热路径必须走 buildUDPReplyInto，
+// 复用池化缓冲，否则每个回包 1280B 的分配会在高吞吐下把 GC 打满。
 func buildUDPReply(srcIP, dstIP netip.Addr, sport, dport uint16, payload []byte) []byte {
+	return buildUDPReplyInto(nil, srcIP, dstIP, sport, dport, payload)
+}
+
+// buildUDPReplyInto 是组包的实际实现：buf 容量够就原地复用（0 分配），
+// 不够时才新开一块。返回的切片可能指向 buf，调用方只能在这次写设备前使用。
+func buildUDPReplyInto(buf []byte, srcIP, dstIP netip.Addr, sport, dport uint16, payload []byte) []byte {
 	ul := 8 + len(payload)
 	if ul > 0xffff {
 		return nil
@@ -129,7 +138,11 @@ func buildUDPReply(srcIP, dstIP netip.Addr, sport, dport uint16, payload []byte)
 	srcIP = srcIP.Unmap()
 	dstIP = dstIP.Unmap()
 	if srcIP.Is4() && dstIP.Is4() {
-		pkt := make([]byte, 20+ul)
+		need := 20 + ul
+		pkt := reuse(buf, need)
+		if pkt == nil {
+			return nil
+		}
 		pkt[0] = 0x45
 		binary.BigEndian.PutUint16(pkt[2:4], uint16(len(pkt)))
 		pkt[8] = 64 // TTL
@@ -146,7 +159,11 @@ func buildUDPReply(srcIP, dstIP netip.Addr, sport, dport uint16, payload []byte)
 		return pkt
 	}
 	if srcIP.Is6() && dstIP.Is6() {
-		pkt := make([]byte, 40+ul)
+		need := 40 + ul
+		pkt := reuse(buf, need)
+		if pkt == nil {
+			return nil
+		}
 		pkt[0] = 0x60
 		binary.BigEndian.PutUint16(pkt[4:6], uint16(ul))
 		pkt[6] = protoUDP
@@ -173,6 +190,17 @@ func buildUDPReply(srcIP, dstIP netip.Addr, sport, dport uint16, payload []byte)
 		return pkt
 	}
 	return nil
+}
+
+// reuse 取长度 need 的可用切片：buf 够大就复用（含清零），否则新开。
+// 复用时必须清头部残留：新包比旧包短的部分不会被写，校验和/长度字段就会串味。
+func reuse(buf []byte, need int) []byte {
+	if cap(buf) >= need {
+		pkt := buf[:need]
+		clear(pkt)
+		return pkt
+	}
+	return make([]byte, need)
 }
 
 func ipChecksum(b []byte) uint16 { return ^onesSum(b) }
@@ -611,6 +639,9 @@ func (s *natSess) readLoop(sess UDPSession) {
 	t := s.n.t
 	buf := t.getBuf()
 	defer t.putBuf(buf)
+	// 组包缓冲独立于收包缓冲：同一个缓冲不能既当读入又当输出。
+	pktBuf := t.getPkt()
+	defer t.putPkt(pktBuf)
 
 	idle := t.cfg.Timeout
 	if idle <= 0 {
@@ -663,7 +694,7 @@ func (s *natSess) readLoop(sess UDPSession) {
 		if fake := s.fakeFor(srcIP, sport); fake.IsValid() {
 			out = fake
 		}
-		pkt := buildUDPReply(out, s.src.Addr(), sport, s.src.Port(), buf[:n])
+		pkt := buildUDPReplyInto(pktBuf, out, s.src.Addr(), sport, s.src.Port(), buf[:n])
 		if pkt == nil {
 			continue
 		}

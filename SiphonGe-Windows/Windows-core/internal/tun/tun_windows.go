@@ -142,6 +142,8 @@ func Start(cfg Config, h Handler) (*Tun, error) {
 	pt.mark("建适配器")
 	t := newTun(cfg, h, dev)
 	t.physIdx = physIdx
+	// R3：读循环发现"设备真坏了"（句柄失效/驱动重置）时走自愈，不再等守护进程重启。
+	t.onDevErr = func(err error) { t.selfHeal("读设备失败: " + err.Error()) }
 	if physErr == nil {
 		t.physicalNet(physIdx)
 	}
@@ -470,12 +472,16 @@ func (t *Tun) addRoutes() error {
 	return t.addRoutesLocked()
 }
 
-func (t *Tun) addRoutesLocked() error {
+func (t *Tun) addRoutesLocked() error { return t.addRoutesLockedChecked(true) }
+
+// addRoutesLockedChecked：check=false 用于"自愈重建"——那时网卡是我们自己刚建的，
+// 默认路由本来就还指着物理网卡，再做一次"别人是否在接管"的判定只会误报。
+func (t *Tun) addRoutesLockedChecked(check bool) error {
 	// 接管前先确认没有别人已经在接管。
 	// 实测教训：本机同时开着 Clash Verge（verge-mihomo 的 Meta Tunnel）时，
 	// 它的默认路由 metric=0 抢全局，我们再插 0.0.0.0/1 + 128.0.0.0/1，
 	// 两个 TUN 互相踩踏，结果是**整机断网**（比不接管更糟）。
-	if !t.cfg.Steal {
+	if check && !t.cfg.Steal {
 		if name, ok := otherTunnel(); ok {
 			return fmt.Errorf("已有其它 TUN 在接管全局流量（网卡 %q）。两个 TUN 同时改路由会导致整机断网，"+
 				"请先退出它（Clash Verge / Mihomo 关掉 TUN 模式），或加 -tun-steal 强制接管", name)
@@ -540,6 +546,10 @@ func (t *Tun) setupDNSBypassLocked() {
 		return
 	}
 	servers := systemDNSv4()
+	// R4：IPv6 DNS 也要摘出去。只处理 IPv4 的系统 DNS 时，开了 IPv6 TUN 之后
+	// 系统仍会优先走 v6 的 DNS（运营商下发），这些 :53 会被 ::/1 抓进隧道——
+	// 一旦某次没回就触发与 v4 完全相同的重试风暴。
+	servers = append(servers, systemDNSv6()...)
 	if len(servers) == 0 {
 		return
 	}
@@ -558,17 +568,25 @@ func (t *Tun) setupDNSBypassLocked() {
 		if tunDNS.IsValid() && ip == tunDNS {
 			continue
 		}
-		p := ip.String() + "/32"
+		bits := 32
+		nextHop := netip.Addr{}
+		if ip.Is6() {
+			// R4：IPv6 用 /128 主机路由，下一跳留空（on-link）。
+			bits = 128
+		} else {
+			gw, gerr := netip.ParseAddr(t.physGW)
+			if gerr != nil {
+				t.logf("[TUN] DNS 旁路 %s 跳过：物理网关 %q 解析失败", ip, t.physGW)
+				continue
+			}
+			nextHop = gw
+		}
+		p := netip.PrefixFrom(ip, bits).String()
 		// repairRoutes 会周期性地重跑这里，已加过的不能重复入账（否则 bypass 列表无限增长）
 		if t.bypassSet != nil && t.bypassSet[p] {
 			continue
 		}
-		gw, gerr := netip.ParseAddr(t.physGW)
-		if gerr != nil {
-			t.logf("[TUN] DNS 旁路 %s 跳过：物理网关 %q 解析失败", ip, t.physGW)
-			continue
-		}
-		if err := t.routeAdd(t.physAlias, t.physIdx, netip.PrefixFrom(ip, 32), gw, 1); err != nil {
+		if err := t.routeAdd(t.physAlias, t.physIdx, netip.PrefixFrom(ip, bits), nextHop, 1); err != nil {
 			t.logf("[TUN] DNS 旁路 %s 失败: %v", ip, err)
 			continue
 		}
@@ -640,7 +658,15 @@ func (t *Tun) physicalNet(idx int) {
 
 // systemDNSv4 从注册表读本机所有已配置的 IPv4 DNS（静态与 DHCP 都读），不依赖系统语言。
 func systemDNSv4() []netip.Addr {
-	const root = `SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces`
+	return systemDNS(`SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces`, true)
+}
+
+// systemDNSv6 读 IPv6 侧配置的 DNS（R4 旁路用）。
+func systemDNSv6() []netip.Addr {
+	return systemDNS(`SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces`, false)
+}
+
+func systemDNS(root string, want4 bool) []netip.Addr {
 	k, err := registry.OpenKey(registry.LOCAL_MACHINE, root, registry.READ)
 	if err != nil {
 		return nil
@@ -662,9 +688,8 @@ func systemDNSv4() []netip.Addr {
 			if err != nil || raw == "" {
 				continue
 			}
-			for _, tok := range strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == ' ' || r == ';' }) {
-				ip, err := netip.ParseAddr(tok)
-				if err != nil || !ip.Is4() || ip.IsLinkLocalUnicast() || seen[ip] {
+			for _, ip := range parseDNSServers(raw, want4) {
+				if seen[ip] {
 					continue
 				}
 				seen[ip] = true
@@ -672,6 +697,27 @@ func systemDNSv4() []netip.Addr {
 			}
 		}
 		sk.Close()
+	}
+	return out
+}
+
+// parseDNSServers 把注册表里的 DNS 串（逗号/空格/分号分隔，可能混着 v4 与 v6）
+// 拆成地址列表；want4 决定只取 v4 还是只取 v6，链路本地地址一律丢掉
+// （没有 zone 的 fe80:: 路由不出去，加了 /128 也只会变成黑洞）。
+func parseDNSServers(raw string, want4 bool) []netip.Addr {
+	var out []netip.Addr
+	for _, tok := range strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ' ' || r == ';' || r == '\t' || r == '\n' || r == '\r'
+	}) {
+		ip, err := netip.ParseAddr(tok)
+		if err != nil || ip.IsLinkLocalUnicast() {
+			continue
+		}
+		ip = ip.Unmap()
+		if ip.Is4() != want4 {
+			continue
+		}
+		out = append(out, ip)
 	}
 	return out
 }

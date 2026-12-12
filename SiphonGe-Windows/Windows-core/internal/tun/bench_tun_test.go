@@ -130,6 +130,22 @@ func BenchmarkNATReplyBuild(b *testing.B) {
 	src := netip.MustParseAddr("1.1.1.1")
 	dst := netip.MustParseAddr("10.0.0.2")
 	payload := make([]byte, 1200)
+	// 测的就是收包热路径：池化缓冲 + buildUDPReplyInto。
+	buf := make([]byte, 65535)
+	b.SetBytes(int64(28 + len(payload)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = buildUDPReplyInto(buf, src, dst, 443, 51234, payload)
+	}
+}
+
+// 一次性包装仍然会分配（它没有池可用），这里把两个数字都固定下来，
+// 避免以后有人误把热路径改回 buildUDPReply 而没人发现。
+func BenchmarkNATReplyBuildAllocating(b *testing.B) {
+	src := netip.MustParseAddr("1.1.1.1")
+	dst := netip.MustParseAddr("10.0.0.2")
+	payload := make([]byte, 1200)
 	b.SetBytes(int64(28 + len(payload)))
 	b.ReportAllocs()
 	b.ResetTimer()

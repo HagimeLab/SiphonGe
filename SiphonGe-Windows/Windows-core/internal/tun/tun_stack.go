@@ -260,6 +260,12 @@ func (t *Tun) startReadLoop(dev device, gen uint64) chan struct{} {
 					// 代没变 = 真正的设备故障；代变了 = 我们自己关的旧设备，安静退出
 					if t.devGen.Load() == gen {
 						t.logf("[TUN] 读设备失败，退出收包循环: %v", err)
+						// 挂钩必须是异步的：自愈会重建设备，而重建设备要等这一代
+						// 读循环退出（<-exited），同协程里直接调用会自己等自己。
+						if t.onDevErr != nil {
+							devErr := err
+							go t.onDevErr(devErr)
+						}
 					}
 				}
 				return

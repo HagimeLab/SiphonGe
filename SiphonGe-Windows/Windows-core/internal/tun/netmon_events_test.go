@@ -3,9 +3,12 @@
 package tun
 
 import (
+	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -117,7 +120,8 @@ func TestWatchNetEventsDebounces(t *testing.T) {
 	}
 }
 
-// 轮询先累加 tunMiss、事件后到（fast，limit=1）也必须触发 OnFatal，且只触发一次。
+// 轮询先累加 tunMiss、事件后到（fast，limit=1）也必须触发自愈，且只触发一条自愈链；
+// 自愈连续失败时 OnFatal 只报一次（R3 起 netTick 不再直接 fatal）。
 func TestNetTickFatalOnceAcrossPollAndEvent(t *testing.T) {
 	real, err := physicalInterfaceIndex()
 	if err != nil {
@@ -126,28 +130,37 @@ func TestNetTickFatalOnceAcrossPollAndEvent(t *testing.T) {
 	defer netx.BindToInterface(0)
 	netx.BindToInterface(real) // 绑定正常，排除重绑干扰
 
-	var fatal int
+	var attempts atomic.Int32
+	var fatal atomic.Int32
 	tu := &Tun{
 		cfg: Config{
 			Name: "pv-tun-does-not-exist",
 			Logf: t.Logf,
 			OnFatal: func(string) {
-				fatal++
+				fatal.Add(1)
 			},
 		},
-		done: make(chan struct{}),
+		done:             make(chan struct{}),
+		healDelays:       []time.Duration{0, 0, 0},
+		failPathOverride: filepath.Join(t.TempDir(), "tun.lastfail.json"),
+		rebuildHook:      func(*Tun) error { attempts.Add(1); return errors.New("注入：建卡失败") },
 	}
 	st := &netWatchState{}
 
 	tu.netTick(st, false, time.Time{}) // tunMiss = 1
-	tu.netTick(st, true, time.Time{})  // tunMiss = 2，limit=1：必须触发
-	if fatal != 1 {
-		t.Fatalf("轮询+事件交错后应触发 1 次 OnFatal，实际 %d", fatal)
-	}
-	tu.netTick(st, true, time.Time{}) // 不应重复触发
+	tu.netTick(st, true, time.Time{})  // tunMiss = 2，limit=1：必须触发自愈
+	tu.netTick(st, true, time.Time{})  // 不应开第二条自愈链
 	tu.netTick(st, false, time.Time{})
-	if fatal != 1 {
-		t.Fatalf("OnFatal 重复触发，实际 %d 次", fatal)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && fatal.Load() == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := fatal.Load(); got != 1 {
+		t.Fatalf("自愈失败后 OnFatal 应恰好触发 1 次，实际 %d（尝试 %d 次）", got, attempts.Load())
+	}
+	if got := attempts.Load(); got != 3 {
+		t.Fatalf("自愈应尝试 3 次，实际 %d（重复触发会翻倍）", got)
 	}
 }
 
