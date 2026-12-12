@@ -63,6 +63,10 @@ func (s *stateStore) tunTxPath() string { return filepath.Join(s.dir, "tun.trans
 // tunLastPath 保存最近一次 TUN 事务报告，给 GUI/诊断用（不参与恢复判断）。
 func (s *stateStore) tunLastPath() string { return filepath.Join(s.dir, "tun.last.json") }
 
+// tunFailPath 是内核自愈失败时写的记录（R3）。服务只读它，用来把 readiness
+// 标成 degraded；用户重新开启 TUN 成功（事务提交）时删掉。
+func (s *stateStore) tunFailPath() string { return filepath.Join(s.dir, "tun.lastfail.json") }
+
 // ---- 配置事务相关路径 ----
 //
 // 配置与状态分开存放：state\ 是运行期还原点，config\ 是用户可理解的配置与备份。

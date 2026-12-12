@@ -3,9 +3,11 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"strconv"
 	"time"
 
@@ -77,9 +79,51 @@ type ipcStatus struct {
 		Level           string   `json:"level"`        // ready / degraded / blocked / stopped（兼容字段）
 		State           string   `json:"state"`        // 八态，见 readinessState()
 		Reasons         []string `json:"reasons,omitempty"`
+		// TunLastFail 存在即代表"内核自愈连续失败且 TUN 现在没开"（R3）。
+		// GUI 必须据此提示"分流已失效"，不能因为服务在跑就显示正常。
+		TunLastFail *tunLastFailInfo `json:"tun_last_fail,omitempty"`
 	} `json:"readiness"`
 	// Egress 是"最近一次真实出口探测"的缓存。GET /status 只读它，绝不现场探测。
 	Egress egressReport `json:"egress"`
+}
+
+// tunLastFailInfo 是 tun.lastfail.json 的展示视图（内核写、服务只读）。
+type tunLastFailInfo struct {
+	At      string `json:"at"`
+	Reason  string `json:"reason"`
+	Adapter string `json:"adapter,omitempty"`
+}
+
+// readTunDegraded 判断"上次 TUN 自愈连续失败、且现在 TUN 是关的"。
+// 两个条件都成立才算降级：lastfail 是历史记录，用户后来把 TUN 开起来并提交成功
+// 时会删掉它；tun.state 为 true 时说明已经重新接手流量。
+func readTunDegraded(dir string) (*tunLastFailInfo, bool) {
+	if dir == "" {
+		return nil, false
+	}
+	sb, err := os.ReadFile(filepath.Join(dir, "tun.state"))
+	if err != nil {
+		return nil, false
+	}
+	var ts struct {
+		Enable bool `json:"enable"`
+	}
+	if json.Unmarshal(sb, &ts) != nil || ts.Enable {
+		return nil, false
+	}
+	fb, err := os.ReadFile(filepath.Join(dir, "tun.lastfail.json"))
+	if err != nil {
+		return nil, false
+	}
+	var rep struct {
+		At      string `json:"at"`
+		Reason  string `json:"reason"`
+		Adapter string `json:"adapter"`
+	}
+	if json.Unmarshal(fb, &rep) != nil || rep.Reason == "" {
+		return nil, false
+	}
+	return &tunLastFailInfo{At: rep.At, Reason: rep.Reason, Adapter: rep.Adapter}, true
 }
 
 func (h *handler) status() ipcStatus {
@@ -158,6 +202,16 @@ func (h *handler) status() ipcStatus {
 	st.Readiness.Reasons = reasons
 	st.Readiness.ProxyPathReady = st.Readiness.CoreReady && !st.Recovery.Blocked &&
 		(st.Readiness.ProxyOurs || st.Readiness.TunOn)
+	tunDegraded := false
+	if store != nil {
+		if info, bad := readTunDegraded(store.dir); bad {
+			tunDegraded = true
+			st.Readiness.TunLastFail = info
+			reasons = append(reasons, fmt.Sprintf(
+				"TUN 自愈失败（%s，%s），当前未接管流量", info.Reason, info.At))
+			st.Readiness.Reasons = reasons
+		}
+	}
 	// 兼容字段：老 GUI 只认 egress_ready。保留但**降级**为"代理路径就绪"，
 	// 它绝不代表真实出网——真实出网只看 egress_verified / egress.result。
 	st.Readiness.EgressReady = st.Readiness.ProxyPathReady
@@ -170,6 +224,10 @@ func (h *handler) status() ipcStatus {
 		st.Readiness.Level = "stopped"
 	case st.Recovery.Blocked:
 		st.Readiness.Level = "blocked"
+	case tunDegraded:
+		// TUN 自愈失败且当前没开：即使系统代理还指着我们，分流也已经变了样，
+		// 不能报 ready。
+		st.Readiness.Level = "degraded"
 	case st.Readiness.ProxyPathReady:
 		st.Readiness.Level = "ready"
 	default:
@@ -186,8 +244,7 @@ func (h *handler) status() ipcStatus {
 	return st
 }
 
-// readinessState 是界面可直接展示的八态。排序即优先级：越靠前越基础。
-//
+// readinessState 是界面可直接展示的八态。排序即优先级：越靠前越基础。//
 //	stopped          服务未运行
 //	blocked          配置恢复受阻，本服务不接管代理
 //	starting         服务在、内核未就绪
@@ -204,6 +261,9 @@ func readinessState(st ipcStatus) string {
 		return "blocked"
 	case !st.Readiness.CoreReady:
 		return "starting"
+	case st.Readiness.TunLastFail != nil:
+		// 内核自愈失败（R3）：代理路径可能还指向我们，但流量已经没在正确地走。
+		return "degraded"
 	case !st.Readiness.ProxyPathReady:
 		return "degraded"
 	case st.Egress.Checking:

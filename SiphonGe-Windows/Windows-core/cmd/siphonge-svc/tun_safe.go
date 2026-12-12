@@ -260,6 +260,9 @@ func (h *handler) runTunTransaction(confirm time.Duration, dryRun bool) (*tunTxR
 			rep.Phase = txPhaseCommitted
 			rep.Result = "committed"
 			_ = removeFile(store.tunTxPath())
+			// 用户重新把 TUN 开起来并验证通过：上一次"自愈失败"的记录不再代表现状，
+			// 留着会让 GET /status 永远报 degraded。
+			_ = removeFile(store.tunFailPath())
 			store.saveTxLast(rep)
 			log.Printf("TUN 安全事务 %s 已提交（%d 次探针）：%s", rep.ID, attempts, detail)
 			return rep, nil
