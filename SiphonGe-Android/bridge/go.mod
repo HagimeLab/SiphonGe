@@ -12,4 +12,4 @@ require (
 	gvisor.dev/gvisor v0.0.0-20250503011706-39ed1f5ac29c // indirect
 )
 
-replace github.com/HagimeLab/SiphonGe => ../kernel
+replace github.com/HagimeLab/SiphonGe => ../Android-core

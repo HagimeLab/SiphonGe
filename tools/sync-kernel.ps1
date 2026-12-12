@@ -1,8 +1,16 @@
-# 把 core/ 的内核同步到各平台「完全体」的 kernel/ 目录
+# 把上游内核 SiphonGe-core/ 分发到各平台的 core 副本
 #
-# 设计前提：内核只有一个上游（本仓库的 core/）。平台侧要改内核，
-# 先回 core/ 改、再同步，避免四份各自漂移。
+# 目录约定（2026-12-12 起）：
+#   上游（唯一真源）  SiphonGe-core/
+#   Windows 副本      SiphonGe-Windows/Windows-core/
+#   Android 副本      SiphonGe-Android/Android-core/
+#   Linux 副本        SiphonGe-Linux/Linux-core/
+#
+# 平台侧要改内核，先回 SiphonGe-core/ 改、再同步，避免四份各自漂移。
 # 每份同步后写 KERNEL-COMMIT，记录来源提交，便于追溯与回滚。
+#
+# 只覆盖内核本体（internal/、cmd/、go.mod、go.sum、LICENSE、NOTICE.md）；
+# 副本里的 bin/、docs/、old.out 属于平台侧产物，脚本不碰、也不删。
 #
 # 用法：
 #   .\tools\sync-kernel.ps1              # 同步全部平台
@@ -17,29 +25,26 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$src = Join-Path $Root 'core'
+$src = Join-Path $Root 'SiphonGe-core'
 if (-not (Test-Path $src)) { throw "上游内核不存在: $src" }
 
-# 只同步「内核本体」：internal/ cmd/ 与 go.mod/go.sum/许可证。
-# docs/ 是上游的 README 附录（体量大、与平台无关），不复制。
 $include = @('internal', 'cmd', 'go.mod', 'go.sum', 'LICENSE', 'NOTICE.md')
-$excludeDirs = @('.git', 'bin', 'docs', 'old.out')
 
 $commit = (@(& git -C $src rev-parse --short HEAD) -join '').Trim()
-# 只统计 core/ 子树：平台目录里的 kernel 副本不算上游脏
+# 只统计上游子树：平台副本里的改动不算上游脏
 $dirty = (@(& git -C $src status --porcelain -- .) -join '').Trim()
 $stamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
 
 $targets = @{
-    Windows = 'SiphonGe-Windows'
-    Android = 'SiphonGe-Android'
-    Linux   = 'SiphonGe-Linux'
+    Windows = 'SiphonGe-Windows\Windows-core'
+    Android = 'SiphonGe-Android\Android-core'
+    Linux   = 'SiphonGe-Linux\Linux-core'
 }
 
 $list = if ($Only -eq 'all') { $targets.Keys } else { @($Only) }
 
 foreach ($k in $list) {
-    $dst = Join-Path (Join-Path $Root $targets[$k]) 'kernel'
+    $dst = Join-Path $Root $targets[$k]
     New-Item -ItemType Directory -Force -Path $dst | Out-Null
 
     foreach ($item in $include) {
@@ -52,15 +57,6 @@ foreach ($k in $list) {
         }
         Copy-Item $from $to -Recurse -Force
     }
-
-    # 清掉复制过来的构建产物与文档，保持副本干净
-    foreach ($e in $excludeDirs) {
-        $p = Join-Path $dst $e
-        if (Test-Path $p) { Remove-Item $p -Recurse -Force -ErrorAction SilentlyContinue }
-    }
-    Get-ChildItem $dst -Recurse -Filter '*.exe' -ErrorAction SilentlyContinue |
-        Where-Object { $_.DirectoryName -like '*\bin' } |
-        Remove-Item -Force -ErrorAction SilentlyContinue
 
     $meta = @(
         "source=$src"

@@ -1,0 +1,15 @@
+{
+  "generated_at": "2026-12-12T17:29:20.5043255+08:00",
+  "host": "虚空终端",
+  "port": 17998,
+  "cases": [
+    {
+      "case": "EXCEPTION",
+      "pass": false,
+      "detail": "Host 未在 20s 内就绪（port=17998） @ 位于 <ScriptBlock>，D:\\desktop\\代理组件\\SiphonGe\\SiphonGe-Windows\\build\\test-config-ui.ps1: 行 100",
+      "data": null
+    }
+  ],
+  "pass": 0,
+  "total": 1
+}

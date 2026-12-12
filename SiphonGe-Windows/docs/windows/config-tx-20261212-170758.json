@@ -1,0 +1,295 @@
+{
+  "generated_at": "2026-12-12T17:08:09.4861272+08:00",
+  "host": "虚空终端",
+  "port": 17998,
+  "cases": [
+    {
+      "case": "CFG1 Service 状态快照",
+      "pass": true,
+      "detail": "up=True candidates=C:\\ProgramData\\SiphonGe\\candidates blocked=False backups=20",
+      "data": {
+        "paths": {
+          "candidates": "C:\\ProgramData\\SiphonGe\\candidates",
+          "config": "D:\\desktop\\代理组件\\SiphonGe\\SiphonGe-Windows\\dist\\SiphonGe\\bin\\config.yaml",
+          "last_good": "C:\\ProgramData\\SiphonGe\\config\\last-good.yaml",
+          "backups": "C:\\ProgramData\\SiphonGe\\config\\backups"
+        },
+        "recovery": {
+          "blocked": false,
+          "reason": ""
+        }
+      }
+    },
+    {
+      "case": "CFG0 事务前基线",
+      "pass": true,
+      "detail": "active_sha=814f13338ca5 last_good_exists=True backups=45",
+      "data": {
+        "active_sha": "814f13338ca50763d7d5cfef286da790dc7d00aa7363e3e3d3473568cadc8b8b",
+        "last_good_sha": "814f13338ca50763d7d5cfef286da790dc7d00aa7363e3e3d3473568cadc8b8b"
+      }
+    },
+    {
+      "case": "CFG2 合法候选暂存并诊断",
+      "pass": false,
+      "detail": "code=400 name= bytes= diag=",
+      "data": {
+        "candidate": {
+          "message": "候选目录不可用（C:\\ProgramData\\SiphonGe\\candidates）：[WinError 5] 拒绝访问。: 'C:\\\\ProgramData\\\\SiphonGe\\\\candidates'"
+        }
+      }
+    },
+    {
+      "case": "CFG3 非法 YAML 被拒绝且活动配置不变",
+      "pass": false,
+      "detail": "stage=400 apply_code=400 result=rejected sha_equal=True lg_equal=True",
+      "data": {
+        "apply": {
+          "result": "rejected",
+          "error": "候选配置必须在 C:\\ProgramData\\SiphonGe\\candidates 内"
+        },
+        "active_sha": "814f13338ca50763d7d5cfef286da790dc7d00aa7363e3e3d3473568cadc8b8b",
+        "last_good_sha": "814f13338ca50763d7d5cfef286da790dc7d00aa7363e3e3d3473568cadc8b8b"
+      }
+    },
+    {
+      "case": "CFG4 出口不可用 → 失败并回滚，活动配置复原",
+      "pass": false,
+      "detail": "result=rejected steps=1 sha_equal=True",
+      "data": {
+        "apply": {
+          "result": "rejected",
+          "error": "候选配置必须在 C:\\ProgramData\\SiphonGe\\candidates 内"
+        },
+        "active_sha": "814f13338ca50763d7d5cfef286da790dc7d00aa7363e3e3d3473568cadc8b8b"
+      }
+    },
+    {
+      "case": "CFG5 合法配置提交成功（committed + 备份 + last-good）",
+      "pass": false,
+      "detail": "result=rejected sha_match=False backups 45→45 last_good=True",
+      "data": {
+        "apply": {
+          "result": "rejected",
+          "error": "候选配置必须在 C:\\ProgramData\\SiphonGe\\candidates 内"
+        },
+        "active_sha": "814f13338ca50763d7d5cfef286da790dc7d00aa7363e3e3d3473568cadc8b8b",
+        "candidate_sha": null,
+        "backups": [
+          "config-20261212-142445.yaml",
+          "config-20261212-142457.yaml",
+          "config-20261212-142503.yaml",
+          "config-20261212-142729.yaml",
+          "config-20261212-142742.yaml",
+          "config-20261212-144130-20261212-144130-e1581e2178e5.yaml",
+          "config-20261212-144452-87d4ec58a760.yaml",
+          "config-20261212-145644-e7ca1838dee3.yaml",
+          "config-20261212-145754-a99511767421.yaml",
+          "config-20261212-162253-5ef44ca748f4.yaml",
+          "config-20261212-162254-768961d708e2.yaml",
+          "config-20261212-162255-46a48ebbd778.yaml",
+          "config-20261212-162257-cead9664ac8a.yaml",
+          "config-20261212-162319-e4ef37f0db78.yaml",
+          "config-20261212-162320-cb1cb27cdf39.yaml",
+          "config-20261212-162321-0f7118e45e09.yaml",
+          "config-20261212-162322-475ca074f647.yaml",
+          "config-20261212-163037-a50494637712.yaml",
+          "config-20261212-163038-ef5f9d943c01.yaml",
+          "config-20261212-163040-533e4d952033.yaml",
+          "config-20261212-163116-80a88e7ed6f3.yaml",
+          "config-20261212-163117-ec52e0e7912a.yaml",
+          "config-20261212-163119-7fc6fecee907.yaml",
+          "config-20261212-164343-2bcd9ca62a7a.yaml",
+          "config-20261212-164344-b8ce40dce9b8.yaml",
+          "config-20261212-164345-f65acaaebe8a.yaml",
+          "config-20261212-164827-89268ce57da7.yaml",
+          "config-20261212-164830-0fec559fa98c.yaml",
+          "config-20261212-164833-7e88800ffad7.yaml",
+          "config-20261212-164945-eee205b87036.yaml",
+          "config-20261212-165042-27571ff216dd.yaml",
+          "config-20261212-165045-9d6a85b727c4.yaml",
+          "config-20261212-165050-591e6c0a75bc.yaml",
+          "config-20261212-165508-9f9a2b0f5e50.yaml",
+          "config-20261212-165509-8a3bc71ad2fe.yaml",
+          "config-20261212-165511-177f254fb38b.yaml",
+          "config-20261212-165733-53c6ea43f4bb.yaml",
+          "config-20261212-165736-043b085ec5d0.yaml",
+          "config-20261212-165740-5a7c61bce077.yaml",
+          "config-20261212-165848-1bb6e9e1ca81.yaml",
+          "config-20261212-165849-70bba6cbd174.yaml",
+          "config-20261212-165851-ab42f82f2116.yaml",
+          "config-20261212-170038-be7a7bc7cb21.yaml",
+          "config-20261212-170043-a8c0f9bc0ea1.yaml",
+          "config-20261212-170047-77e85e8f3017.yaml"
+        ]
+      }
+    },
+    {
+      "case": "CFG6 并发重复提交被阻止（409 busy）",
+      "pass": false,
+      "detail": "codes=400/400",
+      "data": {
+        "first": {
+          "code": 400,
+          "body": {
+            "result": "rejected",
+            "error": "候选配置必须在 C:\\ProgramData\\SiphonGe\\candidates 内"
+          },
+          "PSComputerName": "localhost",
+          "RunspaceId": "cbe9cad8-82f3-40f5-b576-b3811659652d",
+          "PSShowComputerName": false
+        },
+        "second": {
+          "code": 400,
+          "body": {
+            "result": "rejected",
+            "error": "候选配置必须在 C:\\ProgramData\\SiphonGe\\candidates 内"
+          },
+          "raw": "\r\n{\r\n  \"result\": \"rejected\",\r\n  \"error\": \"\\u5019\\u9009\\u914D\\u7F6E\\u5FC5\\u987B\\u5728 C:\\\\ProgramData\\\\SiphonGe\\\\candidates \\u5185\"\r\n}"
+        }
+      }
+    },
+    {
+      "case": "CFG7 备份列表与磁盘一致",
+      "pass": true,
+      "detail": "svc=20 disk=45",
+      "data": {
+        "service": [
+          "config-20261212-164345-f65acaaebe8a.yaml",
+          "config-20261212-164827-89268ce57da7.yaml",
+          "config-20261212-164830-0fec559fa98c.yaml",
+          "config-20261212-164833-7e88800ffad7.yaml",
+          "config-20261212-164945-eee205b87036.yaml",
+          "config-20261212-165042-27571ff216dd.yaml",
+          "config-20261212-165045-9d6a85b727c4.yaml",
+          "config-20261212-165050-591e6c0a75bc.yaml",
+          "config-20261212-165508-9f9a2b0f5e50.yaml",
+          "config-20261212-165509-8a3bc71ad2fe.yaml",
+          "config-20261212-165511-177f254fb38b.yaml",
+          "config-20261212-165733-53c6ea43f4bb.yaml",
+          "config-20261212-165736-043b085ec5d0.yaml",
+          "config-20261212-165740-5a7c61bce077.yaml",
+          "config-20261212-165848-1bb6e9e1ca81.yaml",
+          "config-20261212-165849-70bba6cbd174.yaml",
+          "config-20261212-165851-ab42f82f2116.yaml",
+          "config-20261212-170038-be7a7bc7cb21.yaml",
+          "config-20261212-170043-a8c0f9bc0ea1.yaml",
+          "config-20261212-170047-77e85e8f3017.yaml"
+        ],
+        "disk": [
+          "config-20261212-142445.yaml",
+          "config-20261212-142457.yaml",
+          "config-20261212-142503.yaml",
+          "config-20261212-142729.yaml",
+          "config-20261212-142742.yaml",
+          "config-20261212-144130-20261212-144130-e1581e2178e5.yaml",
+          "config-20261212-144452-87d4ec58a760.yaml",
+          "config-20261212-145644-e7ca1838dee3.yaml",
+          "config-20261212-145754-a99511767421.yaml",
+          "config-20261212-162253-5ef44ca748f4.yaml",
+          "config-20261212-162254-768961d708e2.yaml",
+          "config-20261212-162255-46a48ebbd778.yaml",
+          "config-20261212-162257-cead9664ac8a.yaml",
+          "config-20261212-162319-e4ef37f0db78.yaml",
+          "config-20261212-162320-cb1cb27cdf39.yaml",
+          "config-20261212-162321-0f7118e45e09.yaml",
+          "config-20261212-162322-475ca074f647.yaml",
+          "config-20261212-163037-a50494637712.yaml",
+          "config-20261212-163038-ef5f9d943c01.yaml",
+          "config-20261212-163040-533e4d952033.yaml",
+          "config-20261212-163116-80a88e7ed6f3.yaml",
+          "config-20261212-163117-ec52e0e7912a.yaml",
+          "config-20261212-163119-7fc6fecee907.yaml",
+          "config-20261212-164343-2bcd9ca62a7a.yaml",
+          "config-20261212-164344-b8ce40dce9b8.yaml",
+          "config-20261212-164345-f65acaaebe8a.yaml",
+          "config-20261212-164827-89268ce57da7.yaml",
+          "config-20261212-164830-0fec559fa98c.yaml",
+          "config-20261212-164833-7e88800ffad7.yaml",
+          "config-20261212-164945-eee205b87036.yaml",
+          "config-20261212-165042-27571ff216dd.yaml",
+          "config-20261212-165045-9d6a85b727c4.yaml",
+          "config-20261212-165050-591e6c0a75bc.yaml",
+          "config-20261212-165508-9f9a2b0f5e50.yaml",
+          "config-20261212-165509-8a3bc71ad2fe.yaml",
+          "config-20261212-165511-177f254fb38b.yaml",
+          "config-20261212-165733-53c6ea43f4bb.yaml",
+          "config-20261212-165736-043b085ec5d0.yaml",
+          "config-20261212-165740-5a7c61bce077.yaml",
+          "config-20261212-165848-1bb6e9e1ca81.yaml",
+          "config-20261212-165849-70bba6cbd174.yaml",
+          "config-20261212-165851-ab42f82f2116.yaml",
+          "config-20261212-170038-be7a7bc7cb21.yaml",
+          "config-20261212-170043-a8c0f9bc0ea1.yaml",
+          "config-20261212-170047-77e85e8f3017.yaml"
+        ]
+      }
+    },
+    {
+      "case": "CFG8 非候选/穿越路径被拒绝",
+      "pass": true,
+      "detail": "codes=400/400",
+      "data": {
+        "absolute": {
+          "code": 400,
+          "body": {
+            "result": "rejected",
+            "error": "候选配置必须在 C:\\ProgramData\\SiphonGe\\candidates 内"
+          },
+          "raw": "\r\n{\r\n  \"result\": \"rejected\",\r\n  \"error\": \"\\u5019\\u9009\\u914D\\u7F6E\\u5FC5\\u987B\\u5728 C:\\\\ProgramData\\\\SiphonGe\\\\candidates \\u5185\"\r\n}"
+        },
+        "traversal": {
+          "code": 400,
+          "body": {
+            "result": "rejected",
+            "error": "候选配置必须在 C:\\ProgramData\\SiphonGe\\candidates 内"
+          },
+          "raw": "\r\n{\r\n  \"result\": \"rejected\",\r\n  \"error\": \"\\u5019\\u9009\\u914D\\u7F6E\\u5FC5\\u987B\\u5728 C:\\\\ProgramData\\\\SiphonGe\\\\candidates \\u5185\"\r\n}"
+        }
+      }
+    },
+    {
+      "case": "CFG9 last-good 回退走完整事务",
+      "pass": true,
+      "detail": "code=200 result=rolled_back_to_last_good sha_match_lg=True",
+      "data": {
+        "rollback": {
+          "id": "cfg-rollback-20261212-170802-a2bf4e07ea44",
+          "phase": "COMMITTED",
+          "dry_run": false,
+          "started_at": "2026-12-12T17:08:02+08:00",
+          "source": "last-good",
+          "active_path": "D:\\desktop\\代理组件\\SiphonGe\\SiphonGe-Windows\\dist\\SiphonGe\\bin\\config.yaml",
+          "proxies": 0,
+          "groups": 0,
+          "rules": 0,
+          "steps": [
+            {
+              "name": "回退:写入 last-good",
+              "ok": true,
+              "detail": "522348 字节",
+              "ms": 4
+            },
+            {
+              "name": "回退:验证",
+              "ok": true,
+              "detail": "mixed_port=17890",
+              "ms": 7034
+            }
+          ],
+          "result": "rolled_back_to_last_good"
+        },
+        "active_sha": "814f13338ca50763d7d5cfef286da790dc7d00aa7363e3e3d3473568cadc8b8b",
+        "last_good_sha": "814f13338ca50763d7d5cfef286da790dc7d00aa7363e3e3d3473568cadc8b8b"
+      }
+    },
+    {
+      "case": "EXCEPTION",
+      "pass": false,
+      "detail": "无法将自变量绑定到参数 'LiteralPath'，因为它是空字符串。 @ 位于 <ScriptBlock>，D:\\desktop\\代理组件\\SiphonGe\\SiphonGe-Windows\\build\\test-config-ui.ps1: 行 197",
+      "data": null
+    }
+  ],
+  "pass": 5,
+  "total": 11
+}
