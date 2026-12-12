@@ -61,6 +61,12 @@ type configTxReport struct {
 	ActiveAt  string `json:"active_path"`
 	Backup    string `json:"backup,omitempty"`
 	SHA256    string `json:"sha256,omitempty"`
+	// SourceSHA 是事务实际使用内容的 sha256（= SHA256，保留字段名是为了日志里能一眼看出
+	// "这是从候选文件中读出来的那份内容"，而不是活动配置的 sha）。
+	SourceSHA string `json:"source_sha256,omitempty"`
+	// Snapshot 是事务读取候选时落下的不可变快照路径（SYSTEM/Administrators 独占）。
+	// 诊断、结构校验、写入活动配置都用这一份内容，避免"诊断 A、执行 B"的竞态。
+	Snapshot  string `json:"snapshot,omitempty"`
 	Proxies   int    `json:"proxies"`
 	Groups    int    `json:"groups"`
 	Rules     int    `json:"rules"`
@@ -253,7 +259,7 @@ func (r *configTxReport) backupFileName() string {
 }
 
 // runConfigTransaction 是配置事务主体。
-func (h *handler) runConfigTransaction(newPath string, verifyWindow time.Duration, dryRun bool) (*configTxReport, error) {
+func (h *handler) runConfigTransaction(newPath, expectedSHA string, verifyWindow time.Duration, dryRun bool) (*configTxReport, error) {
 	if verifyWindow <= 0 {
 		verifyWindow = defaultVerifyWc
 	}
@@ -282,20 +288,31 @@ func (h *handler) runConfigTransaction(newPath string, verifyWindow time.Duratio
 		}
 	}
 
-	// 1) 读入新配置
+	// 1) 读入新配置：从"拒绝写/删共享"的句柄读出，落成 SYSTEM 独占快照，
+	//    后面的结构校验、诊断、写入活动配置、sha256 全部用这份快照内容。
 	t := time.Now()
-	newBytes, err := os.ReadFile(newPath)
+	newBytes, snapshotPath, err := snapshotCandidate(newPath, expectedSHA)
 	if err != nil {
 		rep.step("准备:读取新配置", t, false, err.Error())
 		return cfgFail(rep, err)
 	}
+	rep.Snapshot = snapshotPath
+	// 事务正常收尾（提交/试运行）后删快照；失败/回滚保留快照作为取证材料（目录仅 SYSTEM/Admins 可读写）。
+	defer func() {
+		if rep.Snapshot != "" && (rep.Result == "committed" || rep.Result == "dry_run") {
+			if err := os.Remove(rep.Snapshot); err == nil {
+				rep.Snapshot = ""
+			}
+		}
+	}()
 	if len(newBytes) == 0 || len(newBytes) > maxConfigBytes {
 		msg := fmt.Sprintf("配置大小异常（%d 字节，允许 1..%d）", len(newBytes), maxConfigBytes)
 		rep.step("准备:读取新配置", t, false, msg)
 		return cfgFail(rep, fmt.Errorf("%s", msg))
 	}
 	rep.SHA256 = sha256Hex(newBytes)
-	rep.step("准备:读取新配置", t, true, fmt.Sprintf("%d 字节 sha256=%s", len(newBytes), rep.SHA256[:12]))
+	rep.SourceSHA = rep.SHA256
+	rep.step("准备:读取新配置", t, true, fmt.Sprintf("%d 字节 sha256=%s snapshot=%s", len(newBytes), rep.SHA256[:12], filepath.Base(snapshotPath)))
 
 	// 2) 备份现网配置：先备份再动手，顺序不能反。
 	t = time.Now()

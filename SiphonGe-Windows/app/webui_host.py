@@ -41,6 +41,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import uuid
 import webbrowser
 import winreg
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -784,8 +785,10 @@ def stage_candidate(name: str, content: bytes) -> dict:
         d.mkdir(parents=True, exist_ok=True)
     except Exception as e:
         raise RuntimeError(f"候选目录不可用（{d}）：{e}") from e
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    target = d / f"{stamp}-{_safe_candidate_name(name)}"
+    # 文件名用 UUID：秒级时间戳会在并发导入时撞名，os.replace 会把别人的候选直接覆盖掉。
+    target = d / f"{uuid.uuid4().hex}-{_safe_candidate_name(name)}"
+    if target.exists():
+        raise RuntimeError(f"候选文件名冲突：{target.name}")
     tmp = target.with_suffix(target.suffix + ".part")
     try:
         tmp.write_bytes(content)
@@ -838,7 +841,7 @@ def config_state() -> dict:
     }
 
 
-def config_apply(path: str, verify_seconds: int = 15, dry_run: bool = False) -> tuple[int, dict]:
+def config_apply(path: str, verify_seconds: int = 15, dry_run: bool = False, sha256: str = "") -> tuple[int, dict]:
     """发起一次配置事务。所有拒绝原因都带具体字段，UI 直接展示，不猜。"""
     if not svc.reachable():
         return 409, {"result": "unreachable", "error": "服务未运行，配置事务只能由 Service 执行"}
@@ -871,7 +874,7 @@ def config_apply(path: str, verify_seconds: int = 15, dry_run: bool = False) -> 
     if not _cfg_busy.acquire(blocking=False):
         return 409, {"result": "busy", "error": "已有一个配置事务在执行"}
     try:
-        rep = svc.apply_config(str(target))
+        rep = svc.apply_config(str(target), sha256)
     finally:
         _cfg_busy.release()
     svc.invalidate()
@@ -1206,6 +1209,7 @@ class Handler(BaseHTTPRequestHandler):
                 str(body.get("path") or ""),
                 int(body.get("verify_seconds") or 15),
                 bool(body.get("dry_run")),
+                str(body.get("sha256") or ""),
             )
             return self._json(code, rep)
 
@@ -1548,4 +1552,5 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
 

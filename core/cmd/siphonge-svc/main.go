@@ -70,6 +70,7 @@ func main() {
 	flag.StringVar(&opt.ipcPath, "ipc", "", "GUI↔服务 的本地套接字（默认 %ProgramData%\\SiphonGe\\control.sock，传 none 关闭）")
 	flag.StringVar(&opt.ctl, "ctl", "", "客户端模式：status/proxy-on/proxy-off/restart/tun-on/tun-off/tun-smoke/tun-smoke-dry/tun-report/config-last/config-backups/config-rollback/stop/configs")
 	applyCfg := flag.String("apply-config", "", "客户端模式：对指定 YAML 发起配置事务（校验→备份→应用→验证→失败回滚）")
+	applyCfgSHA := flag.String("apply-config-sha", "", "客户端模式：调用方期望的候选内容 sha256（与诊断时一致，不一致则拒绝）")
 	flag.Parse()
 
 	exe, _ := os.Executable()
@@ -114,7 +115,7 @@ func main() {
 			log.Fatal("-apply-config requires an IPC socket")
 		}
 		utf8Console()
-		if err := ctlApplyConfig(*applyCfg, opt.ipcPath); err != nil {
+		if err := ctlApplyConfig(*applyCfg, *applyCfgSHA, opt.ipcPath); err != nil {
 			log.Fatalf("%v", err)
 		}
 		return
@@ -801,4 +802,5 @@ func waitServiceStopped(s *mgr.Service, timeout time.Duration) error {
 	}
 	return fmt.Errorf("%v 内服务未停止", timeout)
 }
+
 

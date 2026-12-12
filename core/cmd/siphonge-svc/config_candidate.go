@@ -17,6 +17,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/exec"
@@ -208,4 +209,112 @@ func isReparsePoint(fi os.FileInfo) bool {
 	}
 	return false
 }
+
+// ---- 候选快照：把"校验过的内容"和"事务真正用的内容"钉成同一份 ----
+//
+// 只做路径校验是不够的：validateCandidatePath 返回之后、事务读文件之前，
+// 普通用户（候选目录是 Users 可写）可以把文件换掉，SYSTEM 就会执行一份没被诊断过的配置。
+// 这里用三步把窗口关掉：
+//   1) 以"拒绝写/删共享"的方式打开文件（别的进程改不了、删不掉），
+//   2) 从同一个句柄读出全部内容并核对大小/属性/sha256，
+//   3) 把内容落到 SYSTEM/Administrators 独占的快照目录，事务只认这份快照。
+
+func txSnapshotDir() string {
+	if store == nil {
+		return filepath.Join(os.Getenv("ProgramData"), "SiphonGe", "state", "tx-snapshots")
+	}
+	return filepath.Join(store.dir, "tx-snapshots")
+}
+
+func ensureTxSnapshotDir() error {
+	dir := txSnapshotDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("建事务快照目录失败: %w", err)
+	}
+	if !runningElevated() {
+		return nil
+	}
+	out, err := exec.Command("icacls", dir,
+		"/inheritance:r",
+		"/grant:r", "*S-1-5-18:(OI)(CI)F", // SYSTEM
+		"/grant:r", "*S-1-5-32-544:(OI)(CI)F", // Administrators
+	).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("事务快照目录授权失败: %v %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// snapshotCandidate 读取候选并生成不可变快照，返回快照内容与快照路径。
+//
+// expectedSHA 非空时（Host 会把"诊断时那份内容"的 sha256 传进来），
+// 只要实际内容与诊断内容不一致就直接拒绝——宁可让用户重新导入，也不执行没诊断过的配置。
+func snapshotCandidate(p, expectedSHA string) (data []byte, snapshotPath string, err error) {
+	data, err = readCandidateLocked(p)
+	if err != nil {
+		return nil, "", err
+	}
+	sum := sha256Hex(data)
+	if expectedSHA != "" && !strings.EqualFold(expectedSHA, sum) {
+		return nil, "", fmt.Errorf("候选内容在诊断后发生变化（诊断 sha=%s，当前 sha=%s），拒绝执行", shortSHA(expectedSHA), shortSHA(sum))
+	}
+	if err := ensureTxSnapshotDir(); err != nil {
+		return nil, "", err
+	}
+	snapshotPath = filepath.Join(txSnapshotDir(), fmt.Sprintf("tx-%s-%s.yaml", shortSHA(sum), time.Now().Format("20060102-150405.000")))
+	if err := os.WriteFile(snapshotPath, data, 0o600); err != nil {
+		return nil, "", fmt.Errorf("写事务快照失败: %w", err)
+	}
+	return data, snapshotPath, nil
+}
+
+// readCandidateLocked 校验并以"拒绝写/删共享"的方式打开候选，从同一句柄读完全部内容。
+func readCandidateLocked(p string) ([]byte, error) {
+	abs, err := validateCandidatePath(p)
+	if err != nil {
+		return nil, err
+	}
+	ptr, err := syscall.UTF16PtrFromString(abs)
+	if err != nil {
+		return nil, fmt.Errorf("候选路径无法转换为 Windows 路径: %w", err)
+	}
+	// FILE_SHARE_READ：只允许别人读；写、删都会被共享冲突挡在门外。
+	h, err := syscall.CreateFile(ptr, syscall.GENERIC_READ, syscall.FILE_SHARE_READ, nil,
+		syscall.OPEN_EXISTING, syscall.FILE_ATTRIBUTE_NORMAL|syscall.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return nil, fmt.Errorf("打开候选配置失败: %w", err)
+	}
+	f := os.NewFile(uintptr(h), abs)
+	defer f.Close()
+
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("读取候选属性失败: %w", err)
+	}
+	if isReparsePoint(fi) {
+		return nil, fmt.Errorf("候选配置是 reparse point，拒绝")
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("候选配置不是普通文件")
+	}
+	if fi.Size() <= 0 || fi.Size() > candidateMaxBytes {
+		return nil, fmt.Errorf("候选配置大小异常（%d 字节）", fi.Size())
+	}
+	data, err := io.ReadAll(io.LimitReader(f, candidateMaxBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("读取候选配置失败: %w", err)
+	}
+	if len(data) == 0 || len(data) > candidateMaxBytes {
+		return nil, fmt.Errorf("候选配置大小异常（%d 字节）", len(data))
+	}
+	return data, nil
+}
+
+func shortSHA(s string) string {
+	if len(s) > 16 {
+		return s[:16]
+	}
+	return s
+}
+
 

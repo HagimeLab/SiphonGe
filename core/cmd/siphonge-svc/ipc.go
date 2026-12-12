@@ -223,6 +223,7 @@ func (s *ipcServer) tunTransaction(w http.ResponseWriter, r *http.Request) {
 func (s *ipcServer) configTransaction(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Path          string `json:"path"`
+		SHA256        string `json:"sha256"`
 		VerifySeconds int    `json:"verify_seconds"`
 		DryRun        bool   `json:"dry_run"`
 	}
@@ -243,7 +244,7 @@ func (s *ipcServer) configTransaction(w http.ResponseWriter, r *http.Request) {
 	}
 	defer cfgTxMu.Unlock()
 
-	rep, err := s.h.runConfigTransaction(cand, time.Duration(body.VerifySeconds)*time.Second, body.DryRun)
+	rep, err := s.h.runConfigTransaction(cand, body.SHA256, time.Duration(body.VerifySeconds)*time.Second, body.DryRun)
 	code := http.StatusOK
 	if err != nil {
 		code = http.StatusBadGateway
@@ -287,10 +288,20 @@ func (s *ipcServer) configDiagnostics(w http.ResponseWriter, r *http.Request) {
 	if path == "" {
 		path = opt.cfg
 	} else {
-		// 候选路径与事务入口同一边界：诊断也不能被用来读任意文件。
+		// 候选路径与事务入口同一边界：诊断也不能被用来读任意文件；
+		// 而且必须用"拒绝写/删共享"的句柄读，避免诊断内容与事务内容不一致。
 		cand, err := validateCandidatePath(path)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, fmt.Errorf("候选配置被拒绝: %w", err))
+			return
+		}
+		if _, err := os.Stat(cand); err == nil {
+			b, rerr := readCandidateLocked(cand)
+			if rerr != nil {
+				writeErr(w, http.StatusBadRequest, fmt.Errorf("候选配置被拒绝: %w", rerr))
+				return
+			}
+			writeJSON(w, http.StatusOK, diagnoseConfig(b, cand))
 			return
 		}
 		path = cand
@@ -337,7 +348,7 @@ func (s *ipcServer) configs(w http.ResponseWriter, r *http.Request) {
 // ctlApplyConfig 供 GUI/命令行发起配置事务：siphonge-svc -apply-config <yaml>。
 //
 // 超时给到 3 分钟：重载要拉订阅、建出站、等节点探测，15s 会先于事务结束就断开。
-func ctlApplyConfig(path, sockPath string) error {
+func ctlApplyConfig(path, expectedSHA, sockPath string) error {
 	if _, err := os.Stat(path); err != nil {
 		return fmt.Errorf("配置文件不可读: %w", err)
 	}
@@ -357,7 +368,7 @@ func ctlApplyConfig(path, sockPath string) error {
 			},
 		},
 	}
-	body, _ := json.Marshal(map[string]any{"path": path})
+	body, _ := json.Marshal(map[string]any{"path": path, "sha256": expectedSHA})
 	req, err := http.NewRequest(http.MethodPost, "http://pv/config/transaction", bytes.NewReader(body))
 	if err != nil {
 		return err

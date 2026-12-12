@@ -91,7 +91,10 @@ func (h *handler) status() ipcStatus {
 	h.mu.Unlock()
 	st.Recovery.Blocked, st.Recovery.Reason = blocked, reason
 	st.Paths.Candidates, st.Paths.Config = candidateDir(), opt.cfg
-	st.Paths.LastGood, st.Paths.Backups = store.configLastGood(), store.configBackups()
+	// 单测里 store 可能为 nil（只验证状态形状），状态接口不能因为一个路径把服务打崩。
+	if store != nil {
+		st.Paths.LastGood, st.Paths.Backups = store.configLastGood(), store.configBackups()
+	}
 
 	st.Service.Running = !stopped
 	st.Service.PID = os.Getpid()

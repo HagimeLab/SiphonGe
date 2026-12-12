@@ -130,7 +130,7 @@ def tun_report() -> dict | None:
         return None
 
 
-def apply_config(path: str, timeout: float = 200.0) -> dict | None:
+def apply_config(path: str, sha256: str = "", timeout: float = 200.0) -> dict | None:
     """发起一次配置事务：校验 → 备份 → 应用 → 热重载 → 真实出网验证 → 失败回滚。
 
     走 `-apply-config`，和 GUI 用的是同一套服务端事务，不存在"界面自己改文件"的旁路。
@@ -139,7 +139,7 @@ def apply_config(path: str, timeout: float = 200.0) -> dict | None:
     if not exe.exists():
         raise RuntimeError(f"缺少服务二进制：{exe}")
     proc = subprocess.run(
-        [str(exe), "-apply-config", str(path)],
+        [str(exe), "-apply-config", str(path), "-apply-config-sha", sha256 or ""],
         capture_output=True, timeout=timeout, creationflags=CREATE_NO_WINDOW,
     )
     text = (proc.stdout or b"").decode("utf-8", errors="replace").strip()
@@ -246,3 +246,4 @@ def status_cached(ttl: float = CACHE_TTL) -> dict | None:
 def invalidate() -> None:
     _cache["t"] = 0.0
     _cache["st"] = None
+

@@ -1716,10 +1716,10 @@
         : sev === 'warning' ? 'text-amber-200 border-amber-400/30 bg-amber-500/10'
           : 'text-zinc-300 border-white/[0.08] bg-white/[0.04]';
       return '<div class="rounded-xl border ' + cls + ' px-2.5 py-2 text-[11px] leading-relaxed">' +
-        '<span class="font-mono uppercase mr-1.5">' + sev + '</span>' +
-        (f.message || '') +
-        (f.affected_field ? '<span class="text-zinc-400"> · ' + f.affected_field + '</span>' : '') +
-        (f.suggested_action ? '<div class="text-zinc-400 mt-1">建议：' + f.suggested_action + '</div>' : '') +
+        '<span class="font-mono uppercase mr-1.5">' + esc(sev) + '</span>' +
+        esc(f.message || '') +
+        (f.affected_field ? '<span class="text-zinc-400"> · ' + esc(f.affected_field) + '</span>' : '') +
+        (f.suggested_action ? '<div class="text-zinc-400 mt-1">建议：' + esc(f.suggested_action) + '</div>' : '') +
         '</div>';
     }).join('');
   }
@@ -1733,7 +1733,7 @@
       ok: ['OK', 'text-emerald-200 bg-emerald-500/10 border-emerald-400/30']
     };
     var m = map[lv] || [(lv || '未知').toUpperCase(), 'text-zinc-400 bg-white/[0.04] border-white/[0.08]'];
-    return '<span class="px-1.5 py-0.5 rounded border text-[10px] font-mono ' + m[1] + '">' + m[0] + '</span>';
+    return '<span class="px-1.5 py-0.5 rounded border text-[10px] font-mono ' + m[1] + '">' + esc(m[0]) + '</span>';
   }
 
   // 候选块：Proxies 的导入卡里显示（选文件/粘贴之后）
@@ -1745,7 +1745,7 @@
       '<div class="mt-3 rounded-xl border border-white/[0.1] bg-[#080808] p-3 space-y-2">' +
         '<div class="flex items-center justify-between gap-2">' +
           '<div class="min-w-0">' +
-            '<div class="text-[11px] text-zinc-300 truncate font-mono">' + c.name + '</div>' +
+            '<div class="text-[11px] text-zinc-300 truncate font-mono">' + esc(c.name) + '</div>' +
             '<div class="text-[10px] text-zinc-500 font-mono">' + fmtBytes(c.bytes) + ' · sha256 ' + String(c.sha256 || '').slice(0, 12) + '…</div>' +
           '</div>' +
           '<div class="flex items-center gap-1.5 shrink-0">' + cfgLevelChip((diag || {}).level) +
@@ -1754,7 +1754,7 @@
         '</div>' +
         '<div class="text-[10px] text-amber-200/80">候选已载入 ≠ 配置已提交。应用后才会进入 Service 事务。</div>' +
         (diag ? '<div class="space-y-1.5">' + cfgDiagList(diag) + '</div>'
-              : '<div class="text-[11px] text-rose-300">诊断不可用：' + (c.diagnostics_error || '') + '</div>') +
+              : '<div class="text-[11px] text-rose-300">诊断不可用：' + esc(c.diagnostics_error || '') + '</div>') +
         '<div class="flex items-center gap-2 pt-1">' +
           '<button id="cfgDryBtn" class="px-3 py-1.5 rounded-lg bg-white/[0.07] hover:bg-white/[0.14] text-[11px] text-zinc-200">试运行（不落盘）</button>' +
           '<button id="cfgApplyBtn"' + (String((diag || {}).level || '').toLowerCase() === 'error' ? ' disabled' : '') +
@@ -1789,13 +1789,13 @@
 
     if (!st.service_up) {
       return head + '<div class="rounded-xl border border-amber-400/30 bg-amber-500/10 px-3 py-2.5 text-[11px] text-amber-100">Service 不可达：配置事务只能在服务运行时执行，界面不会假装成功。</div>' +
-        (cfg.error ? '<div class="text-[11px] text-rose-300">' + cfg.error + '</div>' : '') + '</div>';
+        (cfg.error ? '<div class="text-[11px] text-rose-300">' + esc(cfg.error) + '</div>' : '') + '</div>';
     }
 
     var block = rec.blocked
       ? '<div class="rounded-xl border border-rose-400/30 bg-rose-500/10 px-3 py-2.5 text-[11px] text-rose-100">' +
           '<div class="font-semibold mb-1">配置恢复受阻（recovery.blocked）</div>' +
-          '<div>' + (rec.reason || '存在未完成的配置事务，需人工处理事务日志。') + '</div>' +
+          '<div>' + esc(rec.reason || '存在未完成的配置事务，需人工处理事务日志。') + '</div>' +
           '<div class="text-rose-200/80 mt-1">界面已禁用应用/回退。请按日志处理 C:\\ProgramData\\SiphonGe\\state\\config.transaction 后重启服务。</div>' +
         '</div>'
       : '<div class="rounded-xl border border-white/[0.08] bg-white/[0.03] px-3 py-2 text-[11px] text-zinc-400">恢复状态正常，可执行事务。</div>';
@@ -1807,21 +1807,21 @@
       txHtml =
         '<div class="rounded-xl border border-white/[0.08] bg-[#080808] p-3 space-y-2">' +
           '<div class="flex items-center justify-between text-[11px]">' +
-            '<span class="font-mono text-zinc-300">' + (last.id || '—') + '</span>' +
-            '<span class="font-mono ' + resCls + '">' + (last.phase || '') + ' · ' + (last.result || '') + '</span>' +
+            '<span class="font-mono text-zinc-300">' + esc(last.id || '—') + '</span>' +
+            '<span class="font-mono ' + resCls + '">' + esc(last.phase || '') + ' · ' + esc(last.result || '') + '</span>' +
           '</div>' +
-          (last.error ? '<div class="text-[11px] text-rose-300">' + last.error + '</div>' : '') +
-          '<div class="text-[10px] text-zinc-500 font-mono">' + (last.started_at || '') + (last.sha256 ? ' · sha256 ' + String(last.sha256).slice(0, 12) + '…' : '') + '</div>' +
+          (last.error ? '<div class="text-[11px] text-rose-300">' + esc(last.error) + '</div>' : '') +
+          '<div class="text-[10px] text-zinc-500 font-mono">' + esc(last.started_at || '') + (last.sha256 ? ' · sha256 ' + String(last.sha256).slice(0, 12) + '…' : '') + '</div>' +
           (steps.length ? '<div class="space-y-1">' + steps.map(function (s) {
             return '<div class="flex items-start gap-2 text-[11px]">' +
               '<span class="font-mono ' + (s.ok ? 'text-emerald-300' : 'text-rose-300') + '">' + (s.ok ? '✓' : '✕') + '</span>' +
-              '<span class="text-zinc-300">' + (s.name || '') + '</span>' +
-              '<span class="text-zinc-500 flex-1">' + (s.detail || '') + '</span>' +
+              '<span class="text-zinc-300">' + esc(s.name || '') + '</span>' +
+              '<span class="text-zinc-500 flex-1">' + esc(s.detail || '') + '</span>' +
               '<span class="text-zinc-600 font-mono">' + (s.ms != null ? s.ms + 'ms' : '') + '</span>' +
             '</div>';
           }).join('') + '</div>' : '') +
           ((last.selection_restore && last.selection_restore.failed && last.selection_restore.failed.length)
-            ? '<div class="text-[11px] text-amber-200">节点选择恢复失败：' + last.selection_restore.failed.join('、') + '</div>' : '') +
+            ? '<div class="text-[11px] text-amber-200">节点选择恢复失败：' + esc(last.selection_restore.failed.join('、')) + '</div>' : '') +
         '</div>';
     } else {
       txHtml = '<div class="text-[11px] text-zinc-500">本机还没有配置事务记录。</div>';
@@ -1831,9 +1831,9 @@
       '<div class="rounded-xl border border-white/[0.08] bg-white/[0.03] px-3 py-2 text-[11px] text-zinc-400 space-y-1">' +
         '<div class="flex items-center justify-between">' +
           '<span>last-good</span>' +
-          '<span class="font-mono ' + (lg.exists ? 'text-emerald-200' : 'text-zinc-500') + '">' + (lg.exists ? (fmtBytes(lg.bytes) + ' · ' + (lg.mtime || '')) : '不存在') + '</span>' +
+          '<span class="font-mono ' + (lg.exists ? 'text-emerald-200' : 'text-zinc-500') + '">' + (lg.exists ? (fmtBytes(lg.bytes) + ' · ' + esc(lg.mtime || '')) : '不存在') + '</span>' +
         '</div>' +
-        '<div class="text-[10px] text-zinc-600 font-mono break-all">' + (lg.path || '') + '</div>' +
+        '<div class="text-[10px] text-zinc-600 font-mono break-all">' + esc(lg.path || '') + '</div>' +
         '<button id="cfgRollbackBtn" class="mt-1 px-3 py-1.5 rounded-lg bg-white/[0.07] hover:bg-white/[0.14] text-[11px] text-zinc-200 ' +
           ((rec.blocked || busy || !lg.exists) ? 'opacity-40 cursor-not-allowed' : '') + '">回退到 last-good</button>' +
       '</div>';
@@ -1841,8 +1841,8 @@
     var bHtml = backups.length
       ? '<div class="space-y-1 max-h-44 overflow-auto pr-1">' + backups.map(function (b) {
           return '<div class="flex items-center justify-between text-[11px] text-zinc-400 font-mono">' +
-            '<span class="truncate">' + (b.name || '') + '</span>' +
-            '<span class="text-zinc-600 shrink-0 ml-2">' + fmtBytes(b.bytes) + ' · ' + (b.mtime || '').replace('T', ' ').slice(0, 19) + '</span>' +
+            '<span class="truncate">' + esc(b.name || '') + '</span>' +
+            '<span class="text-zinc-600 shrink-0 ml-2">' + fmtBytes(b.bytes) + ' · ' + esc((b.mtime || '').replace('T', ' ').slice(0, 19)) + '</span>' +
           '</div>';
         }).join('') + '</div>'
       : '<div class="text-[11px] text-zinc-500">还没有备份（第一次成功应用后生成）。</div>';
@@ -1853,7 +1853,7 @@
         '<div class="space-y-2"><div class="text-[11px] text-zinc-400">回退与备份</div>' + lgHtml +
           '<div class="text-[11px] text-zinc-400 mt-2">历史备份（最近 20 个）</div>' + bHtml + '</div>' +
       '</div>' +
-      (cfg.error ? '<div class="text-[11px] text-rose-300">' + cfg.error + '</div>' : '') +
+      (cfg.error ? '<div class="text-[11px] text-rose-300">' + esc(cfg.error) + '</div>' : '') +
       '</div>';
   }
 
@@ -1885,7 +1885,7 @@
       return Promise.resolve(null);
     }
     cfgSet({ busy: true });
-    return host('/config/apply', 'POST', { path: c.path, verify_seconds: 15, dry_run: !!dryRun }, 220000).then(function (rep) {
+    return host('/config/apply', 'POST', { path: c.path, sha256: c.sha256 || '', verify_seconds: 15, dry_run: !!dryRun }, 220000).then(function (rep) {
       cfgSet({ busy: false, lastApply: rep });
       showToast((dryRun ? '试运行：' : '事务：') + cfgSummaryLine(rep), rep && /committed/.test(String(rep.result)) ? 'success' : 'warn');
       cfgRefresh().then(function () { renderCurrentView(); });
@@ -1961,3 +1961,4 @@
     try { start(); } catch (e) { showToast('初始化失败：' + e.message, 'warn'); }
   });
 })();
+

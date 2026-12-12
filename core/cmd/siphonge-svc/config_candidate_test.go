@@ -129,3 +129,32 @@ func TestValidateCandidatePathRejectsRootItself(t *testing.T) {
 		t.Fatal("候选目录本身不是候选配置")
 	}
 }
+
+func TestSnapshotCandidateRejectsChangedContent(t *testing.T) {
+	dir := withTempStore(t)
+	body := []byte("proxies: []\n")
+	p := writeCandidate(t, dir, "snap.yaml", body)
+	// 模拟"诊断的是 A，事务读到 B"：传一个和实际内容不同的 sha 必须被拒绝。
+	if _, _, err := snapshotCandidate(p, strings.Repeat("0", 64)); err == nil {
+		t.Fatal("候选内容与诊断 sha 不一致时应拒绝")
+	}
+}
+
+func TestSnapshotCandidateWritesFrozenCopy(t *testing.T) {
+	dir := withTempStore(t)
+	body := []byte("proxies: []\n")
+	p := writeCandidate(t, dir, "snap2.yaml", body)
+	got, snap, err := snapshotCandidate(p, sha256Hex(body))
+	if err != nil {
+		t.Fatalf("快照失败: %v", err)
+	}
+	if string(got) != string(body) {
+		t.Fatal("快照内容与候选内容不一致")
+	}
+	if !strings.HasPrefix(filepath.Clean(snap), filepath.Clean(txSnapshotDir())) {
+		t.Fatalf("快照不在事务快照目录: %s", snap)
+	}
+	if b, err := os.ReadFile(snap); err != nil || string(b) != string(body) {
+		t.Fatalf("快照文件内容不一致: %v", err)
+	}
+}
