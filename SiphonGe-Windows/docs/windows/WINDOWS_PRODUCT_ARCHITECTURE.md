@@ -1,0 +1,111 @@
+# SiphonGe Windows 产品架构（阶段 0 冻结稿）
+
+- 基线：`main` @ `0fb9cd7`
+- 日期：2026-12-12
+- 状态：待评审（评审通过后作为阶段 1 的架构基线）
+
+## 1. 目标形态
+
+四层结构，自下而上：
+
+```
+┌──────────────────────────────────────────────────────────┐
+│ L4  Desktop UI      app/webui  (HTML/CSS/JS, 离线依赖)    │
+│     总览 / 节点 / 连接 / 配置 / 日志 / 设置                │
+└───────────────▲──────────────────────────────────────────┘
+                │ 同源 HTTP（127.0.0.1:17999）
+┌───────────────┴──────────────────────────────────────────┐
+│ L3  Desktop Host    WebView2 窗口 + 托盘 + IPC 客户端      │
+│     唯一桌面入口；不提权；不直接杀内核                      │
+└───────────────▲──────────────────────────────────────────┘
+                │ Named Pipe / 本地套接字 RPC（版本化 JSON）
+┌───────────────┴──────────────────────────────────────────┐
+│ L2  Windows Service   siphonge-svc.exe（SYSTEM）          │
+│     CoreSupervisor / Tunnel / SysProxy / DNS / Config     │
+│     Health / Recovery / Log / Security                    │
+└───────────────▲──────────────────────────────────────────┘
+                │ 精确 PID + Job Object
+┌───────────────┴──────────────────────────────────────────┐
+│ L1  Go Core        siphonge-core.exe                      │
+│     TUN / 路由 / DNS / 规则 / 连接 / 流量                  │
+└──────────────────────────────────────────────────────────┘
+```
+
+三条硬边界：
+
+1. **UI 不碰系统**：UI 只能通过 Host 的 HTTP 面读写数据；任何提权动作由 Service 执行。
+2. **Service 不依赖 UI**：UI 退出、崩溃、被卸载，代理继续按策略运行。
+3. **Core 无平台耦合**：不把 Windows 服务逻辑塞进内核；Core 仍可单独启动、单独测试。
+
+## 2. 现状与目标的差距（只列结构性差异）
+
+| 目标 | 现状 | 差距 |
+| --- | --- | --- |
+| L3 是原生窗口 | Edge `--app` 外部进程承载 UI | 需要一个真正的窗口宿主（WebView2） |
+| L3 不提权 | 宿主用 `ShellExecuteW(runas)` 启停内核 | 提权动作要移交 Service |
+| L2 是唯一控制面 | 宿主自己管内核、自己写 HKCU 系统代理 | 需要把生命周期与系统资源收归 Service |
+| IPC 版本化 RPC | Service 已有 `control.sock`，宿主未接入 | 需要协议冻结 + 客户端实现 |
+| 端口/路径稳定 | 路径全部按源码相对定位 | 需要 `%ProgramData%` / `%LOCALAPPDATA%` 分层 |
+
+## 3. 进程关系
+
+| 进程 | 身份 | 生命周期 | 谁启动 |
+| --- | --- | --- | --- |
+| `SiphonGe.exe`（Desktop Host） | 当前用户 | 用户登录会话 | 用户 / 开机启动 |
+| `siphonge-svc.exe`（Service） | LocalSystem | 系统 | SCM，开机自启 |
+| `siphonge-core.exe`（Core） | SYSTEM（由 Service 创建） | 跟随 Service + 崩溃重启 | Service |
+| Edge/WebView2 渲染进程 | 当前用户 | 跟随 Host | Host |
+
+关键：**同一时刻只允许一个 Service 托管一个 Core**。Service 用 Job Object 绑定子进程（`core/cmd/siphonge-svc/main.go:345`），Service 被强杀时 Core 一起退出，避免孤儿进程占端口。
+
+## 4. 端口 / 路径 / 命名约定
+
+| 项 | 值 | 来源 |
+| --- | --- | --- |
+| 控制台 HTTP | `127.0.0.1:17999` | `webui_host.py:1041` |
+| 内核控制面 | `127.0.0.1:19190`，secret `siphon` | `bin/config.yaml` |
+| 混合代理端口 | 17890（受订阅模板影响） | `bin/config.yaml` |
+| 内核 API 头 | `Authorization: Bearer <secret>` | 宿主注入 |
+| 桌面→宿主认证 | `X-Siphon-UI: 1` + 实例 token | 本次新增 |
+| Service IPC | `%ProgramData%\SiphonGe\control.sock`（AF_UNIX） | `main.go:79` |
+| 程序目录 | `%ProgramFiles%\SiphonGe` | 目标 |
+| 服务数据 | `%ProgramData%\SiphonGe\{config,logs,state,subscriptions}` | 目标 |
+| 用户偏好 | `%LOCALAPPDATA%\SiphonGe\{preferences.json,ui-state.json}` | 目标 |
+
+> 冲突点（须评审）：方案写的是 **Named Pipes**，现有 Service 实现是 **AF_UNIX socket 文件**（`ipc.go:25` 注释明确说明）。两者在 Windows 上都能工作，但 ACL 模型完全不同：命名管道靠 pipe ACL，AF_UNIX 靠文件 ACL。改协议栈需要 Go 工具链重编译 Service。
+
+## 5. 控制流
+
+### 5.1 启动代理（目标态）
+
+1. UI 点「开启」→ `POST /host/proxy/start`（带实例 token）。
+2. Host 转成 IPC `StartProxy`（版本、requestId、超时）。
+3. Service 校验调用者 SID ∈ {当前登录用户, Administrators}，写审计日志。
+4. `CoreSupervisor` 组装参数：`-f <config> -mixed <port> -api 127.0.0.1:19190 -secret <s>`。
+5. `CreateProcess` → 绑定 Job Object → 等 `/version` 200（≤25s）。
+6. `TunnelManager` 按 `tun-state` 恢复上次的 TUN 选择；`SystemProxyManager` 备份 HKCU 后写入 `127.0.0.1:<mixed>`。
+7. `HealthMonitor` 每 5s 采一次 `/version`、`/connections`、进程 WS；连续 3 次失败进入 `degraded`，按指数退避重启（1/2/4/8s，上限 3 次，之后 `failed` 并停止改网络）。
+
+### 5.2 配置导入（保留现有 7 步，收敛执行者）
+
+1. 下载（≤8MB，curl 优先）→ 2. 结构校验（必须含 `proxies`/`proxy-groups`）→ 3. 拆块合并（保留本机 `mixed-port/socks-port/secret/api/tun/sniffer`）→ 4. `-stats` 干跑校验（40s 超时）→ 5. 备份到 `config/backups`（保留 10 份）→ 6. `PUT /configs` 热重载 → 7. 失败回滚并复核 `/version`。
+
+现状这 7 步全部在 `webui_host.py:532-598`，属 L3 越权；阶段 1 后整体下沉到 Service 的 `ConfigManager`。
+
+## 6. 权限边界
+
+| 能力 | UI | Host | Service | Core |
+| --- | --- | --- | --- | --- |
+| 读节点/连接/流量 | ✅ | ✅ | ✅ | ✅ |
+| 切节点、改模式 | ✅（经 Host） | ✅ | ✅ | ✅ |
+| 启停内核 | ❌ | ❌（阶段 1 后） | ✅ | — |
+| 创建/删除 TUN | ❌ | ❌ | ✅ | ✅（持句柄） |
+| 写系统代理/DNS | ❌ | ❌（阶段 1 后） | ✅ | ❌ |
+| 导入订阅 | ✅（发起） | ✅（转发） | ✅（执行+校验） | — |
+| 安装/升级/卸载 | ❌ | ❌ | ✅（安装器） | — |
+
+## 7. Alpha 1 验收定义（沿用方案原文，落成本项目口径）
+
+用户不打开终端、不写 YAML、不点 UAC，即可完成：安装 → 打开窗口 → 开启代理 → 切节点 → 关窗后代理继续跑 → 重启电脑后自动恢复 → 卸载不留残。
+
+对应 14 条验收清单见 `WINDOWS_TEST_PLAN.md` §4。

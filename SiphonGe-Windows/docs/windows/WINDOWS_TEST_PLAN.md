@@ -1,0 +1,78 @@
+# SiphonGe Windows 测试计划
+
+规则：每条用例必须给出**命令**、**预期**、**实测结果**三列；未实测的写"未执行"，不许写"通过"。
+
+## 1. 分层
+
+| 层 | 覆盖 | 工具 |
+| --- | --- | --- |
+| 单元 | 路径校验、订阅拆块/合并、sysproxy 状态机、token 比较 | `unittest`（新增 `tests/`） |
+| 集成 | 宿主 ↔ 内核（`/api` 反代）、宿主 ↔ Service（IPC） | Python 脚本 + 真内核 |
+| IPC | 权限、断连、超时、超大消息、非法命令 | `siphonge-svc.exe -ctl` + 自写客户端 |
+| 网络 | TUN 创建/清理、系统代理设置/恢复、DNS | 真机 + `ipconfig`/`netsh`/注册表 |
+| 故障注入 | kill 内核、kill 宿主、断网、休眠、双开、断电模拟 | PowerShell |
+| UI | 首屏、六页切换、图表重绘、断连提示 | headless Edge + CDP |
+| 安装 | 全新安装、升级、降级、卸载残留 | MSI（阶段 5） |
+| 安全 | 路径穿越、未授权 `/host/*`、恶意配置 | `curl --path-as-is`、脚本 |
+
+## 2. 命令基线
+
+```powershell
+# 启动宿主（源码）
+python SiphonGe-Windows\app\webui_host.py --port 17999 --no-open
+
+# 健康
+curl.exe -s -H "X-Siphon-UI: 1" http://127.0.0.1:17999/host/ping
+curl.exe -s -H "X-Siphon-UI: 1" http://127.0.0.1:17999/api/version
+
+# 测速（单节点，6s）
+$n=[uri]::EscapeDataString('节点名')
+curl.exe -s -H "X-Siphon-UI: 1" "http://127.0.0.1:17999/api/proxies/$n/delay?timeout=6000&url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204"
+```
+
+注意：`curl.exe` 必须带 `--ssl-no-revoke`，否则 SChannel 吊销检查失败会误判 000。
+
+## 3. 安全用例（本轮必须全绿）
+
+| 用例 | 命令 | 预期 |
+| --- | --- | --- |
+| 路径穿越（源码） | `curl.exe -s --path-as-is -o NUL -w "%{http_code}" http://127.0.0.1:17999/../webui_host.py` | 403 |
+| 路径穿越（编码） | `... /%2e%2e/webui_host.py` | 403（先 unquote 再校验） |
+| 正常静态 | `... /app.js`（实际文件名） | 200 |
+| 未授权启停内核 | `curl.exe -s -X POST http://127.0.0.1:17999/host/kernel/start` | 403 |
+| 错误 token | 带 `X-Siphon-Token: bad` | 403 |
+| 正确 token | 从 `index.html` 的 meta 读取 | 200 |
+| 跨站预检 | `curl.exe -X OPTIONS -H "Origin: https://evil" ...` | 405/403 |
+| 恶意订阅 | 8MB 以上 / 无 `proxies` 段 | 500 + 明确文案，配置不变 |
+
+## 4. 14 条 Alpha 1 验收清单
+
+| # | 场景 | 判定 |
+| --- | --- | --- |
+| 1 | 全新 Windows 环境安装成功 | 安装器退出码 0，开始菜单可见 |
+| 2 | 普通用户可打开桌面程序 | 无双击无响应、无 UAC |
+| 3 | Service 能独立启动/停止 | `sc start/stop SiphonGe`，`-ctl status` 一致 |
+| 4 | 桌面程序关闭后代理仍运行 | 关窗后 `curl -x 127.0.0.1:17890 https://www.gstatic.com/generate_204` = 204 |
+| 5 | 内核崩溃后能识别并恢复 | `taskkill /PID <core>` 后 ≤15s 自动拉起 |
+| 6 | Service 重启后恢复代理状态 | `sc stop/start` 后代理与系统代理都恢复 |
+| 7 | 系统代理正确设置和恢复 | 开→注册表为 `127.0.0.1:<port>`；关→回到备份值 |
+| 8 | WinTun 正确创建和清理 | `ipconfig` 出现/消失 `siphonmi` |
+| 9 | DNS 正确设置和恢复 | 断网场景 `nslookup` 正常；卸载后恢复原 DNS |
+| 10 | 错误配置不破坏有效配置 | 导入坏配置后 `/version` 仍 200，节点数不变 |
+| 11 | 升级失败可回滚 | 安装器回滚后版本号与功能不降级 |
+| 12 | 卸载无残留 | 无服务、无虚拟网卡、注册表代理项复原 |
+| 13 | 普通用户不能经 IPC 执行任意命令 | 非法命令返回 `unsupported`，无进程创建 |
+| 14 | 多开不产生重复内核 | 第二个实例退出码 0，`siphonge-core.exe` 只有一个 |
+
+## 5. 故障注入脚本口径
+
+- kill 内核：`taskkill /PID <pid> /F` → 看 Service 是否 15s 内重启，宿主徽标是否从"内核在线"转"恢复中"再转回。
+- kill 宿主：`taskkill /IM`（**仅测试用**）→ 代理不断，重开 UI 后状态与内核一致。
+- 断网：禁用物理网卡 → 内核 `degraded`，恢复网卡后自动恢复，不重复创建 TUN。
+- 休眠：`powercfg /hibernate on` + 休眠唤醒 → 检查 TUN 句柄与系统代理仍在。
+- 双开：连续启动 5 次 → 进程数 1，端口 1 个监听。
+
+## 6. 长跑
+
+- 24h：每 60s 采 `/host/metrics`，输出 `docs/monitor/stability-*.csv`。
+- 判定：宿主 WS 增长 < 20MB/24h；内核 WS 波动 < 30MB；无 4xx/5xx 突增；无进程重启。
