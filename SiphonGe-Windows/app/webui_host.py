@@ -27,11 +27,13 @@ import argparse
 import base64
 import ctypes
 import errno
+import hmac
 import http.client
 import json
 import mimetypes
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -44,16 +46,33 @@ import winreg
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-BIN = ROOT / "bin"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import core_proc  # noqa: E402 - 进程身份校验与 webui_host 共用一份实现
+
+# 打包后 __file__ 在 _MEIPASS 临时目录里，不能再用它推 BIN；资源与数据要分开定位：
+#   APP_DIR = exe 所在目录（bin/、配置、备份，用户可改）
+#   RES_DIR = 只读资源根（webui 静态文件）
+if getattr(sys, "frozen", False):
+    APP_DIR = Path(sys.executable).resolve().parent
+    RES_DIR = Path(getattr(sys, "_MEIPASS", APP_DIR))
+else:
+    APP_DIR = Path(__file__).resolve().parent.parent
+    RES_DIR = Path(__file__).resolve().parent
+
+ROOT = APP_DIR
+BIN = APP_DIR / "bin"
 CONFIG = BIN / "config.yaml"
 CORE_EXE = BIN / "siphonge-core.exe"
-WEBUI = Path(__file__).resolve().parent / "webui"
-PYLIBS = ROOT / ".pylibs"
+WEBUI = RES_DIR / "webui"
+PYLIBS = APP_DIR / ".pylibs"
 
 UI_HEADER = "X-Siphon-UI"
+TOKEN_HEADER = "X-Siphon-Token"
+TOKEN_PLACEHOLDER = "__SG_HOST_TOKEN__"
+# 每次启动生成，只注入 index.html，不落盘。挡住本机其它进程调 /host/* 变更接口。
+HOST_TOKEN = secrets.token_urlsafe(24)
 CREATE_NO_WINDOW = 0x08000000
-SW_SHOW_NORMAL = 1
+SW_HIDE = 0
 MUTEX_NAME = "Local\\SiphonGeConsole"
 ERROR_ALREADY_EXISTS = 183
 TUN_STATE = BIN / "tun.state"
@@ -113,23 +132,12 @@ def tun_settings(cfg: Path = CONFIG) -> dict:
 # ---------------- 内核进程 ----------------
 
 def core_pid() -> int:
-    try:
-        proc = subprocess.run(
-            ["tasklist", "/FI", "IMAGENAME eq siphonge-core.exe", "/FO", "CSV", "/NH"],
-            capture_output=True, timeout=5, creationflags=CREATE_NO_WINDOW,
-        )
-        # 中文 Windows 的 tasklist 输出是 GBK，不能按 UTF-8 解
-        text = (proc.stdout or b"").decode("gbk", errors="replace")
-    except Exception:
-        return 0
-    for line in text.splitlines():
-        parts = [p.strip().strip('"') for p in line.split('","')]
-        if len(parts) >= 2 and parts[0].lower() == "siphonge-core.exe":
-            try:
-                return int(parts[1])
-            except ValueError:
-                return 0
-    return 0
+    """只认"镜像完整路径 == 本实例 bin\\siphonge-core.exe"的进程。
+
+    之前只看映像名，同机另一个 SiphonGe 的内核会被当成自己的：状态显示错、
+    停止时还会把它一起杀掉。
+    """
+    return core_proc.first_pid(CORE_EXE)
 
 
 class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
@@ -212,7 +220,8 @@ def api_alive(timeout: float = 1.2) -> bool:
 
 
 def _shell_runas(exe: str, params: str, cwd: str | None) -> int:
-    return ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, cwd, SW_SHOW_NORMAL)
+    # SW_HIDE：提权进程只做一件事就退出，弹黑框会让"点一下"变成"闪一下"
+    return ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, cwd, SW_HIDE)
 
 
 # ---------------- 系统代理（HKCU + WinINet 刷新） ----------------
@@ -623,15 +632,21 @@ def start_core() -> int:
 def stop_core() -> None:
     # 先把系统代理摘掉，避免内核停了以后浏览器还在往死端口打
     restore_sysproxy_on_exit()
-    rc = _shell_runas("taskkill", "/F /IM siphonge-core.exe", None)
-    if rc <= 32:
-        raise RuntimeError(f"提权停止失败（ShellExecuteW={rc}）")
+    pid = core_pid()
+    if not pid:
+        invalidate_pid_cache()
+        return
+    try:
+        core_proc.stop(pid)          # 已校验镜像路径，只杀这一个 PID
+    except Exception as e:
+        raise RuntimeError(f"提权停止失败：{e}") from e
     invalidate_pid_cache()
     deadline = time.time() + 10
     while time.time() < deadline:
-        if core_pid() == 0:
+        if not core_proc.image_path(pid):
             return
         time.sleep(0.25)
+    raise RuntimeError(f"PID {pid} 在 10 秒内没有退出")
 
 
 # ---------------- HTTP ----------------
@@ -659,6 +674,17 @@ class Handler(BaseHTTPRequestHandler):
         if not (host.startswith("127.0.0.1") or host.startswith("localhost")):
             return False
         return self.headers.get(UI_HEADER) == "1"
+
+    def _authorized(self) -> bool:
+        """变更类接口必须带本次启动生成的实例令牌。
+
+        仅靠 Host + 自定义头挡不住本机其它进程：它们可以直接构造请求。
+        令牌只存在于内存与 index.html 的 meta 里，不落盘。
+        """
+        if not self._trusted():
+            return False
+        got = self.headers.get(TOKEN_HEADER) or ""
+        return bool(got) and hmac.compare_digest(got, HOST_TOKEN)
 
     def _body(self) -> bytes | None:
         n = int(self.headers.get("Content-Length") or 0)
@@ -690,6 +716,9 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/host/"):
             if not self._trusted():
                 return self._json(403, {"message": "缺少本地 UI 标头"})
+            # GET 是只读状态；任何会改系统/进程的请求都要实例令牌
+            if method != "GET" and not self._authorized():
+                return self._json(403, {"message": "缺少实例令牌（只允许当前控制台窗口操作）"})
             return self._host(method, path)
         if method != "GET":
             return self._json(405, {"message": "method not allowed"})
@@ -698,14 +727,22 @@ class Handler(BaseHTTPRequestHandler):
     # ---- 静态 ----
 
     def _static(self, path: str):
-        rel = "index.html" if path in ("/", "") else path.lstrip("/")
-        target = (WEBUI / rel).resolve()
-        if not str(target).startswith(str(WEBUI.resolve())) or not target.is_file():
+        # urlsplit 不解码，这里先解码再做边界判断：/..%2f 和 /../ 必须走同一套校验
+        rel = urllib.parse.unquote(path).lstrip("/") or "index.html"
+        root = WEBUI.resolve()
+        target = (root / rel).resolve()
+        # 之前的 str.startswith 会把 app/webui_host.py 当成"在 app/webui 里"（同前缀）
+        if target != root and root not in target.parents:
+            return self._json(403, {"message": "forbidden"})
+        if not target.is_file():
             return self._json(404, {"message": "not found"})
         ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
         if ctype.startswith("text/") or ctype in ("application/javascript", "application/json"):
             ctype += "; charset=utf-8"
         data = target.read_bytes()
+        if target.name == "index.html":
+            # 实例令牌只在内存里，页面从 meta 读，别处拿不到
+            data = data.replace(TOKEN_PLACEHOLDER.encode(), HOST_TOKEN.encode())
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
@@ -1051,7 +1088,8 @@ def main() -> int:
         try:
             conn = http.client.HTTPConnection("127.0.0.1", args.port, timeout=2)
             conn.request("POST", "/host/quit", headers={UI_HEADER: "1", "Content-Length": "0"})
-            print("已请求退出" if conn.getresponse().status == 200 else "没有实例在运行")
+            code = conn.getresponse().status
+            print("已请求退出" if code == 200 else f"被拒绝（HTTP {code}）：请用托盘菜单退出")
         except Exception:
             print("没有实例在运行")
         return 0

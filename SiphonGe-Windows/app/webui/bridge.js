@@ -19,6 +19,12 @@
 (function () {
   'use strict';
 
+  // 宿主注入的实例令牌：只用于 /host/* 的变更请求，页面脚本之外拿不到（不落盘、不进 URL）
+  var HOST_TOKEN = (function () {
+    var m = document.querySelector('meta[name="siphon-token"]');
+    return m ? String(m.getAttribute('content') || '') : '';
+  })();
+
   if (!window.lucide) window.lucide = { createIcons: function () {} };
   var hasChart = function () { return typeof window.Chart !== 'undefined'; };
 
@@ -89,7 +95,7 @@
     opts = opts || {};
     var init = {
       method: opts.method || 'GET',
-      headers: { 'X-Siphon-UI': '1' },
+      headers: { 'X-Siphon-UI': '1', 'X-Siphon-Token': HOST_TOKEN },
       cache: 'no-store'
     };
     if (opts.body !== undefined) {
@@ -111,7 +117,7 @@
   }
 
   function host(path, method, body) {
-    var init = { method: method || 'GET', headers: { 'X-Siphon-UI': '1' }, cache: 'no-store' };
+    var init = { method: method || 'GET', headers: { 'X-Siphon-UI': '1', 'X-Siphon-Token': HOST_TOKEN }, cache: 'no-store' };
     if (body !== undefined) {
       init.headers['Content-Type'] = 'application/json';
       init.body = JSON.stringify(body);

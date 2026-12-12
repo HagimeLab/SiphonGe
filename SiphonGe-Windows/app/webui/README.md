@@ -189,6 +189,10 @@ GET /host/metrics ─┘
 
 ## 安全边界
 
-- 只监听 `127.0.0.1`，并校验 `Host` 与自定义头 `X-Siphon-UI: 1`（挡住跨站表单/其他页面 CSRF；
-  原生程序仍可读配置，这条只防浏览器侧）。
+- 只监听 `127.0.0.1`，并校验 `Host` 与自定义头 `X-Siphon-UI: 1`（挡住跨站表单/其他页面 CSRF）。
+- **变更类 `/host/*` 还要带实例令牌**：宿主每次启动生成 32 位随机串，只注入 `index.html` 的
+  `<meta name="siphon-token">`，不落盘、不进 URL；`bridge.js` 自动带上 `X-Siphon-Token`。
+  本机其它进程即使知道端口，也调不动启停内核 / 系统代理 / 订阅导入。
+- 静态文件用 `Path.is_relative_to` 判边界，`/../webui_host.py` 与 `/%2e%2e/...` 一律 403。
+- 停内核只按 PID，且校验镜像完整路径等于本实例 `bin\siphonge-core.exe`；不再 `taskkill /IM`。
 - `secret` 只在宿主侧注入 `Authorization: Bearer`，页面里拿不到明文。

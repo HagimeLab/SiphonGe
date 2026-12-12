@@ -3,6 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <!-- 宿主在返回本页时把 __SG_HOST_TOKEN__ 替换成本次启动的实例令牌；file:// 打开时保持原样，变更接口会被拒 -->
+  <meta name="siphon-token" content="__SG_HOST_TOKEN__" />
   <title>SiphonGe — 桌面端控制台</title>
   <script src="vendor/tailwind-3.4.17.js"></script>
   <script src="vendor/chart.umd.min.js"></script>
