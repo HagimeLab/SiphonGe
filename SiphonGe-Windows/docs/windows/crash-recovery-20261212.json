@@ -1,0 +1,198 @@
+{
+  "generated_at": "2026-12-12T14:46:36.7144779+08:00",
+  "host": "虚空终端",
+  "baseline": {
+    "Enable": 1,
+    "Server": "127.0.0.1:17890",
+    "Override": "<local>;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.2*;172.30.*;172.31.*;192.168.*"
+  },
+  "final_healthy": true,
+  "cases": [
+    {
+      "case": "kill-core",
+      "pre_state": {
+        "core_pid": 22044,
+        "svc_pid": 29848,
+        "proxy": {
+          "Enable": 1,
+          "Server": "127.0.0.1:17890",
+          "Override": "<local>;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.2*;172.30.*;172.31.*;192.168.*"
+        }
+      },
+      "action": "Stop-Process -Id 22044 -Force",
+      "service_behavior": "watch 协程 2s 后重启内核",
+      "final_state": {
+        "core_pid": 37156,
+        "core_restarted": true,
+        "proxy": {
+          "Enable": 1,
+          "Server": "127.0.0.1:17890",
+          "Override": "<local>;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.2*;172.30.*;172.31.*;192.168.*"
+        },
+        "egress": "204",
+        "svc_state": [
+          "        STATE              : 4  RUNNING "
+        ]
+      },
+      "pass": true,
+      "manual_action": "",
+      "ts": "2026-12-12T14:44:31.3504420+08:00"
+    },
+    {
+      "case": "kill-service",
+      "pre_state": {
+        "svc_pid": 29848,
+        "core_pid": 37156,
+        "proxy": {
+          "Enable": 1,
+          "Server": "127.0.0.1:17890",
+          "Override": "<local>;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.2*;172.30.*;172.31.*;192.168.*"
+        }
+      },
+      "action": "Stop-Process -Id 29848 -Force",
+      "service_behavior": "SCM RESTART(3s) 拉起，start() 先还原残留代理再重新接管",
+      "final_state": {
+        "svc_pid": 36588,
+        "svc_restarted": true,
+        "core_pid": 30940,
+        "proxy": {
+          "Enable": 1,
+          "Server": "127.0.0.1:17890",
+          "Override": "<local>;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.2*;172.30.*;172.31.*;192.168.*"
+        },
+        "egress": "204"
+      },
+      "pass": true,
+      "manual_action": "",
+      "ts": "2026-12-12T14:44:52.4512970+08:00"
+    },
+    {
+      "case": "kill-config-applying",
+      "pre_state": {
+        "last_good_sha": "814f13338ca50763d7d5cfef286da790dc7d00aa7363e3e3d3473568cadc8b8b",
+        "active_sha": "814f13338ca50763d7d5cfef286da790dc7d00aa7363e3e3d3473568cadc8b8b",
+        "proxy": {
+          "Enable": 1,
+          "Server": "127.0.0.1:17890",
+          "Override": "<local>;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.2*;172.30.*;172.31.*;192.168.*"
+        }
+      },
+      "action": "fault.point=config-apply-hold 8；3s 后强杀 service",
+      "service_behavior": "SCM 重启 → recoverConfigTransaction 在内核启动前回退 last-good",
+      "final_state": {
+        "svc_pid": 2960,
+        "active_sha": "814f13338ca50763d7d5cfef286da790dc7d00aa7363e3e3d3473568cadc8b8b",
+        "last_good_sha": "814f13338ca50763d7d5cfef286da790dc7d00aa7363e3e3d3473568cadc8b8b",
+        "journal_exists": false,
+        "proxy": {
+          "Enable": 1,
+          "Server": "127.0.0.1:17890",
+          "Override": "<local>;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.2*;172.30.*;172.31.*;192.168.*"
+        },
+        "egress": "204",
+        "last_report": "{\r\n  \"id\": \"cfg-20261212-144452-87d4ec58a760\",\r\n  \"phase\": \"ROLLED_BACK\",\r\n  \"dry_run\": false,\r\n  \"started_at\": \"2026-12-12T14:44:52+08:00\",\r\n  \"source\": \"C:\\\\Users\\\\fan\\\\AppData\\\\Local\\\\Temp\\\\sg-cfg-144452.yaml\",\r\n  \"active_path\": \"D:\\\\desktop\\\\代理组件\\\\SiphonGe\\\\SiphonGe-Windows\\\\dist\\\\SiphonGe\\\\bin\\\\config.yaml\",\r\n  \"backup\": \"C:\\\\ProgramData\\\\SiphonGe\\\\config\\\\backups\\\\config-20261212-144452-87d4ec58a760.yaml\",\r\n  \"sha256\": \"f0c292a519a4b686037827eef5637f280eadff90f2fda67e7783412d8a6729d9\",\r\n  \"proxies\": 64,\r\n  \"groups\": 9,\r\n  \"rules\": 9263,\r\n  \"selection\": {\r\n    \"♻️自动选择\": \"🇺🇸美国洛杉矶08 | 三网推荐\",\r\n    \"🇯🇵日本节点\": \"🇯🇵AWS日本01 | 电信移动联通推荐\",\r\n    \"🇸🇬狮城节点\": \"🇸🇬新加坡01-0.1倍 | 电信联通推荐\",\r\n    \"🇺🇸美国节点\": \"🇺🇸美国洛杉矶08 | 三网推荐\",\r\n    \"🎬媒体解锁\": \"🚀节点选择\",\r\n    \"🐟漏网之鱼\": \"🚀节点选择\",\r\n    \"🚀节点选择\": \"♻️自动选择\",\r\n    \"🛑广告拦截\": \"REJECT\",\r\n    \"🤖AI网站\": \"🚀节点选择\"\r\n  },\r\n  \"diagnostics\": {\r\n    \"checked_at\": \"2026-12-12T14:44:53+08:00\",\r\n    \"source\": \"C:\\\\Users\\\\fan\\\\AppData\\\\Local\\\\Temp\\\\sg-cfg-144452.yaml\",\r\n    \"level\": \"ok\",\r\n    \"tun_on\": false,\r\n    \"hijack_any_53\": true,\r\n    \"findings\": null\r\n  },\r\n  \"steps\": [\r\n    {\r\n      \"name\": \"准备:配置目录与权限\",\r\n      \"ok\": true,\r\n      \"detail\": \"C:\\\\ProgramData\\\\SiphonGe\\\\config\",\r\n      \"ms\": 0\r\n    },\r\n    {\r\n      \"name\": \"准备:读取新配置\",\r\n      \"ok\": true,\r\n      \"detail\": \"522412 字节 sha256=f0c292a519a4\",\r\n      \"ms\": 0\r\n    },\r\n    {\r\n      \"name\": \"准备:备份现网配置\",\r\n      \"ok\": true,\r\n      \"detail\": \"config-20261212-144452-87d4ec58a760.yaml\",\r\n      \"ms\": 4\r\n    },\r\n    {\r\n      \"name\": \"准备:记录节点选择\",\r\n      \"ok\": true,\r\n      \"detail\": \"9 个策略组\",\r\n      \"ms\": 1\r\n    },\r\n    {\r\n      \"name\": \"校验:配置语义\",\r\n      \"ok\": true,\r\n      \"detail\": \"proxies=64 groups=9 rules=9263\",\r\n      \"ms\": 16\r\n    },\r\n    {\r\n      \"name\": \"校验:DNS 引导依赖\",\r\n      \"ok\": true,\r\n      \"detail\": \"无风险项\",\r\n      \"ms\": 11\r\n    },\r\n    {\r\n      \"name\": \"恢复:启动前回退 last-good\",\r\n      \"ok\": true,\r\n      \"detail\": \"C:\\\\ProgramData\\\\SiphonGe\\\\config\\\\last-good.yaml\",\r\n      \"ms\": 0\r\n    }\r\n  ],\r\n  \"result\": \"rolled_back\",\r\n  \"error\": \"服务重启时发现未完成事务，已回退到 last-good.yaml（内核启动前，已校验）\"\r\n}\r\n\r\n"
+      },
+      "pass": true,
+      "manual_action": "",
+      "ts": "2026-12-12T14:45:13.2113869+08:00"
+    },
+    {
+      "case": "kill-tun-applying",
+      "pre_state": {
+        "tun_state": false,
+        "adapter": false,
+        "proxy": {
+          "Enable": 1,
+          "Server": "127.0.0.1:17890",
+          "Override": "<local>;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.2*;172.30.*;172.31.*;192.168.*"
+        }
+      },
+      "action": "fault.point=tun-apply-hold 8；4s 后强杀 service",
+      "service_behavior": "重启时 recoverTunTransaction 在内核启动前把 tun.state 重置为 false",
+      "final_state": {
+        "tun_state": false,
+        "adapter": false,
+        "proxy": {
+          "Enable": 1,
+          "Server": "127.0.0.1:17890",
+          "Override": "<local>;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.2*;172.30.*;172.31.*;192.168.*"
+        },
+        "egress": "204",
+        "last_report": "{\r\n  \"id\": \"20261212-144514-7dacbe584ca2\",\r\n  \"phase\": \"ROLLED_BACK\",\r\n  \"dry_run\": false,\r\n  \"started_at\": \"2026-12-12T14:45:14+08:00\",\r\n  \"deadline\": \"2026-12-12T14:45:25+08:00\",\r\n  \"steps\": [\r\n    {\r\n      \"name\": \"前置:内核可达\",\r\n      \"ok\": true,\r\n      \"detail\": \"port=17890\",\r\n      \"ms\": 0\r\n    },\r\n    {\r\n      \"name\": \"前置:TUN 未开启\",\r\n      \"ok\": true,\r\n      \"detail\": \"device=siphonmi\",\r\n      \"ms\": 0\r\n    },\r\n    {\r\n      \"name\": \"基线:开 TUN 前代理可用\",\r\n      \"ok\": true,\r\n      \"detail\": \"gstatic 204\",\r\n      \"ms\": 358\r\n    },\r\n    {\r\n      \"name\": \"恢复:启动前重置 tun.state\",\r\n      \"ok\": true,\r\n      \"detail\": \"回读确认 enable=false\",\r\n      \"ms\": 0\r\n    }\r\n  ],\r\n  \"result\": \"rolled_back\",\r\n  \"error\": \"服务重启时发现未完成事务，已按失败回滚（内核启动前已重置并校验 tun.state）\"\r\n}\r\n\r\n"
+      },
+      "pass": true,
+      "manual_action": "",
+      "ts": "2026-12-12T14:45:40.8001457+08:00"
+    },
+    {
+      "case": "restart-loop-x3",
+      "pre_state": {
+        "rounds": 3
+      },
+      "action": "sc stop/start ×3",
+      "service_behavior": "每次启动都重建内核并重新接管系统代理",
+      "final_state": [
+        {
+          "round": 1,
+          "healthy": true,
+          "proxy": {
+            "Enable": 1,
+            "Server": "127.0.0.1:17890",
+            "Override": "<local>;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.2*;172.30.*;172.31.*;192.168.*"
+          },
+          "egress": "204"
+        },
+        {
+          "round": 2,
+          "healthy": true,
+          "proxy": {
+            "Enable": 1,
+            "Server": "127.0.0.1:17890",
+            "Override": "<local>;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.2*;172.30.*;172.31.*;192.168.*"
+          },
+          "egress": "204"
+        },
+        {
+          "round": 3,
+          "healthy": true,
+          "proxy": {
+            "Enable": 1,
+            "Server": "127.0.0.1:17890",
+            "Override": "<local>;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.2*;172.30.*;172.31.*;192.168.*"
+          },
+          "egress": "204"
+        }
+      ],
+      "pass": true,
+      "manual_action": "",
+      "ts": "2026-12-12T14:46:21.7204811+08:00"
+    },
+    {
+      "case": "respect-user-proxy-change",
+      "pre_state": {
+        "user_proxy": {
+          "Enable": 1,
+          "Server": "127.0.0.1:9999",
+          "Override": "<local>"
+        }
+      },
+      "action": "停服→用户改代理为 127.0.0.1:9999→起服→停服",
+      "service_behavior": "启动快照=用户值；运行期接管 17890；退出还原为用户值",
+      "final_state": {
+        "during_run": {
+          "Enable": 1,
+          "Server": "127.0.0.1:17890",
+          "Override": "<local>;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.2*;172.30.*;172.31.*;192.168.*"
+        },
+        "after_stop": {
+          "Enable": 1,
+          "Server": "127.0.0.1:9999",
+          "Override": "<local>"
+        }
+      },
+      "pass": true,
+      "manual_action": "",
+      "ts": "2026-12-12T14:46:24.7475162+08:00"
+    }
+  ]
+}
