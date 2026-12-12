@@ -84,9 +84,9 @@ try {
     $t3 = $wasDemand -and (Test-Delayed)
     $hist = if (Test-Path $history) { Get-Content $history -Raw | ConvertFrom-Json } else { @() }
     $last = @($hist) | Select-Object -Last 1
-    $t3b = ($last.old_start -eq 'DEMAND_START') -and ($last.new_start -eq 'AUTO_START (DELAYED)') -and ($last.result -eq 'ok')
+    $t3b = ($last.old_start_type -eq 'DEMAND_START') -and ($last.new_start_type -eq 'AUTO_START (DELAYED)') -and ($last.result -eq 'ok')
     $failures3 = (sc.exe qfailure $svcName | Out-String)
-    $t3c = $failures3 -match '3' -and $failures3 -match '5' -and $failures3 -match '10'
+    $t3c = ($failures3 -match 'Delay = 3000') -and ($failures3 -match 'Delay = 5000') -and ($failures3 -match 'Delay = 10000')
     Add-Case 'T3 demand 服务经 -service-repair 迁移为 delayed-auto 并记账' ($t3 -and $t3b -and $t3c) ([ordered]@{
             was_demand = $wasDemand; sc_qc_after = (Get-Qc); repair_output = $repairOut
             history_last = $last; qfailure = $failures3
