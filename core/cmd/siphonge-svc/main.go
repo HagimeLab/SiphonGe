@@ -36,6 +36,7 @@ type options struct {
 	api       string
 	secret    string
 	coreExe   string
+	stateDir  string // 运行期状态目录（默认 %ProgramData%\SiphonGe\state）
 	statePath string
 	tun       bool   // 启动内核时直接接管 TUN（默认关，交给 GUI 用 PATCH /configs 打开）
 	tunState  string // TUN 开关状态文件：内核崩溃重启后按用户上次的选择恢复
@@ -44,6 +45,9 @@ type options struct {
 }
 
 var opt options
+
+// store 是运行期状态目录句柄，main 解析完参数后初始化。
+var store *stateStore
 
 func main() {
 	var (
@@ -57,7 +61,8 @@ func main() {
 	flag.StringVar(&opt.api, "api", "127.0.0.1:9090", "控制面地址")
 	flag.StringVar(&opt.secret, "secret", "", "控制面密钥")
 	flag.StringVar(&opt.coreExe, "exe", "", "siphonge-core.exe 路径（默认同目录）")
-	flag.StringVar(&opt.statePath, "state", "", "代理快照文件（默认同目录 sysproxy-state.json）")
+	flag.StringVar(&opt.stateDir, "state-dir", "", "运行期状态目录（默认 %ProgramData%\\SiphonGe\\state）")
+	flag.StringVar(&opt.statePath, "state", "", "代理快照文件（默认 <state-dir>\\sysproxy.snapshot）")
 	flag.BoolVar(&opt.tun, "tun", false, "内核启动时直接接管 TUN（默认关；GUI 可用 PATCH /configs 随时开）")
 	flag.StringVar(&opt.tunState, "tun-state", "", "TUN 开关状态文件（默认同目录 siphonge-tun.state）")
 	flag.StringVar(&opt.ipcPath, "ipc", "", "GUI↔服务 的本地套接字（默认 %ProgramData%\\SiphonGe\\control.sock，传 none 关闭）")
@@ -66,14 +71,18 @@ func main() {
 
 	exe, _ := os.Executable()
 	dir := filepath.Dir(exe)
+	if opt.stateDir == "" {
+		opt.stateDir = filepath.Join(os.Getenv("ProgramData"), "SiphonGe", "state")
+	}
+	store = newStateStore(opt.stateDir)
 	if opt.coreExe == "" {
 		opt.coreExe = filepath.Join(dir, "siphonge-core.exe")
 	}
 	if opt.statePath == "" {
-		opt.statePath = filepath.Join(dir, "sysproxy-state.json")
+		opt.statePath = store.sysproxyPath()
 	}
 	if opt.tunState == "" {
-		opt.tunState = filepath.Join(dir, "siphonge-tun.state")
+		opt.tunState = store.tunStatePath()
 	}
 	if opt.ipcPath == "" {
 		opt.ipcPath = filepath.Join(os.Getenv("ProgramData"), "SiphonGe", "control.sock")
@@ -220,12 +229,21 @@ func (h *handler) start() error {
 		h.startedAt = time.Now()
 	}
 
-	// 0. 先起 IPC 再起内核：GUI 不用等内核就绪就能连上，启动期也能看到进度和错误。
+	// 0. 状态目录：先建目录、收紧权限，再把旧版本放在 exe 同目录的状态搬进来。
+	//    顺序很重要——迁移要在任何读取之前完成，否则第一次启动会误判"没有快照"。
+	if err := store.ensure(); err != nil {
+		log.Printf("状态目录准备失败（将退回旧路径语义）: %v", err)
+	} else {
+		store.migrateLegacy(filepath.Dir(opt.coreExe))
+	}
+	_ = os.MkdirAll(logDir(), 0o755)
+
+	// 0.1 先起 IPC 再起内核：GUI 不用等内核就绪就能连上，启动期也能看到进度和错误。
 	//    反过来说，内核起不来时服务会 return err，但 IPC 已经在了——GUI 至少能报"内核不可达"。
 	h.startIPCLocked()
 
 	// 1. 处理上次崩溃留下的残留：如果系统代理还指着我们，先还原
-	if st, err := sysproxy.LoadState(opt.statePath); err == nil {
+	if st, err := store.loadSysproxy(); err == nil {
 		cur, cerr := sysproxy.Snapshot()
 		if cerr == nil && sysproxy.IsOurs(cur, proxyAddr()) {
 			_ = sysproxy.Restore(st)
@@ -243,7 +261,7 @@ func (h *handler) start() error {
 	// 2. 快照当前状态并落盘（进程被强杀也能在下次启动还原）
 	if st, err := sysproxy.Snapshot(); err == nil {
 		h.orig, h.hasOrig = st, true
-		if err := sysproxy.SaveState(opt.statePath, st); err != nil {
+		if err := store.saveSysproxy(st); err != nil {
 			log.Printf("保存代理快照失败: %v", err)
 		}
 	}
@@ -326,7 +344,7 @@ func (h *handler) startCoreLocked() error {
 	args := coreArgs()
 	cmd := exec.Command(opt.coreExe, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
-	logPath := filepath.Join(filepath.Dir(opt.statePath), "siphonge-core.log")
+	logPath := filepath.Join(logDir(), "siphonge-core.log")
 	if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
 		cmd.Stdout = f
 		cmd.Stderr = f
@@ -453,9 +471,12 @@ func (h *handler) waitConsole() {
 
 func proxyAddr() string { return fmt.Sprintf("127.0.0.1:%d", opt.mixed) }
 
+// logDir 是服务与内核日志的统一落点，与状态目录分开：日志可以清，状态不能。
+func logDir() string { return filepath.Join(os.Getenv("ProgramData"), "SiphonGe", "logs") }
+
 // cleanupResidue 供 -cleanup 使用：还原到快照；没有快照就关掉指向我们的代理。
 func cleanupResidue() {
-	if st, err := sysproxy.LoadState(opt.statePath); err == nil {
+	if st, err := store.loadSysproxy(); err == nil {
 		if err := sysproxy.Restore(st); err != nil {
 			log.Fatalf("还原失败: %v", err)
 		}
@@ -492,6 +513,9 @@ func installService(exe string) error {
 	// 所以直接复用 coreArgs()；只有 -ipc 是**服务独有**的，必须显式带上，
 	// 否则安装时改过套接字路径的机器，GUI 会去默认路径找不到服务。
 	args := coreArgs()
+	// 状态目录必须显式写进服务参数：服务以 SYSTEM 启动，工作目录不可依赖，
+	// 让 Python 宿主去猜恢复点的位置是上一个版本留下的隐患。
+	args = append(args, "-state-dir", opt.stateDir)
 	if opt.ipcPath == "" {
 		args = append(args, "-ipc", "none")
 	} else {

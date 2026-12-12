@@ -37,7 +37,8 @@ $svcExe  = Join-Path $AppDir 'bin\siphonge-svc.exe'
 $coreExe = Join-Path $AppDir 'bin\siphonge-core.exe'
 $srcCfg  = Join-Path $AppDir 'bin\config.yaml'
 $sock    = Join-Path $dataDir 'control.sock'
-$tunSt   = Join-Path $dataDir 'state\tun.state'
+$stateDir = Join-Path $dataDir 'state'
+$tunSt   = Join-Path $stateDir 'tun.state'
 
 function Get-CfgValue([string]$path, [string]$key, [string]$default) {
     $line = Select-String -Path $path -Pattern "^$key\s*:" | Select-Object -First 1
@@ -58,7 +59,7 @@ if ($Uninstall) {
 if (-not (Test-Path $svcExe))  { throw "缺少 $svcExe（先跑 build\build.ps1）" }
 if (-not (Test-Path $coreExe)) { throw "缺少 $coreExe" }
 
-New-Item -ItemType Directory -Force -Path (Join-Path $dataDir 'state'), (Join-Path $dataDir 'logs') | Out-Null
+New-Item -ItemType Directory -Force -Path $stateDir, (Join-Path $dataDir 'logs') | Out-Null
 # 默认让服务和宿主共用同一份 config.yaml（宿主导入订阅后服务立刻生效）。
 # -IsolateConfig 时才复制到 ProgramData，适合多用户/只读安装目录的场景。
 $dstCfg = $srcCfg
@@ -83,7 +84,7 @@ if (Get-Service -Name $svcName -ErrorAction SilentlyContinue) {
 
 $svcArgs = @('-install', '-f', $dstCfg, '-mixed', $mixed,
           '-api', '127.0.0.1:19190', '-exe', $coreExe,
-          '-tun-state', $tunSt, '-ipc', $sock)
+          '-state-dir', $stateDir, '-tun-state', $tunSt, '-ipc', $sock)
 if ($secret) { $svcArgs += @('-secret', $secret) }
 & $svcExe @svcArgs
 

@@ -37,6 +37,11 @@ type ipcStatus struct {
 		Server string `json:"server"`
 		Ours   bool   `json:"ours"`
 	} `json:"sysproxy"`
+	// State 暴露运行期状态目录与还原点的可信度，GUI 可据此提示"上次未正常退出"之类的问题。
+	State struct {
+		Dir      string               `json:"dir"`
+		SysProxy sysproxySnapshotInfo `json:"sysproxy_snapshot"`
+	} `json:"state"`
 }
 
 func (h *handler) status() ipcStatus {
@@ -77,6 +82,9 @@ func (h *handler) status() ipcStatus {
 			st.SysProxy.Ours = sysproxy.IsOurs(cur, proxyAddrOf(st.Core.MixedPort))
 		}
 	}
+
+	st.State.Dir = store.dir
+	st.State.SysProxy = store.sysproxySnapshotInfo()
 	return st
 }
 
