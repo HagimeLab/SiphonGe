@@ -184,28 +184,47 @@ def _tcp_owner_pid_family(iphlpapi, family: int, client_addr: str, client_port: 
     if family == 2:
         rows = (_MIB_TCPROW_OWNER_PID * count).from_address(base)
         for r in rows:
-            if int(r.dwState) != MIB_TCP_STATE_ESTABLISHED:
-                continue
-            if struct.pack("<L", r.dwLocalAddr) != want_local or struct.pack("<L", r.dwRemoteAddr) != want_remote:
-                continue
-            if _port_host(r.dwLocalPort) != client_port or _port_host(r.dwRemotePort) != server_port:
-                continue
-            pids.add(int(r.dwOwningPid))
+            if _row_matches_v4(r, want_local, want_remote, client_port, server_port):
+                pids.add(int(r.dwOwningPid))
     else:
         rows6 = (_MIB_TCP6ROW_OWNER_PID * count).from_address(base)
         for r in rows6:
-            if int(r.dwState) != MIB_TCP_STATE_ESTABLISHED:
-                continue
-            if bytes(r.ucLocalAddr) != want_local or bytes(r.ucRemoteAddr) != want_remote:
-                continue
-            if _port_host(r.dwLocalPort) != client_port or _port_host(r.dwRemotePort) != server_port:
-                continue
-            pids.add(int(r.dwOwningPid))
-    pids.discard(0)
-    if len(pids) != 1:
-        # 0 条 = 查不到；多条 = 端口/地址碰撞，宁可拒绝也不猜
+            if _row_matches_v6(r, want_local, want_remote, client_port, server_port):
+                pids.add(int(r.dwOwningPid))
+    return select_owner_pid(pids)
+
+
+def _row_matches_v4(row, want_local: bytes, want_remote: bytes,
+                    client_port: int, server_port: int) -> bool:
+    """IPv4 一行是否就是 (客户端地址/端口 → Host 地址/端口) 那条 ESTABLISHED 连接。
+
+    抽成纯函数是为了能确定性测试：错地址、错端口、非 ESTABLISHED 都必须不匹配。
+    """
+    if int(row.dwState) != MIB_TCP_STATE_ESTABLISHED:
+        return False
+    if struct.pack("<L", row.dwLocalAddr) != want_local:
+        return False
+    if struct.pack("<L", row.dwRemoteAddr) != want_remote:
+        return False
+    return _port_host(row.dwLocalPort) == client_port and _port_host(row.dwRemotePort) == server_port
+
+
+def _row_matches_v6(row, want_local: bytes, want_remote: bytes,
+                    client_port: int, server_port: int) -> bool:
+    """IPv6 版本；地址来自 ucLocalAddr/ucRemoteAddr，不做字节序转换。"""
+    if int(row.dwState) != MIB_TCP_STATE_ESTABLISHED:
+        return False
+    if bytes(row.ucLocalAddr) != want_local or bytes(row.ucRemoteAddr) != want_remote:
+        return False
+    return _port_host(row.dwLocalPort) == client_port and _port_host(row.dwRemotePort) == server_port
+
+
+def select_owner_pid(pids) -> int:
+    """0 条 = 查不到；多条 = 端口/地址碰撞，宁可拒绝也不猜。"""
+    uniq = {int(p) for p in pids if int(p) != 0}
+    if len(uniq) != 1:
         return 0
-    return pids.pop()
+    return uniq.pop()
 
 
 def _session_of_pid(pid: int) -> int:

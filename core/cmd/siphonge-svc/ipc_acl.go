@@ -17,10 +17,12 @@ package main
 // 旧用户的 ACE 不会保留。
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -193,15 +195,28 @@ func hardenIPC(dir, sock, userSID string) error {
 		dirWant = append(dirWant, aclEntry{userSID, dirUserMask})
 		sockWant = append(sockWant, aclEntry{userSID, sockUserMask})
 	}
+	// 四个故障注入点（P1-C 要求）：验证"写失败/回读失败"都不会留下旧授权。
+	if faultActive("ipc-acl-dir-fail") {
+		return fmt.Errorf("故障注入 ipc-acl-dir-fail：设置 IPC 目录 DACL 失败")
+	}
 	if err := setExactDACL(dir, dirWant); err != nil {
 		return fmt.Errorf("设置 IPC 目录 DACL 失败: %w", err)
+	}
+	if faultActive("ipc-acl-dir-read") {
+		return fmt.Errorf("故障注入 ipc-acl-dir-read：IPC 目录 DACL 回读失败")
 	}
 	if err := verifyExactDACL(dir, dirWant); err != nil {
 		return err
 	}
 	if sock != "" && fileExists(sock) {
+		if faultActive("ipc-acl-sock-fail") {
+			return fmt.Errorf("故障注入 ipc-acl-sock-fail：设置 IPC 套接字 DACL 失败")
+		}
 		if err := setExactDACL(sock, sockWant); err != nil {
 			return fmt.Errorf("设置 IPC 套接字 DACL 失败: %w", err)
+		}
+		if faultActive("ipc-acl-sock-read") {
+			return fmt.Errorf("故障注入 ipc-acl-sock-read：IPC 套接字 DACL 回读失败")
 		}
 		if err := verifyExactDACL(sock, sockWant); err != nil {
 			return err
@@ -222,32 +237,120 @@ func fileExists(p string) bool {
 	return err == nil
 }
 
+// ---- 会话 ACL 更新：唯一入口 + 串行化 + 代次校验 ----
+
+var (
+	// ipcACLMu 是唯一的 DACL 写锁：SESSIONCHANGE 主路径与后台重试都必须经过它。
+	ipcACLMu sync.Mutex
+	// sessionGen 是会话代次：每个新的 SESSIONCHANGE 递增，旧任务写前核对，过期即放弃。
+	sessionGen uint64
+	// hardenIPCFn 是 hardenIPC 的间接引用，测试可替换成"记录 + 指定失败"的桩。
+	hardenIPCFn = hardenIPC
+	// ipcSrvRef / ipcHandler 用于"收紧失败 → 关闭 IPC → 后台恢复"这条路径。
+	ipcSrvRef  *ipcServer
+	ipcHandler *handler
+	rechecking int32
+)
+
+var errStaleSessionGen = errors.New("会话代次已过期，放弃写入")
+
+func bumpSessionGen() uint64 { return atomic.AddUint64(&sessionGen, 1) }
+
+// commitSessionACL 是唯一允许写 DACL 的函数：持锁 + 校验代次，过期任务不得写入。
+func commitSessionACL(gen uint64, sid string) error {
+	ipcACLMu.Lock()
+	defer ipcACLMu.Unlock()
+	if atomic.LoadUint64(&sessionGen) != gen {
+		return errStaleSessionGen
+	}
+	return hardenIPCFn(ipcDirPath, ipcSockPath, sid)
+}
+
 // refreshIPCAcl 在会话变化时按新的交互用户重建 DACL。
 //
 // SESSIONCHANGE 到达时会话状态可能还没稳定（注销过程中 WTSQueryUserToken 仍能
 // 拿到旧用户），所以有界重试：最多 5 轮、每轮间隔 300ms，**连续两次读数一致**才算稳定。
-// 5 轮都不稳定 → 不使用任何"最后一次读到的值"，直接把 DACL 收紧到 SYSTEM/Admins
-// （失败关闭），并安排后台重新核对，稳定后再授权当前控制台用户。
+// 5 轮都不稳定 → 不使用"最后一次读到的值"，直接把 DACL 收紧到 SYSTEM/Admins。
+//
+// 失败关闭分三级（GPT P1-C）：
+//  1. 新 ACL 写入失败 → 立即尝试收紧为 SYSTEM/Admins（session_acl_closed），后台重试恢复；
+//  2. 收紧也失败 → 关闭 IPC 监听并删除套接字文件，不再让任何普通用户连（session_acl_closed）；
+//  3. 恢复成功且回读通过 → session_acl_recovered。
+//
+// 并发（GPT P1-D）：所有写操作都走 commitSessionACL（同一把锁 + 代次校验），
+// 后台任务拿的是旧代次时写入前就会被丢弃，不会把 A 重新写回 B 的 ACL。
 func refreshIPCAcl() {
 	if ipcDirPath == "" || !runningElevated() {
 		return
 	}
+	gen := bumpSessionGen()
 	sid, stable := stableSID(ipcSIDReader, 5, 300*time.Millisecond)
 	if !stable {
 		log.Printf("session_acl_unstable：会话 SID 连续 %d 轮读数不一致，临时只保留 SYSTEM/Administrators", 5)
 		sid = ""
 	}
-	if stable && sid == lastIPCSID {
+	if stable && sid == lastIPCSID && ipcListenerAlive() {
 		return
 	}
-	if err := hardenIPC(ipcDirPath, ipcSockPath, sid); err != nil {
-		// 失败关闭：宁可让新会话连不上，也不留"任意用户可写 IPC"的状态。
-		log.Printf("IPC 重授权失败（会话切换）: %v", err)
+	if err := commitSessionACL(gen, sid); err == nil {
+		if !stable {
+			scheduleSessionRecheck(gen)
+		}
 		return
+	} else if errors.Is(err, errStaleSessionGen) {
+		return
+	} else {
+		log.Printf("session_acl_update_failed：新会话 DACL 写入失败: %v", err)
 	}
-	if !stable {
-		scheduleSessionRecheck()
+
+	// 失败关闭第一步：先尝试收紧成"只读管理通道"
+	if err := commitSessionACL(gen, ""); errors.Is(err, errStaleSessionGen) {
+		return
+	} else if err != nil {
+		log.Printf("session_acl_update_failed：收紧为 SYSTEM/Administrators 也失败: %v", err)
+		// 失败关闭第二步：ACL 无法保证，就不能继续开放 IPC
+		closeIPCForUsers("DACL 收紧失败，暂停 IPC")
+	} else {
+		log.Printf("session_acl_closed：IPC 临时只允许 SYSTEM/Administrators")
 	}
+	scheduleSessionRecheck(gen)
+}
+
+func ipcListenerAlive() bool {
+	ipcACLMu.Lock()
+	defer ipcACLMu.Unlock()
+	return ipcSrvRef != nil
+}
+
+// closeIPCForUsers 关闭监听并删除套接字文件：宁可没有 IPC，也不留可能带旧用户 ACE 的通道。
+func closeIPCForUsers(reason string) {
+	ipcACLMu.Lock()
+	defer ipcACLMu.Unlock()
+	if ipcSrvRef != nil {
+		_ = ipcSrvRef.ln.Close()
+		ipcSrvRef = nil
+	}
+	if ipcSockPath != "" {
+		_ = os.Remove(ipcSockPath)
+	}
+	log.Printf("session_acl_closed：%s", reason)
+}
+
+// reopenIPCIfClosed 在后台重试成功后重建监听（调用方必须已持有 ipcACLMu）。
+func reopenIPCIfClosedLocked() error {
+	if ipcSrvRef != nil {
+		return nil
+	}
+	if ipcHandler == nil || ipcSockPath == "" {
+		return fmt.Errorf("IPC 句柄缺失，无法重开")
+	}
+	s, err := newIPCServer(ipcHandler, ipcSockPath)
+	if err != nil {
+		return err
+	}
+	ipcSrvRef = s
+	go s.Run()
+	return nil
 }
 
 // stableSID 连续两次读数一致才认为稳定；rounds 轮都不一致返回 ("", false)。
@@ -267,10 +370,10 @@ func stableSID(read func() string, rounds int, gap time.Duration) (string, bool)
 // ipcSIDReader 是 activeConsoleUserSID 的间接引用，测试里可替换成脚本化的序列。
 var ipcSIDReader = activeConsoleUserSID
 
-var rechecking int32
-
-// scheduleSessionRecheck 在"会话不稳定"之后后台重新核对；同一时间只允许一个在跑。
-func scheduleSessionRecheck() {
+// scheduleSessionRecheck 在 ACL 收紧/不稳定之后后台重新核对；同一时间只允许一个在跑。
+// 后台任务只认自己启动时的代次 gen：更晚的 SESSIONCHANGE 已接管时立即退出，
+// 绝不把旧会话的 SID 写回 DACL。
+func scheduleSessionRecheck(gen uint64) {
 	if !atomic.CompareAndSwapInt32(&rechecking, 0, 1) {
 		return
 	}
@@ -278,22 +381,47 @@ func scheduleSessionRecheck() {
 		defer atomic.StoreInt32(&rechecking, 0)
 		for i := 0; i < 5; i++ {
 			time.Sleep(2 * time.Second)
+			if atomic.LoadUint64(&sessionGen) != gen {
+				return // 更新的会话事件接管，旧任务直接放弃
+			}
 			sid, stable := stableSID(ipcSIDReader, 3, 300*time.Millisecond)
 			if !stable {
 				continue
 			}
-			if sid == lastIPCSID {
+			err := commitSessionACL(gen, sid)
+			if errors.Is(err, errStaleSessionGen) {
 				return
 			}
-			if err := hardenIPC(ipcDirPath, ipcSockPath, sid); err != nil {
-				log.Printf("IPC 会话授权恢复失败: %v", err)
-				return
+			if err != nil {
+				log.Printf("session_acl_update_failed（后台重试）: %v", err)
+				continue
 			}
-			log.Printf("IPC 会话授权已恢复：%s", sid)
+			if err := commitCloseOrReopen(gen, sid); err != nil {
+				if errors.Is(err, errStaleSessionGen) {
+					return
+				}
+				log.Printf("session_acl_update_failed（重建 IPC）: %v", err)
+				continue
+			}
+			log.Printf("session_acl_recovered：%s", sid)
 			return
 		}
-		log.Printf("session_acl_unstable：后台重新核对 5 次仍未稳定，继续只保留 SYSTEM/Administrators")
+		log.Printf("session_acl_unstable：后台重新核对 5 次仍未恢复，继续保持收紧状态")
 	}()
+}
+
+// commitCloseOrReopen 在锁内重建监听，并用本轮已验证的 sid 再写一次 DACL
+// （newIPCServer 自己会按 activeConsoleUserSID 收紧，这里以调用方确认的 sid 为准）。
+func commitCloseOrReopen(gen uint64, sid string) error {
+	ipcACLMu.Lock()
+	defer ipcACLMu.Unlock()
+	if atomic.LoadUint64(&sessionGen) != gen {
+		return errStaleSessionGen
+	}
+	if err := reopenIPCIfClosedLocked(); err != nil {
+		return err
+	}
+	return hardenIPCFn(ipcDirPath, ipcSockPath, sid)
 }
 
 // hardenSnapshot 给事务快照文件本身设置精确 DACL（只有 SYSTEM/Administrators）。

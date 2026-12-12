@@ -431,3 +431,22 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\test-session-acl.ps1            
 
 **未覆盖**：真实注销/快速切换的 SCM 事件序列、IPv6 `::1` 真实连接、开机未登录场景。
 
+
+### 10.16 aclx4：会话 ACL 失败关闭与代次竞态
+
+| 用例 | 做法 | 通过判据 |
+| --- | --- | --- |
+| ACL-A1 正常授权 | `commitSessionACL(gen,"A")` | 最后写入 A，无错误 |
+| ACL-A2 旧任务覆盖 | A→B 后 `commitSessionACL(genA,"A")` | 返回 `errStaleSessionGen`，最后仍是 B |
+| ACL-A3 A→B→C | A 最后返回 | 最终只授权 C |
+| ACL-A4 注销撤销 | `commitSessionACL(gen,"")` | 最后写入空 SID（SYSTEM/Admins） |
+| ACL-A5 写失败 | 桩对 A 返回错误 | 返回错误、不产生成功写入、保持收紧态 |
+| ACL-A6 关闭 IPC | `closeIPCForUsers()` | 套接字文件被删除、`ipcListenerAlive()==false` |
+| 注入 1 | `fault.point=ipc-acl-dir-fail` | 服务 IPC 启动失败、`-ctl status` 连接被拒 |
+| 注入 2–4 | `ipc-acl-sock-fail` / `ipc-acl-dir-read` / `ipc-acl-sock-read` | 同上路径，`session_acl_update_failed` → 收紧/关闭 |
+
+跑法新增：
+```
+C:\go\bin\go.exe test ./cmd/siphonge-svc/ -count=1 -run 'TestCommitSessionACLGeneration|TestACLGenerationMonotonic|TestCloseIPCForUsersState' -v
+```
+（Go 单测需管理员身份，`TestExactDACLWhitelist` 会 skip 否则。）

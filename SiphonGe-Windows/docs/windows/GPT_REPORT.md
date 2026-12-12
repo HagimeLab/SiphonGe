@@ -802,3 +802,32 @@ test-session-acl.ps1             →  10/10 PASS（session-acl-20261212-175447.j
 - 无交互会话（开机未登录）时只授 SYSTEM/Admins：靠代码路径与 `hardenIPC(dir,sock,"")` 的 ACL 断言，
   没有"真实开机未登录"场景的抓取。
 
+
+### 9.12.9 aclx4（基线 f3e4dd8）：P1-C 失败关闭 + P1-D 代次串行化
+
+**改动**
+
+1. `commitSessionACL(gen, sid)` 成为唯一 DACL 写入入口：`ipcACLMu` 互斥 + `sessionGen` 代次校验，代次过期的任务在写入前被丢弃（`errStaleSessionGen`）。
+2. 失败关闭三级：新会话 DACL 写入失败 → 立即尝试收紧为 SYSTEM/Administrators；收紧也失败 → `closeIPCForUsers()` 关闭监听并删除套接字文件；恢复成功且 `verifyExactDACL` 回读通过 → `session_acl_recovered`。
+3. 日志三态落地：`session_acl_update_failed` / `session_acl_closed` / `session_acl_recovered`，只有真实回读通过才报 closed/recovered；`lastIPCSID` 不再单独承担"已撤销"的语义。
+4. 四个故障注入点：`ipc-acl-dir-fail`、`ipc-acl-sock-fail`、`ipc-acl-dir-read`、`ipc-acl-sock-read`（复用 `fault.point`）。
+5. Host 侧抽出 `_row_matches_v4` / `_row_matches_v6` / `select_owner_pid`，TCP 四元组解析补齐独立单测。
+
+**证据**
+
+```
+Go 单测（提权）            →  TestExactDACLWhitelist / TestStableSID / TestCommitSessionACLGeneration /
+                              TestACLGenerationMonotonic / TestCloseIPCForUsersState / TestNormalizeTxSHA 全 PASS
+test_host_peer.py          →  22/22 OK（原 14 + TCP 四元组 8）
+故障注入 ipc-acl-dir-fail  →  服务启动 "IPC 启动失败（GUI 将无法控制服务）: 故障注入 ipc-acl-dir-fail"，
+                              -ctl status 连接被拒（actively refused）；删除注入重启后 build_version=aclx4、IPC 恢复
+test-config-ui.ps1         →  12/12 PASS（config-tx-20261212-180331.json）
+test-crossaccount.ps1      →  10/10 PASS（crossaccount-20261212-180542.json）
+test-session-acl.ps1       →  10/10 PASS（session-acl-20261212-180543.json）
+```
+
+**仍未验证（不写成 PASS）**
+
+- 真实注销 A → 登录 B / 快速 A↔B 的 SCM 事件序列：会中断当前交互会话，仍需人工演练；A→B 旧任务覆盖、A→B→C 等时序由 `TestCommitSessionACLGeneration` 用可注入 ACL 桩确定性覆盖。
+- "收紧失败 → closeIPC"分支：单测覆盖状态位与套接字删除，真实 SCM 触发路径无实机录像（启动路径的 `ipc-acl-dir-fail` 注入只证明注入点生效）。
+- IPv6 `::1` 真实连接、开机未登录场景：同前，未变。

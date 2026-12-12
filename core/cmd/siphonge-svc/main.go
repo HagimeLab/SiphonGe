@@ -406,6 +406,9 @@ func (h *handler) startIPCLocked() {
 		return
 	}
 	h.ipc = s
+	// 会话 ACL 收紧失败时要从这里关监听、恢复时重建（见 ipc_acl.go closeIPCForUsers）。
+	ipcHandler = h
+	ipcSrvRef = s
 	go s.Run()
 	log.Printf("IPC 已监听 %s", opt.ipcPath)
 }

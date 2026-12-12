@@ -127,5 +127,60 @@ class CallerGateTest(unittest.TestCase):
         self.assertFalse(ok)
 
 
+class TcpRowMatchTest(unittest.TestCase):
+    """TCP 四元组解析的独立单测（GPT 要求的错地址/错端口/非 ESTABLISHED/多 PID）。"""
+
+    CLIENT = "127.0.0.1"
+    SERVER = "127.0.0.1"
+    CPORT = 50000
+    SPORT = 17988
+
+    def row(self, local="127.0.0.1", remote="127.0.0.1", lport=None, rport=None,
+            state=None, pid=4242):
+        import struct
+        import socket as _s
+        row = host._MIB_TCPROW_OWNER_PID()
+        row.dwState = host.MIB_TCP_STATE_ESTABLISHED if state is None else state
+        row.dwLocalAddr = struct.unpack("<L", _s.inet_aton(local))[0]
+        row.dwRemoteAddr = struct.unpack("<L", _s.inet_aton(remote))[0]
+        row.dwLocalPort = host._port_host(self.CPORT if lport is None else lport)
+        row.dwRemotePort = host._port_host(self.SPORT if rport is None else rport)
+        row.dwOwningPid = pid
+        return row
+
+    def match(self, row):
+        import socket as _s
+        return host._row_matches_v4(
+            row, _s.inet_aton(self.CLIENT), _s.inet_aton(self.SERVER),
+            self.CPORT, self.SPORT)
+
+    def test_exact_quadruple_matches(self):
+        self.assertTrue(self.match(self.row()))
+
+    def test_wrong_local_addr_rejected(self):
+        self.assertFalse(self.match(self.row(local="127.0.0.2")))
+
+    def test_wrong_remote_addr_rejected(self):
+        """服务端那一行（LocalPort=Host 端口）方向不对，必须不匹配。"""
+        self.assertFalse(self.match(self.row(lport=self.SPORT, rport=self.CPORT)))
+
+    def test_wrong_port_rejected(self):
+        self.assertFalse(self.match(self.row(lport=self.CPORT + 1)))
+        self.assertFalse(self.match(self.row(rport=self.SPORT + 1)))
+
+    def test_non_established_rejected(self):
+        self.assertFalse(self.match(self.row(state=host.MIB_TCP_STATE_ESTABLISHED - 1)))
+
+    def test_single_pid_selected(self):
+        self.assertEqual(host.select_owner_pid({4242}), 4242)
+
+    def test_multi_pid_rejected(self):
+        self.assertEqual(host.select_owner_pid({4242, 5151}), 0, "多条匹配必须拒绝")
+
+    def test_zero_pid_rejected(self):
+        self.assertEqual(host.select_owner_pid(set()), 0)
+        self.assertEqual(host.select_owner_pid({0}), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
