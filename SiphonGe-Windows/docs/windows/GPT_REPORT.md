@@ -298,27 +298,28 @@ DNS 自噬检测（`feat(config): detect tun dns bootstrap conflicts`）：
 
 ### 9.7.4 实测结果（真实 Windows，2026-12-12 15:24–15:30）
 
-两笔提交：`55e27cd`（策略统一 + 防回退闸门 + 测试口径）、`a3dd01c`（禁用态残留代理字符串）。
+三笔提交：`55e27cd`（策略统一 + 防回退闸门 + 测试口径）、`a3dd01c`（禁用态残留代理字符串）、`e2e9248`（repair 默认不改策略 + 恢复动作回读校验）。
 运行中的服务二进制逐笔按提交 SHA 重编译部署，所有用例都在对应版本上跑。
 
 | 项 | 命令 | 结果 |
 | --- | --- | --- |
-| Go 单测 | `go test ./cmd/siphonge-svc/ -count=1` | **46 PASS / 0 FAIL**（新增 5 条：AST 闸门、恢复动作、策略映射、非法参数、禁用态清理） |
+| Go 单测 | `go test ./cmd/siphonge-svc/ -count=1` | **47 PASS / 0 FAIL**（新增：AST 闸门、恢复动作定义、策略映射、非法参数、禁用态清理、恢复动作回读比对） |
 | 闸门反向验证 | 手工改回 `StartManual` 后跑闸门 | **FAIL**（准确报出 `main.go:644` 与三处问题），改回即 PASS |
-| 安装/迁移 | `build\test-service-policy.ps1` | **5/5 PASS**，证据 `service-policy-20261212-152518.json` |
-| 残留/无会话 | `build\test-residual-proxy.ps1 -ExpectBuild a3dd01c` | **2/2 PASS**，证据 `residual-proxy-20261212-152919.json` |
-| 生命周期 | `build\test-lifecycle.ps1` | **3/3 PASS**，证据 `lifecycle-20261212-152940.json` |
+| 安装/迁移 | `build\test-service-policy.ps1` | **5/5 PASS**，证据 `service-policy-20261212-153302.json` |
+| 残留/无会话 | `build\test-residual-proxy.ps1 -ExpectBuild e2e9248` | **2/2 PASS**，证据 `residual-proxy-20261212-153316.json` |
+| 生命周期 | `build\test-lifecycle.ps1` | **3/3 PASS**，证据 `lifecycle-20261212-153348.json` |
 
 关键实测值：
 
 - T1：`sc qc` = `START_TYPE : 2 AUTO_START (DELAYED)`；`sc qfailure` = `RESTART 3000/5000/10000 ms`、`RESET_PERIOD 60`；
-- T3：`sc config start= demand` 后为 `DEMAND_START`，`-service-repair` 输出
-  "当前 DEMAND_START，目标 AUTO_START (DELAYED)"，`sc qc` 回读 delayed，
+- T3：`sc config start= demand` 后为 `DEMAND_START`；先跑**不带** `-start-type` 的 `-service-repair`，
+  `sc qc` 仍为 `DEMAND_START`、历史记录 `target_policy=""`；再跑 `-start-type delayed-auto`，
+  输出"当前 DEMAND_START（目标 AUTO_START (DELAYED)）"，`sc qc` 回读 delayed，
   `state\service-history.json` 记录 `old_start_type=DEMAND_START / new_start_type=AUTO_START (DELAYED) / result=ok`；
 - T4：`last-good.yaml` = `814F1333…8B8B`、`active.json` = `BDD5F129…9EE5`、`config.yaml` = `814F1333…8B8B`，
   修复前后完全一致；`BINARY_PATH_NAME` 未变；
 - T5：`readiness=ready`、`egress=204`、代理 `127.0.0.1:17890`；
-- 残留用例：`build_version=a3dd01c`（等于待验收版本）；场景 A 快照 `proxy_enable=0`；场景 B 快照 SHA256
+- 残留用例：`build_version=e2e9248`（等于待验收版本）；场景 A 快照 `proxy_enable=0`；场景 B 快照 SHA256
   前后一致（`D5DC1DAB…4F0C`），解除注入后重启正常还原；两场景结束均为 `ready + 204`。
 
 ### 9.7.5 本轮自己踩到并修掉的一个测试语义问题
@@ -342,6 +343,7 @@ DNS 自噬检测（`feat(config): detect tun dns bootstrap conflicts`）：
   但需要你再安排一次真实重启才能出证据；
 - 睡眠/唤醒、断网开机、多用户快速切换、连续多次重启；
 - 跨版本升级与升级中断（无旧版本安装包）、MSI 安装器、卸载失败分支实机注入。
+
 
 
 

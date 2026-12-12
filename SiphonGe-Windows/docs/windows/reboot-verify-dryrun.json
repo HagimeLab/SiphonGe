@@ -1,0 +1,105 @@
+{
+  "generated_at": "2026-12-12T15:05:23.5299189+08:00",
+  "boot_time": "2026-12-11T12:20:43.5004690+08:00",
+  "uptime_minutes": 1604.7,
+  "pass": true,
+  "problems": [],
+  "service": {
+    "state": "Running",
+    "qc": "[SC] QueryServiceConfig SUCCESS\r\n\r\nSERVICE_NAME: SiphonGe\r\n        TYPE               : 10  WIN32_OWN_PROCESS \r\n        START_TYPE         : 2   AUTO_START  (DELAYED)\r\n        ERROR_CONTROL      : 0   IGNORE\r\n        BINARY_PATH_NAME   : D:\\desktop\\�������\\SiphonGe\\SiphonGe-Windows\\dist\\SiphonGe\\bin\\siphonge-svc.exe -f D:\\desktop\\�������\\SiphonGe\\SiphonGe-Windows\\dist\\SiphonGe\\bin\\config.yaml -mixed 17890 -api 127.0.0.1:19190 -tun-state C:\\ProgramData\\SiphonGe\\state\\tun.state -secret siphon -state-dir C:\\ProgramData\\SiphonGe\\state -ipc C:\\ProgramData\\SiphonGe\\control.sock\r\n        LOAD_ORDER_GROUP   : \r\n        TAG                : 0\r\n        DISPLAY_NAME       : SiphonGe Proxy Core\r\n        DEPENDENCIES       : \r\n        SERVICE_START_NAME : LocalSystem\r\n",
+    "failure": "[SC] QueryServiceConfig2 SUCCESS\r\n\r\nSERVICE_NAME: SiphonGe\r\n        RESET_PERIOD (in seconds)    : 60\r\n        REBOOT_MESSAGE               : \r\n        COMMAND_LINE                 : \r\n        FAILURE_ACTIONS              : RESTART -- Delay = 3000 milliseconds.\r\n                                       RESTART -- Delay = 5000 milliseconds.\r\n                                       RESTART -- Delay = 10000 milliseconds.\r\n\r\n"
+  },
+  "status": {
+    "service": {
+      "running": true,
+      "pid": 16964,
+      "mode": "service",
+      "since": "2026-12-12T15:01:45+08:00",
+      "ipc": "C:\\ProgramData\\SiphonGe\\control.sock"
+    },
+    "core": {
+      "running": true,
+      "reachable": true,
+      "pid": 34848,
+      "version": "v1.19.0-SiphonGe",
+      "mixed_port": 17890,
+      "tun": false,
+      "tun_device": "siphonmi",
+      "allow_lan": false
+    },
+    "sysproxy": {
+      "enable": 1,
+      "server": "127.0.0.1:17890",
+      "ours": true
+    },
+    "state": {
+      "dir": "C:\\ProgramData\\SiphonGe\\state",
+      "sysproxy_snapshot": {
+        "path": "C:\\ProgramData\\SiphonGe\\state\\sysproxy.snapshot",
+        "exists": true,
+        "valid": true,
+        "version": 1,
+        "saved_at": "2026-12-12T15:01:45+08:00"
+      }
+    },
+    "recovery": {
+      "blocked": false
+    },
+    "versions": {
+      "service_version": "1.2.0",
+      "build_version": "11e8073",
+      "core_version": "v1.19.0-SiphonGe",
+      "state_schema_version": 1,
+      "ipc_protocol_version": 1
+    },
+    "readiness": {
+      "service_up": true,
+      "core_ready": true,
+      "proxy_ours": true,
+      "tun_on": false,
+      "egress_ready": true,
+      "level": "ready"
+    }
+  },
+  "proxy": {
+    "enable": 1,
+    "override": "<local>;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.2*;172.30.*;172.31.*;192.168.*",
+    "server": "127.0.0.1:17890"
+  },
+  "tun_state": false,
+  "config_sha": "814F13338CA50763D7D5CFEF286DA790DC7D00AA7363E3E3D3473568CADC8B8B",
+  "lastgood_sha": "814F13338CA50763D7D5CFEF286DA790DC7D00AA7363E3E3D3473568CADC8B8B",
+  "egress_http": 204,
+  "boot_log_lines": [
+    "2026/12/12 14:45:41 系统代理已指向 127.0.0.1:17890，内核 pid=33968",
+    "2026/12/12 14:45:52 已停止，系统代理已还原",
+    "2026/12/12 14:45:53 系统代理已指向 127.0.0.1:17890，内核 pid=496",
+    "2026/12/12 14:46:06 已停止，系统代理已还原",
+    "2026/12/12 14:46:07 系统代理已指向 127.0.0.1:17890，内核 pid=19888",
+    "2026/12/12 14:46:21 已停止，系统代理已还原",
+    "2026/12/12 14:46:22 系统代理已指向 127.0.0.1:17890，内核 pid=18164",
+    "2026/12/12 14:46:22 已停止，系统代理已还原",
+    "2026/12/12 14:46:24 检测到上次残留的系统代理，已还原",
+    "2026/12/12 14:46:25 系统代理已指向 127.0.0.1:17890，内核 pid=29664",
+    "2026/12/12 14:56:31 已停止，系统代理已还原",
+    "2026/12/12 14:56:32 系统代理已指向 127.0.0.1:17890，内核 pid=20624",
+    "2026/12/12 14:57:48 已停止，系统代理已还原",
+    "2026/12/12 14:57:49 系统代理已指向 127.0.0.1:17890，内核 pid=26332",
+    "2026/12/12 14:58:49 已停止，系统代理已还原",
+    "2026/12/12 14:58:50 系统代理已指向 127.0.0.1:17890，内核 pid=25780",
+    "2026/12/12 14:58:57 已停止，系统代理已还原",
+    "2026/12/12 14:58:58 系统代理已指向 127.0.0.1:17890，内核 pid=3564",
+    "2026/12/12 14:59:01 已停止，系统代理已还原",
+    "2026/12/12 14:59:03 系统代理已指向 127.0.0.1:17890，内核 pid=29664",
+    "2026/12/12 15:00:05 已停止，系统代理已还原",
+    "2026/12/12 15:00:06 发现未完成的配置事务 cfg-lifecycle-blocked（phase=APPLYING），启动前处理",
+    "2026/12/12 15:00:06 严重：配置恢复受阻，保留事务日志待人工处理: 没有可用回退配置（last-good 与事务备份都不可读）: open C:\\ProgramData\\SiphonGe\\config\\last-good.yaml: The system cannot find the file specified.",
+    "2026/12/12 15:00:06 配置恢复受阻，跳过系统代理设置（原因: 没有可用回退配置（last-good 与事务备份都不可读）: open C:\\ProgramData\\SiphonGe\\config\\last-good.yaml: The system cannot find the file specified.）",
+    "2026/12/12 15:00:10 已停止，系统代理已还原",
+    "2026/12/12 15:00:11 系统代理已指向 127.0.0.1:17890，内核 pid=23148",
+    "2026/12/12 15:00:31 已停止，系统代理已还原",
+    "2026/12/12 15:00:32 系统代理已指向 127.0.0.1:17890，内核 pid=21956",
+    "2026/12/12 15:01:44 已停止，系统代理已还原",
+    "2026/12/12 15:01:45 系统代理已指向 127.0.0.1:17890，内核 pid=34848"
+  ]
+}
