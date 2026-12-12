@@ -65,6 +65,7 @@ func newIPCServer(h *handler, sockPath string) (*ipcServer, error) {
 	mux.HandleFunc("GET /config/transaction", s.configTransactionGet)
 	mux.HandleFunc("POST /config/rollback", s.configRollback)
 	mux.HandleFunc("GET /config/backups", s.configBackups)
+	mux.HandleFunc("GET /config/diagnostics", s.configDiagnostics)
 	mux.HandleFunc("POST /service/stop", s.serviceStop)
 	mux.HandleFunc("GET /configs", s.configs)
 	s.srv = &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
@@ -244,6 +245,23 @@ func (s *ipcServer) configBackups(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, listConfigBackups(20))
 }
 
+// configDiagnostics 对配置做 DNS 引导依赖诊断。
+//
+// 默认诊断**当前活动配置**；带 ?path= 时诊断指定文件（用于"应用前先看一眼"）。
+// UI 本轮不接，但结果必须能从这里拿到——否则下一次 TUN 故障还是只能靠日志回溯。
+func (s *ipcServer) configDiagnostics(w http.ResponseWriter, r *http.Request) {
+	path := r.URL.Query().Get("path")
+	if path == "" {
+		path = opt.cfg
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, fmt.Errorf("读不到配置 %s: %w", path, err))
+		return
+	}
+	writeJSON(w, http.StatusOK, diagnoseConfig(b, path))
+}
+
 // serviceStop 让服务自己停下来（GUI 的"退出"按钮）。//
 // 先回 202 再动手：如果在响应写出之前就 shutdown，GUI 拿到的是"连接被重置"而不是"好的，正在退出"。
 // 延迟 200ms 是给响应留出落地时间；真正的收尾（还原代理、杀内核、被 SCM 接走）都在退出的那条路上。
@@ -354,6 +372,8 @@ func ctlCommand(cmd, sockPath string) error {
 		path = "/config/transaction"
 	case "config-backups":
 		path = "/config/backups"
+	case "config-diagnostics":
+		path = "/config/diagnostics"
 	case "config-rollback":
 		method, path = http.MethodPost, "/config/rollback"
 	case "stop":
@@ -361,7 +381,7 @@ func ctlCommand(cmd, sockPath string) error {
 	case "configs":
 		path = "/configs"
 	default:
-		return fmt.Errorf("unknown command %q (want: status|proxy-on|proxy-off|restart|tun-on|tun-off|tun-smoke|tun-smoke-dry|tun-report|config-last|config-backups|config-rollback|stop|configs)", cmd)
+		return fmt.Errorf("unknown command %q (want: status|proxy-on|proxy-off|restart|tun-on|tun-off|tun-smoke|tun-smoke-dry|tun-report|config-last|config-backups|config-diagnostics|config-rollback|stop|configs)", cmd)
 	}
 
 	req, err := http.NewRequest(method, "http://pv"+path, bytes.NewReader([]byte(body)))

@@ -70,9 +70,11 @@ type configTxReport struct {
 	// SelectionRestore 是回滚时还原选择的结构化结果：失败的组必须能被上层看见，
 	// 不能只返回一句"恢复 N 组"就把回滚报成完全成功。
 	SelectionRestore *selectionRestore `json:"selection_restore,omitempty"`
-	Steps            []tunStep         `json:"steps"` // 复用 TUN 事务的步骤结构：名字/是否通过/详情/耗时
-	Result           string            `json:"result"`
-	Error            string            `json:"error,omitempty"`
+	// Diagnostics 是应用前跑过的配置诊断（DNS 引导依赖等），WARNING 会随事务报告一起返回。
+	Diagnostics *dnsDiagnostics `json:"diagnostics,omitempty"`
+	Steps       []tunStep       `json:"steps"` // 复用 TUN 事务的步骤结构：名字/是否通过/详情/耗时
+	Result      string          `json:"result"`
+	Error       string          `json:"error,omitempty"`
 }
 
 // selectionRestore 说明回滚后策略组选择的还原情况。
@@ -339,8 +341,16 @@ func (h *handler) runConfigTransaction(newPath string, verifyWindow time.Duratio
 	rep.step("校验:配置语义", t, true,
 		fmt.Sprintf("proxies=%d groups=%d rules=%d", rep.Proxies, rep.Groups, rep.Rules))
 
-	// 3.1 DNS 引导依赖诊断（下一位提交接入）：在 APPLYING 之前挡住引导自噬。
-	_ = newPath
+	// 3.1 DNS 引导依赖诊断：在动手之前跑。
+	//     ERROR 级别的自噬/自指会让 TUN 一开就全网上不去，必须在 APPLYING 之前挡住；
+	//     WARNING 允许继续，但结果随事务报告一起返回，由上层决定怎么提示用户。
+	t = time.Now()
+	rep.Diagnostics = diagnoseConfig(newBytes, newPath)
+	if rep.Diagnostics.hasError() {
+		rep.step("校验:DNS 引导依赖", t, false, rep.Diagnostics.summary())
+		return cfgFail(rep, fmt.Errorf("配置诊断发现致命问题：%s", rep.Diagnostics.summary()))
+	}
+	rep.step("校验:DNS 引导依赖", t, true, rep.Diagnostics.summary())
 
 	if dryRun {
 		rep.Phase, rep.Result = cfgPhaseCommitted, "dry_run"

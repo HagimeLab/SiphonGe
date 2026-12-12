@@ -178,6 +178,20 @@ def config_rollback(timeout: float = 200.0) -> dict | None:
         return None if rc == 0 else {"result": "failed", "error": text[:400]}
 
 
+def diagnostics() -> dict | None:
+    """DNS 引导依赖诊断（ERROR/WARNING/INFO）。
+
+    UI 本轮不接，先给联调与后续面板留入口：TUN 开不起来时第一件事就是看这里。
+    """
+    rc, text = _run("config-diagnostics", 15)
+    if rc != 0:
+        return None
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None
+
+
 def service_stop() -> None:
     _post("stop", 10)
 
