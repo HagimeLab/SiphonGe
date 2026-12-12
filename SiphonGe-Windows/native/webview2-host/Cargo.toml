@@ -1,0 +1,29 @@
+[package]
+name = "siphonge-shell"
+version = "0.1.0"
+edition = "2021"
+description = "SiphonGe WebView2 minimal native host prototype (verification only)"
+
+[[bin]]
+name = "siphonge-shell"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1"
+tao = "0.30"
+wry = "0.47"
+raw-window-handle = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_Threading",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+panic = "abort"

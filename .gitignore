@@ -34,3 +34,6 @@ __pycache__/
 .idea/
 .vscode/
 .vs/
+
+# Rust 构建产物（native 壳）
+SiphonGe-Windows/native/**/target/

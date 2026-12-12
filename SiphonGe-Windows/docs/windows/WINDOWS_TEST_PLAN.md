@@ -532,3 +532,25 @@ $env:CGO_ENABLED='1'; C:\go\bin\go.exe test ./cmd/siphonge-svc/ -count=1 -race -
 | DC-7 其它页面 | 概览 / Activity / Settings | 内容与数据正常，本次会话无新增 console error |
 
 现象记录：内置浏览器标签在后台时 `main.view-enter` 的 `viewFadeIn` 动画被节流，截图会呈现空白；激活标签或移除动画类后渲染完整，与本轮删除无关。
+
+### 10.22 WebView2 最小原生桌面壳（W1–W12）
+
+前置：WebView2 Runtime 158.0.4370.61；Rust `stable-x86_64-pc-windows-gnu` + MinGW-w64；`--target-dir` 指向 ASCII 目录；`WebView2Loader.dll` 与 exe 同目录。运行参数：`--config SiphonGe-Windows\bin\config.yaml --webui SiphonGe-Windows\app\webui --log <log> --port 5309`。
+
+| 项 | 做法 | 判据 | 结果 |
+| --- | --- | --- | --- |
+| W1-1 窗口创建 | 脚本拉起后 `EnumWindows` 列顶层窗口 | 出现 `Window Class` + 标题「SiphonGe · WebView2 验证壳」，尺寸 ≈1294x858 | 通过（修复前为 159x27 iconic） |
+| W1-2 最小化/最大化/还原/改尺寸/关闭 | `ShowWindow(SW_MINIMIZE/SW_MAXIMIZE/SW_RESTORE)` + `SetWindowPos` + `WM_CLOSE` | 每步 `IsIconic/IsZoomed/GetWindowRect` 符合预期，关闭后进程退出 | 通过（6 步全绿） |
+| W1-3 启动前台 | 页面加载完成后进程内 `FindWindowW` + `ShowWindow` + `SetForegroundWindow`，2s 后再补一次 | `rect=1294x858, iconic=False`；日志 `force_foreground … fg=1` + `retry …` | 通过 |
+| W2/W3 WebUI 完整性 | `--view dashboard` 截图 | 版本、内核在线、系统代理、出口验证、节点、策略组、流量图全部渲染 | 通过 |
+| W4 Bridge 双向 | `--selftest`：页面 `window.ipc.postMessage` → 宿主 → `evaluate_script` 回写 | 日志 `ipc IN {...}` + `SELFTEST bridge pong={"pong":true,...,"shell":true}` | 通过 |
+| W5 读 API | 逐个 `curl /api/configs|proxies|connections|memory|rules|providers/proxies` | 全 200 | 通过 |
+| W6 受控写 API | `PUT /api/proxies/🚀节点选择` 两次（切走再切回） | 204 + `/api/proxies` 的 `now` 实际变化并恢复 | 通过 |
+| W7 订阅页 | `--view proxies` 截图 + `/host/subscription` | 策略组 chips、节点卡片真实延迟；返回 `configured:true, nodes:64` | 通过 |
+| W8 配置事务面板 | `--view settings` + 滚轮滚到「配置事务」 | 显示 Service 托管、最近事务、last-good 510 KB、20 条备份；`/host/config/state` 200 | 通过 |
+| W9 reload 后桥接 | 自检链：导航拦截 → reload → 二次 PageLoaded → 再探针 | `SELFTEST reload page loaded → bridge re-probe ok`，`/api/*` 继续 200 | 通过 |
+| W10 关闭壳不影响服务 | 关闭壳后 `siphonge-svc.exe -ctl status` | `service.running=True`、`core.running=True`、`proxy_ours=True`、`shell_procs=0` | 通过 |
+| W11 服务不可用失败关闭 | 伪造 config（19999）+ `--svc C:\nonexistent\siphonge-svc.exe` | `/host/status` `running:false` + 具体错误；`/api/configs` 502；界面「内核离线」 | 通过 |
+| W12 外部导航拦截 + 令牌 | 自检 `location.href='https://example.com/'`；无令牌 `POST /host/egress` | `nav DENY …` + `stayedLocal:true`；403 `缺少实例令牌` | 通过 |
+
+未验证：双击 exe 启动、高 DPI、移除 WebView2 Runtime 后的 fatal 分支。

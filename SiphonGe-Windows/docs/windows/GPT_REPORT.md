@@ -1059,3 +1059,64 @@ grep renderProfilesBody → 只剩 1103 行的调用（解析到 window 版本�
 **说明（如实）**：截图中曾出现 main 区域短暂空白，原因是内置浏览器标签在后台时 CSS `viewFadeIn` 动画被节流（`main.view-enter` opacity 停在 0），并非本次删除导致；把标签激活或去掉动画类后渲染完整，已用概览/Activity/Settings 三页对照确认。
 
 **未验证**：打包版（PyQt6/PyInstaller）内的同一文件未重打包验收；真实订阅导入（网络下载 + 事务提交）本轮未执行（由 config-tx 12/12 覆盖服务端路径）。
+
+### 9.13 WebView2 最小原生桌面壳验证（Rust + wry；未替换 PyQt6 Host）
+
+**边界（按任务书）**：只验证四项 —— 原生窗口创建/显示/关闭、加载现有完整 WebUI、JS Bridge 双向通信、经现有 HTTP IPC 与 Service 通信。不引入 C#/.NET、不引入 WiX、不迁移 Named Pipe、不重写 Go Core、不改 `index.html` / `bridge.js` 业务逻辑、不删不替换 PyQt6 Host（新旧并行）、未实现的宿主写能力必须失败关闭。
+
+**环境探测结论**
+
+| 项 | 实测 |
+| --- | --- |
+| .NET | 未安装（`dotnet` 命令不可用） |
+| WebView2 Runtime | 已装 **158.0.4370.61**（`C:\Program Files (x86)\Microsoft\EdgeWebView\Application`） |
+| Rust | cargo 1.97.0；host `x86_64-pc-windows-msvc`，另有 `stable-x86_64-pc-windows-gnu` |
+| MSVC | 无（`vswhere` / `cl.exe` / `link.exe` 均不存在） |
+| MinGW-w64 | `C:\Program Files\mingw64\bin` |
+
+**选型**：`tao` 0.30（窗口/事件循环）+ `wry` 0.47（WebView2）+ `windows-sys` 0.59（单实例互斥体、前台激活、消息框）+ `serde_json`，用 `stable-x86_64-pc-windows-gnu` 交叉编译。代码在 `SiphonGe-Windows\native\webview2-host\`：`src/main.rs`（窗口/事件/自检状态机）、`src/server.rs`（本地 HTTP 宿主）、`src/ctl.rs`（config 解析 + `-ctl` 调用）、`README.md`。
+
+**两个硬约束（实测踩到）**
+
+1. MinGW `ld` 按 ANSI 代码页处理路径，仓库根含中文（`D:\desktop\代理组件\...`）导致链接失败（`\xb4\xfa\xc0\xed...` 打不开）。解决：`--target-dir` 指向纯 ASCII 目录（`C:\Users\fan\AppData\Local\Temp\sg-shell-target`），源码仍留中文路径。
+2. gnu 目标动态链接 `WebView2Loader.dll`（`objdump -p` 可见），缺失时进程静默退出、日志为空。解决：与 exe 同目录放置（165,336 B，取自 `webview2-com-sys-0.33.0\x64\WebView2Loader.dll`）。
+
+**产物**：`siphonge-shell.exe` **835,584 B**（release：`opt-level="s"`、`lto=true`、`strip=true`、`panic="abort"`）。
+
+**宿主实现要点**
+
+- 本地 HTTP 宿主只监听 `127.0.0.1`（随机端口或 `--port`），静态文件从 `--webui` 读取并做 canonicalize 前缀校验防目录穿越；`__SG_HOST_TOKEN__` 替换为本次实例令牌（64 hex），页面从 `<meta name="siphon-token">` 读取。
+- `/api/*`：要求 `X-Siphon-UI: 1`，注入 `Authorization: Bearer <secret>` 后反代到 `config.yaml` 的 `external-controller`，HTTP/1.0 语义流式透传，客户端断开即停。
+- `/host/*`：GET 只读（ping/info/status/metrics/sysproxy/subscription/config/state），`POST /host/egress` 校验 `X-Siphon-Token`（常数时间比较）；其余写操作一律 **501**，文案说明"系统代理写入、订阅导入、配置提交等仍由 PyQt6 主机承担"。
+- 导航白名单 `http://127.0.0.1:<port>`，其它 URL 交给系统浏览器打开并拒绝窗口内导航；新窗口请求同样外开并拒绝。
+- 单实例 `Local\SiphonGeShellWebView2`（与 PyQt6 Host 的 `Local\SiphonGeConsole` 独立，可并行）。
+
+**W1–W12 实测**
+
+| 项 | 结果 | 证据 |
+| --- | --- | --- |
+| W1 窗口创建/显示/关闭 | 通过 | `1) initial iconic=True → 2) minimize iconic=True → 3) maximize zoomed=True 1550x926 → 4) restore 1294x858 → 5) resize 1100x720 @120,80 → 6) WM_CLOSE → 7) process exited` |
+| W2/W3 完整 WebUI 渲染 | 通过 | `webview2-shell-overview.png`：`v1.19.0-SiphonGe`、内核在线 19ms、系统代理 :17890、出口已验证 506ms、sc新加坡3 176ms、策略组卡片；深色主题/Tailwind 布局完整 |
+| W4 JS Bridge 双向 | 通过 | 日志 `ipc IN {"type":"shell-ping","href":"http://127.0.0.1:5309/","ts":...}`；自检 `bridge pong={"pong":true,"ts":1797074352116,...,"shell":true}` |
+| W5 读 API | 通过 | `/api/configs|proxies|connections|memory|rules|providers/*|logs` 全 200 |
+| W6 受控写 API | 通过 | `PUT /api/proxies/🚀节点选择 {"name":"🇯🇵日本节点"}` → **204**，`now` 由 `♻️自动选择` 变 `🇯🇵日本节点`；回切 → 204 恢复 |
+| W7 订阅页 | 通过 | `webview2-shell-proxies.png`：Proxies & Profiles、7 个策略组 chips、节点卡片真实 Timeout；`/host/subscription` 返回 `configured:true, nodes:64, importedAt:2026-12-12 02:50:35` |
+| W8 配置事务面板 | 通过 | `webview2-shell-config-tx.png`：「配置事务（Service 托管）」、`最近一次事务 cfg-20261212-185107-b8043af11e6d FAILED`、`last-good 510 KB`、历史备份 20 条；`/host/config/state` 200 且 `last_good_bytes=522348` |
+| W9 reload 后桥接存活 | 通过 | `SELFTEST nav done → reload` → `page loaded` → `SELFTEST reload page loaded → bridge re-probe ok` → 再次 `ipc IN`，`/api/*` 继续成功 |
+| W10 关闭壳不影响服务 | 通过 | 关闭后 `-ctl status`：`service.running=True pid=3312`、`core.running=True pid=15220`、`proxy_ours=True server=127.0.0.1:17890`；`shell_procs=0` |
+| W11 服务不可用时失败关闭 | 通过 | 伪造 config（`127.0.0.1:19999`）+ `--svc C:\nonexistent\siphonge-svc.exe`：`/host/status` → `running:false, reachable:false, error:"缺少服务二进制…"`；`/api/configs` → **502** `内核未运行或不可达（127.0.0.1:19999）：… (os error 10061)`；界面红字「内核离线」（`webview2-shell-offline.png`） |
+| W12 外部导航拦截 + 令牌校验 | 通过 | `nav DENY https://example.com/（仅允许 http://127.0.0.1:5309）`；`SELFTEST nav result {"href":"http://127.0.0.1:5309/","stayedLocal":true}`；无令牌 `POST /host/egress` → **403** `缺少实例令牌（只允许当前控制台窗口操作）` |
+
+**过程中发现并修复的缺陷：启动即最小化**
+
+现象：`Start-Process` 拉起后窗口为 `159x27, iconic=True`（位于 -25600 屏幕外），需外部 `ShowWindow(SW_RESTORE)` 才恢复。
+
+定位：`window.window_handle()` 返回的 hwnd（`854058`）与 `EnumWindows` 枚举到的真实顶层窗口（`1050580`）不是同一个 —— WebView2 子窗口创建后句柄已失效；且首次 `ShowWindow` 发生在 WebView2 初始化完成前，会被随后的窗口调整覆盖。
+
+修复（`src/main.rs`）：改用 `FindWindowW("Window Class", "SiphonGe · WebView2 验证壳")` 按类名+标题定位顶层窗口，并在「页面加载完成」与「2 秒后」各执行一次 `ShowWindow(SW_SHOWNORMAL) + SetForegroundWindow`。
+
+修复后实测：`rect=1294x858, iconic=False`；日志 `force_foreground hwnd=0x1201da prev_visible=24 fg=1` → `retry force_foreground … fg=1`。
+
+**未验证（如实）**：双击 exe 启动路径未单独复核（均为脚本拉起）；高 DPI 缩放未测；未在"移除 WebView2 Runtime"的机器上验证 fatal 分支。
+
+**已知限制**：`/host/metrics` 仍是骨架（未接真实宿主指标）；写操作全部 501，本壳尚不能替代 PyQt6 Host 做主交付；无安装包、无签名、无自动更新。
