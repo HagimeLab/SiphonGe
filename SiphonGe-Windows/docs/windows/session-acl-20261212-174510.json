@@ -1,0 +1,95 @@
+{
+  "at": "2026-12-12T17:45:10.4441958+08:00",
+  "consoleUser": "fan",
+  "consoleSid": "S-1-5-21-2575678244-915807873-3316893827-1001",
+  "sock": "C:\\ProgramData\\SiphonGe\\ipc\\control.sock",
+  "sockAcl": [
+    {
+      "sid": "S-1-5-18",
+      "name": "NT AUTHORITY\\SYSTEM",
+      "rights": "FullControl"
+    },
+    {
+      "sid": "S-1-5-32-544",
+      "name": "BUILTIN\\Administrators",
+      "rights": "FullControl"
+    },
+    {
+      "sid": "S-1-5-21-2575678244-915807873-3316893827-1001",
+      "name": "虚空终端\\fan",
+      "rights": "Write, Read, Synchronize"
+    }
+  ],
+  "dirAcl": [
+    {
+      "sid": "S-1-5-18",
+      "name": "NT AUTHORITY\\SYSTEM",
+      "rights": "FullControl"
+    },
+    {
+      "sid": "S-1-5-32-544",
+      "name": "BUILTIN\\Administrators",
+      "rights": "FullControl"
+    },
+    {
+      "sid": "S-1-5-21-2575678244-915807873-3316893827-1001",
+      "name": "虚空终端\\fan",
+      "rights": "Traverse, ReadAttributes, Synchronize"
+    }
+  ],
+  "svcLogLine": "2026/12/12 17:09:36 IPC 就绪：C:\\ProgramData\\SiphonGe\\ipc\\control.sock（授权 SYSTEM/Administrators/S-1-5-21-2575678244-915807873-3316893827-1001）",
+  "pass": 10,
+  "total": 10,
+  "cases": [
+    {
+      "id": "S1 识别当前控制台用户",
+      "ok": true,
+      "detail": "user=fan sid=S-1-5-21-2575678244-915807873-3316893827-1001"
+    },
+    {
+      "id": "S2 套接字 ACL 已关闭继承",
+      "ok": true,
+      "detail": "protected=True"
+    },
+    {
+      "id": "S3 目录 ACL 已关闭继承",
+      "ok": true,
+      "detail": "protected=True"
+    },
+    {
+      "id": "S4 套接字只有 SYSTEM/Administrators/控制台用户",
+      "ok": true,
+      "detail": "sids=[S-1-5-18,S-1-5-32-544,S-1-5-21-2575678244-915807873-3316893827-1001]"
+    },
+    {
+      "id": "S5 目录只有 SYSTEM/Administrators/控制台用户",
+      "ok": true,
+      "detail": "sids=[S-1-5-18,S-1-5-32-544,S-1-5-21-2575678244-915807873-3316893827-1001]"
+    },
+    {
+      "id": "S6 套接字没有 Everyone/Users/Interactive",
+      "ok": true,
+      "detail": "sids=[S-1-5-18,S-1-5-32-544,S-1-5-21-2575678244-915807873-3316893827-1001]"
+    },
+    {
+      "id": "S7 没有 Deny 条目",
+      "ok": true,
+      "detail": "deny=0"
+    },
+    {
+      "id": "S8 目录对控制台用户只读属性/遍历",
+      "ok": true,
+      "detail": "rights=Traverse, ReadAttributes, Synchronize"
+    },
+    {
+      "id": "S9 套接字对控制台用户可读写、无删除",
+      "ok": true,
+      "detail": "rights=Write, Read, Synchronize"
+    },
+    {
+      "id": "S10 服务日志 IPC 就绪记录存在",
+      "ok": true,
+      "detail": "line=2026/12/12 17:09:36 IPC 就绪：C:\\ProgramData\\SiphonGe\\ipc\\control.sock（授权 SYSTEM/Administrators/S-1-5-21-2575678244-915807873-3316893827-1001）"
+    }
+  ]
+}

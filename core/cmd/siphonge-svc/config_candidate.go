@@ -264,6 +264,11 @@ func snapshotCandidate(p, expectedSHA string) (data []byte, snapshotPath string,
 	if err := os.WriteFile(snapshotPath, data, 0o600); err != nil {
 		return nil, "", fmt.Errorf("写事务快照失败: %w", err)
 	}
+	// 文件本身也要精确 DACL：只收紧父目录时，文件仍可能带着创建时的继承 ACE。
+	if err := hardenSnapshot(snapshotPath); err != nil {
+		_ = os.Remove(snapshotPath)
+		return nil, "", err
+	}
 	return data, snapshotPath, nil
 }
 

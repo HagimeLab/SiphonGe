@@ -1,4 +1,4 @@
-# SiphonGe Windows 服务安装 / 卸载（需管理员）
+﻿# SiphonGe Windows 服务安装 / 卸载（需管理员）
 #
 #   .\install-service.ps1                 安装为"手动启动"（推荐：只有用户点开启才跑）
 #   .\install-service.ps1 -Auto           安装为开机自启
@@ -36,7 +36,7 @@ if (-not $AppDir) { $AppDir = Split-Path $PSScriptRoot -Parent }
 $svcExe  = Join-Path $AppDir 'bin\siphonge-svc.exe'
 $coreExe = Join-Path $AppDir 'bin\siphonge-core.exe'
 $srcCfg  = Join-Path $AppDir 'bin\config.yaml'
-$sock    = Join-Path $dataDir 'control.sock'
+$sock    = Join-Path $dataDir 'ipc\control.sock'
 $stateDir = Join-Path $dataDir 'state'
 $tunSt   = Join-Path $stateDir 'tun.state'
 
@@ -59,7 +59,7 @@ if ($Uninstall) {
 if (-not (Test-Path $svcExe))  { throw "缺少 $svcExe（先跑 build\build.ps1）" }
 if (-not (Test-Path $coreExe)) { throw "缺少 $coreExe" }
 
-New-Item -ItemType Directory -Force -Path $stateDir, (Join-Path $dataDir 'logs') | Out-Null
+New-Item -ItemType Directory -Force -Path $stateDir, (Join-Path $dataDir 'logs'), (Join-Path $dataDir 'ipc') | Out-Null
 # 默认让服务和宿主共用同一份 config.yaml（宿主导入订阅后服务立刻生效）。
 # -IsolateConfig 时才复制到 ProgramData，适合多用户/只读安装目录的场景。
 $dstCfg = $srcCfg

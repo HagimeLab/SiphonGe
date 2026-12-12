@@ -355,3 +355,42 @@ Go 单测：72 项全 PASS，新增 `TestSnapshotCandidateRejectsChangedContent`
 
 跑法：`pwsh -NoProfile -ExecutionPolicy Bypass -File .\test-config-ui.ps1`；
 `C:\go\bin\go.exe test ./cmd/siphonge-svc/ -count=1`。
+
+
+### 10.14 IPC 授权与调用者身份用例（aclx2）
+
+| 编号 | 场景 | 断言 | 结果 |
+| --- | --- | --- | --- |
+| ACL-1 | 精确 DACL 白名单：只有 SYSTEM/Administrators | `verifyExactDACL` 通过 | PASS（提权单测） |
+| ACL-2 | 多出 Users 主体（模拟旧补丁遗留） | 拒绝；重建后回读 ACE 数=2 | PASS |
+| ACL-3 | 主体正确但权限超出预期 | 拒绝 | PASS |
+| ACL-4 | 缺主体 | 拒绝 | PASS |
+| ACL-5 | `hardenSnapshot` 后的快照文件 | 只有 SYSTEM/Admins，回读一致 | PASS |
+| X1 | 临时账户是标准用户 | 不在 Administrators | PASS |
+| X2 | 临时用户 `-ctl status` 连 IPC | 退出码 ≠ 0，报 access denied | PASS |
+| X3 | 临时用户打开 Host 首页 | 200，能取到实例令牌 | PASS |
+| X4 | 临时用户带真实令牌 POST /host/config/stage | 403，detail 带 pid/sid/session | PASS |
+| X5 | 临时用户伪造令牌 | 403 | PASS |
+| X6 | 临时用户经 127.0.0.1:17890 转发 | 403（peer 变成 session 0 的 Core） | PASS |
+| X7 | 原用户在测试同刻读状态 | `"running": true` | PASS |
+| X8 | 删除临时账户 | 账户不存在 | PASS |
+| X9 | profile / ProfileList 残留 | 均无 | PASS |
+| X10 | 套接字 DACL 残留临时 SID | 无 | PASS |
+| S1–S10 | 会话 ACL 基线（`test-session-acl.ps1`） | 继承已关闭、主体只有 SYSTEM/Admins/控制台用户、目录只遍历读属性、套接字可读写无删除、无 Deny | PASS（10/10） |
+
+跑法：
+```
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\test-crossaccount.ps1 -Port 17988   # 需管理员，Host 需先运行
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\test-session-acl.ps1                # 需管理员，可在注销/切换后运行
+C:\go\bin\go.exe test ./cmd/siphonge-svc/ -count=1 -run 'TestExactDACLWhitelist|TestNormalizeTxSHA' -v   # 需提权
+```
+
+**用例设计上的坑（写下来避免下次重犯）**
+
+- 用沙箱运行时里的 `pwsh`（在 `C:\Users\<当前用户>\...`）以临时账户身份启动会直接"拒绝访问"；
+  跨账户测试必须用 `C:\Program Files\PowerShell\7\pwsh.exe`。
+- 临时账户的 profile 目录残留（属主是已删除的 SID）会让同名新账户登录失败，pwsh 起来即退；
+  脚本在建账户前必须先清 profile（`Win32_UserProfile` + 目录），否则会得到"探针无输出"的假故障。
+
+**未覆盖**：真实注销/快速切换的会话事件（需人工中断当前会话）、IPv6 `::1` 调用者路径、同一用户下被入侵进程（权限模型固有边界）。
+

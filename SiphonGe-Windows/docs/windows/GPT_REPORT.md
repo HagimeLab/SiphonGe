@@ -642,3 +642,78 @@ Go 单测                                        →  ok（含 TestNormalizeTxSH
 ```
 未验证：IPv6 回环的调用者识别代码路径已写（先 IPv4 表再 AF_INET6 表），但 Host 只监听 127.0.0.1，
 没有真实的 ::1 连接可测，标为未验证而不是 PASS。
+
+
+### 9.12.7 P1-3 收口：精确 DACL + 两个新发现的真问题（aclx2）
+
+**P1-3 已按审核意见改成"整份重建 + 回读逐条校验"，不再用 icacls 打补丁。**
+
+- `setExactDACL()`：`ACLFromEntries` 构造条目 → `SetNamedSecurityInfo(DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION)`。
+  旧版本用 icacls 留下的任何显式 ACE（不只是 Users/Everyone）都会被整份丢弃。
+- `readDACL()`：`GetNamedSecurityInfo` + `GetAce` 逐条枚举，遇到非 `ACCESS_ALLOWED_ACE_TYPE` 直接判定失败（Deny/审计 ACE 一律不接受）。
+- `verifyExactDACL()`：主体必须在白名单内；`mask &^ want != 0` 即"权限超出预期"；缺主体也失败。
+- 目录对交互用户只给 `FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE`；套接字只给 `FILE_GENERIC_READ | FILE_GENERIC_WRITE`（不含 DELETE）。
+- 快照文件自身也走 `hardenSnapshot()`（写失败就删快照并返回错误），不再只保护父目录。
+- 单测 `TestExactDACLWhitelist` 覆盖 5 组：期望通过 / 多一个 Users 主体 / 权限超出 / 缺主体 / 旧补丁遗留显式 ACE 被整份清除；提权下真实 ACL 运行 `--- PASS`。
+
+**新问题 P1-4（真漏洞，已修）：Host 的调用者 PID 查错了方向。**
+
+`_tcp_owner_pid(server_port, client_port)` 按 `LocalPort=17988, RemotePort=客户端端口` 匹配，
+命中的是**服务端那一行**——属主永远是 Host 自己（python.exe，SID 就是当前用户），于是
+"调用者身份校验"对任何本机进程都放行。实测（临时标准账户 `sgtmp01`）：
+
+```
+修复前：GET / = 200，拿令牌后 POST /host/config/stage = 200（真的写进了 candidates）
+修复后：POST /host/config/stage = 403
+        detail = pid=16596 sid=S-1-5-21-...-1020 session=1 (不在允许列表)
+```
+
+修法：查客户端那一行（`LocalPort=客户端端口, RemotePort=17988`），并加**会话门**——
+对端进程的 `ProcessIdToSessionId` 必须与 Host 相同。这样即便有人让本机代理
+（本产品自己的 17890、Core 以 SYSTEM 跑在 session 0）替他转发到 127.0.0.1，也过不去：
+
+```
+经 http://127.0.0.1:17890 转发：403  pid=26552 sid=- session=-1 (无法确定调用者身份)
+```
+
+**新问题 P1-5（自己踩出来的）：套接字和共享数据放同一个目录，重建 ACL 会误伤。**
+
+`newIPCServer` 用 `filepath.Dir(sockPath)` 当"要收紧的目录"，套接字原先就在
+`C:\ProgramData\SiphonGe\control.sock`，于是整份重建根目录 DACL 时把 `candidates` / `logs`
+的继承链一起切断，Host 暂存直接 `400 候选目录不可用（...）：[WinError 5] 拒绝访问`，
+`test-config-ui.ps1` 掉到 5/11。
+
+修法：套接字迁到专用目录 `C:\ProgramData\SiphonGe\ipc\control.sock`，只对这个目录做精确 DACL；
+共享根目录恢复为 `SYSTEM/Admins F + Users R`，`candidates` 显式 `Users M`（GUI 要写候选）、
+`logs` `Users R`。安装脚本、Go 默认值、Host 客户端（含旧路径回退）三处同步。
+
+**实机证据（aclx2，17:09–17:45）**
+
+```
+icacls C:\ProgramData\SiphonGe\ipc                 →  Access is denied（非管理员读不到 DACL，但可遍历）
+icacls C:\ProgramData\SiphonGe\ipc\control.sock    →  SYSTEM:(F) + Administrators:(F) + fan:(R,W)
+Get-Acl ipc 目录，控制台用户                        →  Traverse, ReadAttributes, Synchronize
+Get-Acl control.sock，控制台用户                    →  Write, Read, Synchronize（无 Delete）
+test-config-ui.ps1                                 →  12/12 PASS（config-tx-20261212-172958.json）
+test-crossaccount.ps1                              →  10/10 PASS（crossaccount-20261212-174427.json）
+test-session-acl.ps1                               →  10/10 PASS（session-acl-20261212-174510.json）
+Go 单测（TestExactDACLWhitelist / TestNormalizeTxSHA）→ PASS
+```
+
+`test-crossaccount.ps1` 是入库脚本，自己建/删临时标准账户（随机口令只在内存，不写日志/JSON/仓库），
+断言 X1–X10：标准用户身份、IPC 被拒、能开首页拿令牌、带真令牌变更 403、伪造令牌 403、
+经本机代理转发 403、原用户同刻正常、账户删除、无 profile/注册表残留、套接字 DACL 无临时 SID。
+
+**仍未验证（不写成 PASS）**
+
+- 真实注销 A → 登录 B / 快速切换 A↔B 的会话事件演练：会中断当前交互会话，必须人工配合。
+  `build/test-session-acl.ps1` 已备好，切换后以管理员运行即可核对 S2–S10（当前同会话基线 10/10）。
+  `refreshIPCAcl()` 的有界重试（5×300ms，连续两次一致才落盘）本身只有代码与基线证据。
+- IPv6 回环（`::1`）的调用者识别路径仍无真实连接可测（Host 只监听 127.0.0.1）。
+
+**已知边界（写清楚，不假装解决）**
+
+- 同一用户下被入侵的进程仍能模拟合法调用者——这是普通用户权限模型的固有边界。
+- 实例令牌不是安全身份：它只挡"浏览器里随便一个网页"，真正的身份判定靠套接字 DACL + 对端令牌 SID + 会话号。
+- PID 复用竞态：查表到取令牌之间理论上可能被复用；当前用"连接四元组 + 会话号 + SID"三层收窄，残余风险记为 R-07。
+

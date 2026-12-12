@@ -21,7 +21,7 @@ from pathlib import Path
 CREATE_NO_WINDOW = 0x08000000
 SERVICE_NAME = "SiphonGe"
 DATA_DIR = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "SiphonGe"
-SOCK = DATA_DIR / "control.sock"
+SOCK = DATA_DIR / "ipc" / "control.sock"
 
 
 def _app_root() -> Path:
@@ -41,6 +41,14 @@ def svc_exe() -> Path:
         if p.exists():
             return p
     return _app_root() / "bin" / "siphonge-svc.exe"
+
+
+def sock_path() -> Path:
+    """新版本套接字在 ipc/ 子目录；旧服务仍用根目录，两处都认以免升级期断连。"""
+    if SOCK.exists():
+        return SOCK
+    legacy = DATA_DIR / "control.sock"
+    return legacy if legacy.exists() else SOCK
 
 
 def installed() -> bool:

@@ -67,7 +67,7 @@ func main() {
 	flag.StringVar(&opt.statePath, "state", "", "代理快照文件（默认 <state-dir>\\sysproxy.snapshot）")
 	flag.BoolVar(&opt.tun, "tun", false, "内核启动时直接接管 TUN（默认关；GUI 可用 PATCH /configs 随时开）")
 	flag.StringVar(&opt.tunState, "tun-state", "", "TUN 开关状态文件（默认同目录 siphonge-tun.state）")
-	flag.StringVar(&opt.ipcPath, "ipc", "", "GUI↔服务 的本地套接字（默认 %ProgramData%\\SiphonGe\\control.sock，传 none 关闭）")
+	flag.StringVar(&opt.ipcPath, "ipc", "", "GUI↔服务 的本地套接字（默认 %ProgramData%\\SiphonGe\\ipc\\control.sock，传 none 关闭）")
 	flag.StringVar(&opt.ctl, "ctl", "", "客户端模式：status/proxy-on/proxy-off/restart/tun-on/tun-off/tun-smoke/tun-smoke-dry/tun-report/config-last/config-backups/config-rollback/stop/configs")
 	applyCfg := flag.String("apply-config", "", "客户端模式：对指定 YAML 发起配置事务（校验→备份→应用→验证→失败回滚）")
 	applyCfgSHA := flag.String("apply-config-sha", "", "客户端模式：调用方期望的候选内容 sha256（与诊断时一致，不一致则拒绝）")
@@ -89,7 +89,7 @@ func main() {
 		opt.tunState = store.tunStatePath()
 	}
 	if opt.ipcPath == "" {
-		opt.ipcPath = filepath.Join(os.Getenv("ProgramData"), "SiphonGe", "control.sock")
+		opt.ipcPath = filepath.Join(os.Getenv("ProgramData"), "SiphonGe", "ipc", "control.sock")
 	}
 	if strings.EqualFold(opt.ipcPath, "none") {
 		opt.ipcPath = ""

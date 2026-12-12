@@ -37,6 +37,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -83,11 +84,16 @@ TUN_STATE = BIN / "tun.state"
 # ---------------- 调用者身份：TCP 连接 → 进程 PID → 令牌 SID ----------------
 # 实例令牌只能证明"请求来自拿到 HTML 的那个 WebView"，证明不了"是谁在调"。
 # 本机其它用户（或提权后的其它会话）同样能读 HTML、拿到令牌，所以变更类接口
-# 再加一层：按真实 TCP 连接找到对端 PID，取该进程令牌的 SID，只允许
-#   当前交互用户 / SYSTEM / Administrators。
-# 这套判定不依赖请求头，任何伪造头都绕不过去。
+# 再加一层：按真实 TCP 连接找到**客户端** PID，取该进程令牌的 SID 与会话号，
+# 只接受"当前交互用户 / Administrators"且"与 Host 同一终端会话"的进程。
+#   - 必须是客户端那一行（LocalPort=客户端端口, RemotePort=服务端口）；
+#     服务端那行属主是 Host 自己，按它查等于放行所有人（已踩过）。
+#   - 会话号必须一致：Service/Core 在 session 0，本地代理（如本产品自己的
+#     17890 混合端口）也能替别的用户转发到 127.0.0.1，只有同一交互会话内的
+#     进程才算"正在用这个窗口的人"。
+# 这套判定不依赖请求头，伪造头绕不过去。
 
-ALLOWED_SIDS_FALLBACK = ("S-1-5-18", "S-1-5-32-544")
+ALLOWED_SIDS_FALLBACK = ("S-1-5-32-544",)
 _TCP_TABLE_OWNER_PID_ALL = 5
 _ERROR_INSUFFICIENT_BUFFER = 122
 
@@ -116,18 +122,20 @@ class _MIB_TCP6ROW_OWNER_PID(ctypes.Structure):
     ]
 
 
-def _tcp_owner_pid(local_port: int, remote_port: int) -> int:
-    """在系统 TCP 表里按 (本地端口, 对端端口) 找连接属主 PID。
+def _tcp_owner_pid(client_port: int, server_port: int) -> int:
+    """按"客户端本地端口 + 服务端端口"找这条连接的属主 PID。
 
-    先查 IPv4 表（AF_INET=2），再查 IPv6 表（AF_INET6=23）——
-    内置浏览器用 localhost 时可能落到 ::1，只查 IPv4 会一直拿不到身份。
+    注意方向：TCP 表里同一条连接有两行（服务端一行、客户端一行）。服务端那行是
+    (LocalPort=17988, RemotePort=客户端端口)，属主是 Host 自己——按这个方向查永远
+    查到 python.exe，等于把任何调用者都当成自己。必须查客户端那行
+    (LocalPort=客户端端口, RemotePort=17988)。
     """
     if os.name != "nt":
         return 0
     try:
         iphlpapi = ctypes.WinDLL("iphlpapi.dll")
         for family in (2, 23):
-            pid = _tcp_owner_pid_family(iphlpapi, family, local_port, remote_port)
+            pid = _tcp_owner_pid_family(iphlpapi, family, client_port, server_port)
             if pid:
                 return pid
         return 0
@@ -135,7 +143,7 @@ def _tcp_owner_pid(local_port: int, remote_port: int) -> int:
         return 0
 
 
-def _tcp_owner_pid_family(iphlpapi, family: int, local_port: int, remote_port: int) -> int:
+def _tcp_owner_pid_family(iphlpapi, family: int, client_port: int, server_port: int) -> int:
     size = ctypes.c_ulong(0)
     iphlpapi.GetExtendedTcpTable(None, ctypes.byref(size), False, family,
                                  _TCP_TABLE_OWNER_PID_ALL, 0)
@@ -151,14 +159,27 @@ def _tcp_owner_pid_family(iphlpapi, family: int, local_port: int, remote_port: i
     if family == 2:
         rows = (_MIB_TCPROW_OWNER_PID * count).from_address(base)
         for r in rows:
-            if _port_host(r.dwLocalPort) == local_port and _port_host(r.dwRemotePort) == remote_port:
+            if _port_host(r.dwLocalPort) == client_port and _port_host(r.dwRemotePort) == server_port:
                 return int(r.dwOwningPid)
         return 0
     rows6 = (_MIB_TCP6ROW_OWNER_PID * count).from_address(base)
     for r in rows6:
-        if _port_host(r.dwLocalPort) == local_port and _port_host(r.dwRemotePort) == remote_port:
+        if _port_host(r.dwLocalPort) == client_port and _port_host(r.dwRemotePort) == server_port:
             return int(r.dwOwningPid)
     return 0
+
+
+def _session_of_pid(pid: int) -> int:
+    """进程所在终端会话；拿不到返回 -1。"""
+    if os.name != "nt" or pid <= 0:
+        return -1
+    try:
+        sid = ctypes.c_ulong(0)
+        if ctypes.WinDLL("kernel32").ProcessIdToSessionId(ctypes.c_ulong(pid), ctypes.byref(sid)):
+            return int(sid.value)
+    except Exception:
+        pass
+    return -1
 
 
 def _port_host(n: int) -> int:
@@ -212,11 +233,26 @@ def _own_sid() -> str:
 _SID_OVERRIDE = (os.environ.get("SIPHONGE_HOST_ALLOW_SID") or "").strip()
 
 
-def caller_sid_allowed(local_port: int, remote_port: int) -> tuple[bool, str]:
-    pid = _tcp_owner_pid(local_port, remote_port)
+def _peer_debug(msg: str) -> None:
+    """诊断开关（SIPHONGE_HOST_DEBUG=1）：把对端判定写进 %TEMP%\\host-peer.log。"""
+    if not (os.environ.get("SIPHONGE_HOST_DEBUG") or "").strip():
+        return
+    try:
+        d = Path(os.environ.get("TEMP") or tempfile.gettempdir())
+        with open(d / "host-peer.log", "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
+    except Exception:
+        pass
+
+
+def caller_sid_allowed(client_port: int, server_port: int) -> tuple[bool, str]:
+    pid = _tcp_owner_pid(client_port, server_port)
     sid = _sid_of_pid(pid) if pid else ""
-    detail = f"pid={pid or '-'} sid={sid or '-'}"
+    sess = _session_of_pid(pid) if pid else -1
+    mine = _session_of_pid(os.getpid())
+    detail = f"pid={pid or '-'} sid={sid or '-'} session={sess}"
     if not sid:
+        _peer_debug(f"ports={client_port}/{server_port} {detail} deny=no-sid")
         return False, detail + " (无法确定调用者身份)"
     allowed = set(ALLOWED_SIDS_FALLBACK)
     if _SID_OVERRIDE:
@@ -225,8 +261,15 @@ def caller_sid_allowed(local_port: int, remote_port: int) -> tuple[bool, str]:
         me = _own_sid()
         if me:
             allowed.add(me)
-    if sid in allowed:
+    ok = sid in allowed
+    # 会话必须一致：Service/Core 跑在 session 0，本地代理也能替人转发到 127.0.0.1，
+    # 只有同一交互会话里的进程才算"这台机器上正在用这个窗口的人"。
+    same_session = (sess < 0 or mine < 0 or sess == mine)
+    _peer_debug(f"ports={client_port}/{server_port} {detail} allow={ok} session_ok={same_session} allowset={sorted(allowed)}")
+    if ok and same_session:
         return True, detail
+    if ok and not same_session:
+        return False, detail + f" (会话 {sess} ≠ 当前会话 {mine})"
     return False, detail + " (不在允许列表)"
 
 
@@ -1131,8 +1174,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(403, {"message": "缺少实例令牌（只允许当前控制台窗口操作）"})
             # 再按真实 TCP 连接校验调用者令牌 SID：令牌可被本机其他用户读到，SID 不会说谎。
             if method != "GET":
-                ok, detail = caller_sid_allowed(self.server.server_address[1],
-                                                self.client_address[1])
+                ok, detail = caller_sid_allowed(self.client_address[1],
+                                                self.server.server_address[1])
                 if not ok:
                     return self._json(403, {"message": "调用者身份不被允许", "detail": detail})
             return self._host(method, path)

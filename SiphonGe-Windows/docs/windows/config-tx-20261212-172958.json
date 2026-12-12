@@ -1,0 +1,706 @@
+{
+  "generated_at": "2026-12-12T17:30:17.4673939+08:00",
+  "host": "虚空终端",
+  "port": 17998,
+  "cases": [
+    {
+      "case": "CFG1 Service 状态快照",
+      "pass": true,
+      "detail": "up=True candidates=C:\\ProgramData\\SiphonGe\\candidates blocked=False backups=20",
+      "data": {
+        "paths": {
+          "candidates": "C:\\ProgramData\\SiphonGe\\candidates",
+          "config": "D:\\desktop\\代理组件\\SiphonGe\\SiphonGe-Windows\\dist\\SiphonGe\\bin\\config.yaml",
+          "last_good": "C:\\ProgramData\\SiphonGe\\config\\last-good.yaml",
+          "backups": "C:\\ProgramData\\SiphonGe\\config\\backups"
+        },
+        "recovery": {
+          "blocked": false,
+          "reason": ""
+        }
+      }
+    },
+    {
+      "case": "CFG0 事务前基线",
+      "pass": true,
+      "detail": "active_sha=814f13338ca5 last_good_exists=True backups=49",
+      "data": {
+        "active_sha": "814f13338ca50763d7d5cfef286da790dc7d00aa7363e3e3d3473568cadc8b8b",
+        "last_good_sha": "814f13338ca50763d7d5cfef286da790dc7d00aa7363e3e3d3473568cadc8b8b"
+      }
+    },
+    {
+      "case": "CFG2 合法候选暂存并诊断",
+      "pass": true,
+      "detail": "code=200 name=dfcf0972ada6442182315128604aa6cb-dead-node.yaml bytes=322 diag=ok",
+      "data": {
+        "candidate": {
+          "name": "dfcf0972ada6442182315128604aa6cb-dead-node.yaml",
+          "path": "C:\\ProgramData\\SiphonGe\\candidates\\dfcf0972ada6442182315128604aa6cb-dead-node.yaml",
+          "bytes": 322,
+          "sha256": "2cee4aa809d844624dd64364d2debc200321e54706b5250922650de06667047f",
+          "diagnostics": {
+            "checked_at": "2026-12-12T17:29:59+08:00",
+            "source": "C:\\ProgramData\\SiphonGe\\candidates\\dfcf0972ada6442182315128604aa6cb-dead-node.yaml",
+            "level": "ok",
+            "tun_on": false,
+            "hijack_any_53": false,
+            "findings": [
+              {
+                "severity": "INFO",
+                "code": "dns_disabled",
+                "message": "dns.enable=false：依赖系统 DNS，TUN 开启时解析行为不可控",
+                "affected_field": "dns.enable",
+                "affected_value": "false",
+                "suggested_action": "需要 TUN + 域名分流时启用 dns 并配置引导 DNS"
+              }
+            ]
+          },
+          "diagnostics_error": ""
+        }
+      }
+    },
+    {
+      "case": "CFG3 非法 YAML 被拒绝且活动配置不变",
+      "pass": true,
+      "detail": "stage=200 apply_code=422 result=rejected sha_equal=True lg_equal=True",
+      "data": {
+        "apply": {
+          "result": "rejected",
+          "error": "候选配置存在 ERROR，禁止提交",
+          "diagnostics": {
+            "checked_at": "2026-12-12T17:29:59+08:00",
+            "source": "C:\\ProgramData\\SiphonGe\\candidates\\2fa9a09454aa4cc29680f85d80645943-bad.yaml",
+            "level": "error",
+            "tun_on": false,
+            "hijack_any_53": false,
+            "findings": [
+              {
+                "severity": "ERROR",
+                "code": "config_unparsable",
+                "message": "配置无法解析，无法评估 DNS 依赖: yaml: line 1: did not find expected ',' or ']'",
+                "suggested_action": "修正 YAML 语法后重试"
+              }
+            ]
+          }
+        },
+        "active_sha": "814f13338ca50763d7d5cfef286da790dc7d00aa7363e3e3d3473568cadc8b8b",
+        "last_good_sha": "814f13338ca50763d7d5cfef286da790dc7d00aa7363e3e3d3473568cadc8b8b"
+      }
+    },
+    {
+      "case": "CFG4 出口不可用 → 失败并回滚，活动配置复原",
+      "pass": true,
+      "detail": "result=rolled_back steps=11 sha_equal=True",
+      "data": {
+        "apply": {
+          "id": "cfg-20261212-172959-ea9024d7e16e",
+          "phase": "ROLLED_BACK",
+          "dry_run": false,
+          "started_at": "2026-12-12T17:29:59+08:00",
+          "source": "C:\\ProgramData\\SiphonGe\\candidates\\dfcf0972ada6442182315128604aa6cb-dead-node.yaml",
+          "active_path": "D:\\desktop\\代理组件\\SiphonGe\\SiphonGe-Windows\\dist\\SiphonGe\\bin\\config.yaml",
+          "backup": "C:\\ProgramData\\SiphonGe\\config\\backups\\config-20261212-172959-ea9024d7e16e.yaml",
+          "sha256": "2cee4aa809d844624dd64364d2debc200321e54706b5250922650de06667047f",
+          "source_sha256": "2cee4aa809d844624dd64364d2debc200321e54706b5250922650de06667047f",
+          "snapshot": "C:\\ProgramData\\SiphonGe\\tx-snapshots\\tx-2cee4aa809d84462-20261212-173000.171.yaml",
+          "proxies": 1,
+          "groups": 1,
+          "rules": 1,
+          "selection": {
+            "♻️自动选择": "🇺🇸美国洛杉矶08 | 三网推荐",
+            "🇯🇵日本节点": "🇯🇵AWS日本01 | 电信移动联通推荐",
+            "🇸🇬狮城节点": "🇸🇬新加坡01-0.1倍 | 电信联通推荐",
+            "🇺🇸美国节点": "🇺🇸美国洛杉矶08 | 三网推荐",
+            "🎬媒体解锁": "🚀节点选择",
+            "🐟漏网之鱼": "🚀节点选择",
+            "🚀节点选择": "♻️自动选择",
+            "🛑广告拦截": "REJECT",
+            "🤖AI网站": "🚀节点选择"
+          },
+          "selection_restore": {
+            "total": 9,
+            "restored": 0,
+            "unchanged": 9
+          },
+          "diagnostics": {
+            "checked_at": "2026-12-12T17:30:00+08:00",
+            "source": "C:\\ProgramData\\SiphonGe\\candidates\\dfcf0972ada6442182315128604aa6cb-dead-node.yaml",
+            "level": "ok",
+            "tun_on": false,
+            "hijack_any_53": false,
+            "findings": [
+              {
+                "severity": "INFO",
+                "code": "dns_disabled",
+                "message": "dns.enable=false：依赖系统 DNS，TUN 开启时解析行为不可控",
+                "affected_field": "dns.enable",
+                "affected_value": "false",
+                "suggested_action": "需要 TUN + 域名分流时启用 dns 并配置引导 DNS"
+              }
+            ]
+          },
+          "steps": [
+            {
+              "name": "准备:配置目录与权限",
+              "ok": true,
+              "detail": "C:\\ProgramData\\SiphonGe\\config",
+              "ms": 0
+            },
+            {
+              "name": "准备:读取新配置",
+              "ok": true,
+              "detail": "322 字节 sha256=2cee4aa809d8 snapshot=tx-2cee4aa809d84462-20261212-173000.171.yaml",
+              "ms": 1
+            },
+            {
+              "name": "准备:备份现网配置",
+              "ok": true,
+              "detail": "config-20261212-172959-ea9024d7e16e.yaml",
+              "ms": 2
+            },
+            {
+              "name": "准备:记录节点选择",
+              "ok": true,
+              "detail": "9 个策略组",
+              "ms": 1
+            },
+            {
+              "name": "校验:配置语义",
+              "ok": true,
+              "detail": "proxies=1 groups=1 rules=1",
+              "ms": 3
+            },
+            {
+              "name": "校验:DNS 引导依赖",
+              "ok": true,
+              "detail": "INFO dns_disabled：dns.enable=false：依赖系统 DNS，TUN 开启时解析行为不可控",
+              "ms": 0
+            },
+            {
+              "name": "应用:内核热重载",
+              "ok": false,
+              "detail": "内核拒绝重载（400）: {\"message\":\"重载失败，已保留原配置: 新配置只有 1 条规则，旧配置有 9263 条，疑似被截断（确认要换请加 force=true）\"}",
+              "ms": 7
+            },
+            {
+              "name": "回滚:写回旧配置",
+              "ok": true,
+              "ms": 2
+            },
+            {
+              "name": "回滚:重载旧配置",
+              "ok": true,
+              "ms": 36
+            },
+            {
+              "name": "回滚:还原节点选择",
+              "ok": true,
+              "detail": "恢复 0 组，未变 9 组",
+              "ms": 0
+            },
+            {
+              "name": "回滚:复核代理可用",
+              "ok": true,
+              "detail": "mixed_port=17890",
+              "ms": 2303
+            }
+          ],
+          "result": "rolled_back",
+          "error": "内核拒绝新配置: 内核拒绝重载（400）: {\"message\":\"重载失败，已保留原配置: 新配置只有 1 条规则，旧配置有 9263 条，疑似被截断（确认要换请加 force=true）\"}",
+          "verify_seconds": 10
+        },
+        "active_sha": "814f13338ca50763d7d5cfef286da790dc7d00aa7363e3e3d3473568cadc8b8b"
+      }
+    },
+    {
+      "case": "CFG5 合法配置提交成功（committed + 备份 + last-good）",
+      "pass": true,
+      "detail": "result=committed sha_match=True backups 49→51 last_good=True",
+      "data": {
+        "apply": {
+          "id": "cfg-20261212-173003-9c29703685d8",
+          "phase": "COMMITTED",
+          "dry_run": false,
+          "started_at": "2026-12-12T17:30:03+08:00",
+          "source": "C:\\ProgramData\\SiphonGe\\candidates\\c09f049b1a1649efae18388b48f01c18-current-copy.yaml",
+          "active_path": "D:\\desktop\\代理组件\\SiphonGe\\SiphonGe-Windows\\dist\\SiphonGe\\bin\\config.yaml",
+          "backup": "C:\\ProgramData\\SiphonGe\\config\\backups\\config-20261212-173003-9c29703685d8.yaml",
+          "sha256": "814f13338ca50763d7d5cfef286da790dc7d00aa7363e3e3d3473568cadc8b8b",
+          "source_sha256": "814f13338ca50763d7d5cfef286da790dc7d00aa7363e3e3d3473568cadc8b8b",
+          "proxies": 64,
+          "groups": 9,
+          "rules": 9263,
+          "selection": {
+            "♻️自动选择": "🇺🇸美国洛杉矶08 | 三网推荐",
+            "🇯🇵日本节点": "🇯🇵AWS日本01 | 电信移动联通推荐",
+            "🇸🇬狮城节点": "🇸🇬新加坡01-0.1倍 | 电信联通推荐",
+            "🇺🇸美国节点": "🇺🇸美国洛杉矶08 | 三网推荐",
+            "🎬媒体解锁": "🚀节点选择",
+            "🐟漏网之鱼": "🚀节点选择",
+            "🚀节点选择": "♻️自动选择",
+            "🛑广告拦截": "REJECT",
+            "🤖AI网站": "🚀节点选择"
+          },
+          "diagnostics": {
+            "checked_at": "2026-12-12T17:30:03+08:00",
+            "source": "C:\\ProgramData\\SiphonGe\\candidates\\c09f049b1a1649efae18388b48f01c18-current-copy.yaml",
+            "level": "ok",
+            "tun_on": false,
+            "hijack_any_53": true,
+            "findings": null
+          },
+          "steps": [
+            {
+              "name": "准备:配置目录与权限",
+              "ok": true,
+              "detail": "C:\\ProgramData\\SiphonGe\\config",
+              "ms": 0
+            },
+            {
+              "name": "准备:读取新配置",
+              "ok": true,
+              "detail": "522348 字节 sha256=814f13338ca5 snapshot=tx-814f13338ca50763-20261212-173003.235.yaml",
+              "ms": 3
+            },
+            {
+              "name": "准备:备份现网配置",
+              "ok": true,
+              "detail": "config-20261212-173003-9c29703685d8.yaml",
+              "ms": 3
+            },
+            {
+              "name": "准备:记录节点选择",
+              "ok": true,
+              "detail": "9 个策略组",
+              "ms": 1
+            },
+            {
+              "name": "校验:配置语义",
+              "ok": true,
+              "detail": "proxies=64 groups=9 rules=9263",
+              "ms": 22
+            },
+            {
+              "name": "校验:DNS 引导依赖",
+              "ok": true,
+              "detail": "无风险项",
+              "ms": 11
+            },
+            {
+              "name": "应用:内核热重载",
+              "ok": true,
+              "detail": "已按新文件加载",
+              "ms": 40
+            },
+            {
+              "name": "验证:内核+节点+真实出网",
+              "ok": true,
+              "detail": "mixed_port=17890",
+              "ms": 0
+            },
+            {
+              "name": "提交:写入并校验 last-good",
+              "ok": true,
+              "detail": "sha256 一致",
+              "ms": 10
+            },
+            {
+              "name": "提交:写入活动配置元数据",
+              "ok": true,
+              "detail": "C:\\ProgramData\\SiphonGe\\config\\active.json",
+              "ms": 3
+            },
+            {
+              "name": "提交:持久化 COMMITTED",
+              "ok": true,
+              "detail": "cfg-20261212-173003-9c29703685d8",
+              "ms": 2
+            },
+            {
+              "name": "提交:清理事务日志",
+              "ok": true,
+              "ms": 0
+            }
+          ],
+          "result": "committed",
+          "verify_seconds": 15
+        },
+        "active_sha": "814f13338ca50763d7d5cfef286da790dc7d00aa7363e3e3d3473568cadc8b8b",
+        "candidate_sha": "814f13338ca50763d7d5cfef286da790dc7d00aa7363e3e3d3473568cadc8b8b",
+        "backups": [
+          "config-20261212-142445.yaml",
+          "config-20261212-142457.yaml",
+          "config-20261212-142503.yaml",
+          "config-20261212-142729.yaml",
+          "config-20261212-142742.yaml",
+          "config-20261212-144130-20261212-144130-e1581e2178e5.yaml",
+          "config-20261212-144452-87d4ec58a760.yaml",
+          "config-20261212-145644-e7ca1838dee3.yaml",
+          "config-20261212-145754-a99511767421.yaml",
+          "config-20261212-162253-5ef44ca748f4.yaml",
+          "config-20261212-162254-768961d708e2.yaml",
+          "config-20261212-162255-46a48ebbd778.yaml",
+          "config-20261212-162257-cead9664ac8a.yaml",
+          "config-20261212-162319-e4ef37f0db78.yaml",
+          "config-20261212-162320-cb1cb27cdf39.yaml",
+          "config-20261212-162321-0f7118e45e09.yaml",
+          "config-20261212-162322-475ca074f647.yaml",
+          "config-20261212-163037-a50494637712.yaml",
+          "config-20261212-163038-ef5f9d943c01.yaml",
+          "config-20261212-163040-533e4d952033.yaml",
+          "config-20261212-163116-80a88e7ed6f3.yaml",
+          "config-20261212-163117-ec52e0e7912a.yaml",
+          "config-20261212-163119-7fc6fecee907.yaml",
+          "config-20261212-164343-2bcd9ca62a7a.yaml",
+          "config-20261212-164344-b8ce40dce9b8.yaml",
+          "config-20261212-164345-f65acaaebe8a.yaml",
+          "config-20261212-164827-89268ce57da7.yaml",
+          "config-20261212-164830-0fec559fa98c.yaml",
+          "config-20261212-164833-7e88800ffad7.yaml",
+          "config-20261212-164945-eee205b87036.yaml",
+          "config-20261212-165042-27571ff216dd.yaml",
+          "config-20261212-165045-9d6a85b727c4.yaml",
+          "config-20261212-165050-591e6c0a75bc.yaml",
+          "config-20261212-165508-9f9a2b0f5e50.yaml",
+          "config-20261212-165509-8a3bc71ad2fe.yaml",
+          "config-20261212-165511-177f254fb38b.yaml",
+          "config-20261212-165733-53c6ea43f4bb.yaml",
+          "config-20261212-165736-043b085ec5d0.yaml",
+          "config-20261212-165740-5a7c61bce077.yaml",
+          "config-20261212-165848-1bb6e9e1ca81.yaml",
+          "config-20261212-165849-70bba6cbd174.yaml",
+          "config-20261212-165851-ab42f82f2116.yaml",
+          "config-20261212-170038-be7a7bc7cb21.yaml",
+          "config-20261212-170043-a8c0f9bc0ea1.yaml",
+          "config-20261212-170047-77e85e8f3017.yaml",
+          "config-20261212-170947-561d26d480f4.yaml",
+          "config-20261212-170951-dc4efff838a1.yaml",
+          "config-20261212-170954-5bb8b0a59681.yaml",
+          "config-20261212-172942-447678fa8390.yaml",
+          "config-20261212-172959-ea9024d7e16e.yaml",
+          "config-20261212-173003-9c29703685d8.yaml"
+        ]
+      }
+    },
+    {
+      "case": "CFG6 并发重复提交被阻止（409 busy）",
+      "pass": true,
+      "detail": "codes=200/409",
+      "data": {
+        "first": {
+          "code": 200,
+          "body": {
+            "id": "cfg-20261212-173006-aacd7d0ace24",
+            "phase": "COMMITTED",
+            "dry_run": false,
+            "started_at": "2026-12-12T17:30:06+08:00",
+            "source": "C:\\ProgramData\\SiphonGe\\candidates\\2aaabd4b2af840af9c01812b74d30584-dup.yaml",
+            "active_path": "D:\\desktop\\代理组件\\SiphonGe\\SiphonGe-Windows\\dist\\SiphonGe\\bin\\config.yaml",
+            "backup": "C:\\ProgramData\\SiphonGe\\config\\backups\\config-20261212-173006-aacd7d0ace24.yaml",
+            "sha256": "814f13338ca50763d7d5cfef286da790dc7d00aa7363e3e3d3473568cadc8b8b",
+            "source_sha256": "814f13338ca50763d7d5cfef286da790dc7d00aa7363e3e3d3473568cadc8b8b",
+            "proxies": 64,
+            "groups": 9,
+            "rules": 9263,
+            "selection": {
+              "♻️自动选择": "🇺🇸美国洛杉矶08 | 三网推荐",
+              "🇯🇵日本节点": "🇯🇵AWS日本01 | 电信移动联通推荐",
+              "🇸🇬狮城节点": "🇸🇬新加坡01-0.1倍 | 电信联通推荐",
+              "🇺🇸美国节点": "🇺🇸美国洛杉矶08 | 三网推荐",
+              "🎬媒体解锁": "🚀节点选择",
+              "🐟漏网之鱼": "🚀节点选择",
+              "🚀节点选择": "♻️自动选择",
+              "🛑广告拦截": "REJECT",
+              "🤖AI网站": "🚀节点选择"
+            },
+            "diagnostics": {
+              "checked_at": "2026-12-12T17:30:06+08:00",
+              "source": "C:\\ProgramData\\SiphonGe\\candidates\\2aaabd4b2af840af9c01812b74d30584-dup.yaml",
+              "level": "ok",
+              "tun_on": false,
+              "hijack_any_53": true,
+              "findings": null
+            },
+            "steps": [
+              {
+                "name": "准备:配置目录与权限",
+                "ok": true,
+                "detail": "C:\\ProgramData\\SiphonGe\\config",
+                "ms": 0
+              },
+              {
+                "name": "准备:读取新配置",
+                "ok": true,
+                "detail": "522348 字节 sha256=814f13338ca5 snapshot=tx-814f13338ca50763-20261212-173006.507.yaml",
+                "ms": 3
+              },
+              {
+                "name": "准备:备份现网配置",
+                "ok": true,
+                "detail": "config-20261212-173006-aacd7d0ace24.yaml",
+                "ms": 3
+              },
+              {
+                "name": "准备:记录节点选择",
+                "ok": true,
+                "detail": "9 个策略组",
+                "ms": 1
+              },
+              {
+                "name": "校验:配置语义",
+                "ok": true,
+                "detail": "proxies=64 groups=9 rules=9263",
+                "ms": 20
+              },
+              {
+                "name": "校验:DNS 引导依赖",
+                "ok": true,
+                "detail": "无风险项",
+                "ms": 12
+              },
+              {
+                "name": "应用:内核热重载",
+                "ok": true,
+                "detail": "已按新文件加载",
+                "ms": 36
+              },
+              {
+                "name": "验证:内核+节点+真实出网",
+                "ok": true,
+                "detail": "mixed_port=17890",
+                "ms": 0
+              },
+              {
+                "name": "提交:写入并校验 last-good",
+                "ok": true,
+                "detail": "sha256 一致",
+                "ms": 14
+              },
+              {
+                "name": "提交:写入活动配置元数据",
+                "ok": true,
+                "detail": "C:\\ProgramData\\SiphonGe\\config\\active.json",
+                "ms": 3
+              },
+              {
+                "name": "提交:持久化 COMMITTED",
+                "ok": true,
+                "detail": "cfg-20261212-173006-aacd7d0ace24",
+                "ms": 2
+              },
+              {
+                "name": "提交:清理事务日志",
+                "ok": true,
+                "ms": 0
+              }
+            ],
+            "result": "committed",
+            "verify_seconds": 10
+          },
+          "PSComputerName": "localhost",
+          "RunspaceId": "b153f9c4-efa5-499f-9ea4-31f543b3c917",
+          "PSShowComputerName": false,
+          "PSSourceJobInstanceId": "611ee76a-7533-4aa0-bc91-4de5c2c201f6"
+        },
+        "second": {
+          "code": 409,
+          "body": {
+            "result": "busy",
+            "error": "已有一个配置事务在执行"
+          },
+          "raw": "\r\n{\r\n  \"result\": \"busy\",\r\n  \"error\": \"\\u5DF2\\u6709\\u4E00\\u4E2A\\u914D\\u7F6E\\u4E8B\\u52A1\\u5728\\u6267\\u884C\"\r\n}"
+        }
+      }
+    },
+    {
+      "case": "CFG7 备份列表与磁盘一致",
+      "pass": true,
+      "detail": "svc=20 disk=52",
+      "data": {
+        "service": [
+          "config-20261212-165050-591e6c0a75bc.yaml",
+          "config-20261212-165508-9f9a2b0f5e50.yaml",
+          "config-20261212-165509-8a3bc71ad2fe.yaml",
+          "config-20261212-165511-177f254fb38b.yaml",
+          "config-20261212-165733-53c6ea43f4bb.yaml",
+          "config-20261212-165736-043b085ec5d0.yaml",
+          "config-20261212-165740-5a7c61bce077.yaml",
+          "config-20261212-165848-1bb6e9e1ca81.yaml",
+          "config-20261212-165849-70bba6cbd174.yaml",
+          "config-20261212-165851-ab42f82f2116.yaml",
+          "config-20261212-170038-be7a7bc7cb21.yaml",
+          "config-20261212-170043-a8c0f9bc0ea1.yaml",
+          "config-20261212-170047-77e85e8f3017.yaml",
+          "config-20261212-170947-561d26d480f4.yaml",
+          "config-20261212-170951-dc4efff838a1.yaml",
+          "config-20261212-170954-5bb8b0a59681.yaml",
+          "config-20261212-172942-447678fa8390.yaml",
+          "config-20261212-172959-ea9024d7e16e.yaml",
+          "config-20261212-173003-9c29703685d8.yaml",
+          "config-20261212-173006-aacd7d0ace24.yaml"
+        ],
+        "disk": [
+          "config-20261212-142445.yaml",
+          "config-20261212-142457.yaml",
+          "config-20261212-142503.yaml",
+          "config-20261212-142729.yaml",
+          "config-20261212-142742.yaml",
+          "config-20261212-144130-20261212-144130-e1581e2178e5.yaml",
+          "config-20261212-144452-87d4ec58a760.yaml",
+          "config-20261212-145644-e7ca1838dee3.yaml",
+          "config-20261212-145754-a99511767421.yaml",
+          "config-20261212-162253-5ef44ca748f4.yaml",
+          "config-20261212-162254-768961d708e2.yaml",
+          "config-20261212-162255-46a48ebbd778.yaml",
+          "config-20261212-162257-cead9664ac8a.yaml",
+          "config-20261212-162319-e4ef37f0db78.yaml",
+          "config-20261212-162320-cb1cb27cdf39.yaml",
+          "config-20261212-162321-0f7118e45e09.yaml",
+          "config-20261212-162322-475ca074f647.yaml",
+          "config-20261212-163037-a50494637712.yaml",
+          "config-20261212-163038-ef5f9d943c01.yaml",
+          "config-20261212-163040-533e4d952033.yaml",
+          "config-20261212-163116-80a88e7ed6f3.yaml",
+          "config-20261212-163117-ec52e0e7912a.yaml",
+          "config-20261212-163119-7fc6fecee907.yaml",
+          "config-20261212-164343-2bcd9ca62a7a.yaml",
+          "config-20261212-164344-b8ce40dce9b8.yaml",
+          "config-20261212-164345-f65acaaebe8a.yaml",
+          "config-20261212-164827-89268ce57da7.yaml",
+          "config-20261212-164830-0fec559fa98c.yaml",
+          "config-20261212-164833-7e88800ffad7.yaml",
+          "config-20261212-164945-eee205b87036.yaml",
+          "config-20261212-165042-27571ff216dd.yaml",
+          "config-20261212-165045-9d6a85b727c4.yaml",
+          "config-20261212-165050-591e6c0a75bc.yaml",
+          "config-20261212-165508-9f9a2b0f5e50.yaml",
+          "config-20261212-165509-8a3bc71ad2fe.yaml",
+          "config-20261212-165511-177f254fb38b.yaml",
+          "config-20261212-165733-53c6ea43f4bb.yaml",
+          "config-20261212-165736-043b085ec5d0.yaml",
+          "config-20261212-165740-5a7c61bce077.yaml",
+          "config-20261212-165848-1bb6e9e1ca81.yaml",
+          "config-20261212-165849-70bba6cbd174.yaml",
+          "config-20261212-165851-ab42f82f2116.yaml",
+          "config-20261212-170038-be7a7bc7cb21.yaml",
+          "config-20261212-170043-a8c0f9bc0ea1.yaml",
+          "config-20261212-170047-77e85e8f3017.yaml",
+          "config-20261212-170947-561d26d480f4.yaml",
+          "config-20261212-170951-dc4efff838a1.yaml",
+          "config-20261212-170954-5bb8b0a59681.yaml",
+          "config-20261212-172942-447678fa8390.yaml",
+          "config-20261212-172959-ea9024d7e16e.yaml",
+          "config-20261212-173003-9c29703685d8.yaml",
+          "config-20261212-173006-aacd7d0ace24.yaml"
+        ]
+      }
+    },
+    {
+      "case": "CFG8 非候选/穿越路径被拒绝",
+      "pass": true,
+      "detail": "codes=400/400",
+      "data": {
+        "absolute": {
+          "code": 400,
+          "body": {
+            "result": "rejected",
+            "error": "候选配置必须在 C:\\ProgramData\\SiphonGe\\candidates 内"
+          },
+          "raw": "\r\n{\r\n  \"result\": \"rejected\",\r\n  \"error\": \"\\u5019\\u9009\\u914D\\u7F6E\\u5FC5\\u987B\\u5728 C:\\\\ProgramData\\\\SiphonGe\\\\candidates \\u5185\"\r\n}"
+        },
+        "traversal": {
+          "code": 400,
+          "body": {
+            "result": "rejected",
+            "error": "候选配置必须在 C:\\ProgramData\\SiphonGe\\candidates 内"
+          },
+          "raw": "\r\n{\r\n  \"result\": \"rejected\",\r\n  \"error\": \"\\u5019\\u9009\\u914D\\u7F6E\\u5FC5\\u987B\\u5728 C:\\\\ProgramData\\\\SiphonGe\\\\candidates \\u5185\"\r\n}"
+        }
+      }
+    },
+    {
+      "case": "CFG9 last-good 回退走完整事务",
+      "pass": true,
+      "detail": "code=200 result=rolled_back_to_last_good sha_match_lg=True",
+      "data": {
+        "rollback": {
+          "id": "cfg-rollback-20261212-173015-3d57db2fe1a1",
+          "phase": "COMMITTED",
+          "dry_run": false,
+          "started_at": "2026-12-12T17:30:15+08:00",
+          "source": "last-good",
+          "active_path": "D:\\desktop\\代理组件\\SiphonGe\\SiphonGe-Windows\\dist\\SiphonGe\\bin\\config.yaml",
+          "proxies": 0,
+          "groups": 0,
+          "rules": 0,
+          "steps": [
+            {
+              "name": "回退:写入 last-good",
+              "ok": true,
+              "detail": "522348 字节",
+              "ms": 3
+            },
+            {
+              "name": "回退:验证",
+              "ok": true,
+              "detail": "mixed_port=17890",
+              "ms": 1051
+            }
+          ],
+          "result": "rolled_back_to_last_good"
+        },
+        "active_sha": "814f13338ca50763d7d5cfef286da790dc7d00aa7363e3e3d3473568cadc8b8b",
+        "last_good_sha": "814f13338ca50763d7d5cfef286da790dc7d00aa7363e3e3d3473568cadc8b8b"
+      }
+    },
+    {
+      "case": "CFG11 暂存后替换候选（真实竞态）被拒绝且活动配置不变",
+      "pass": true,
+      "detail": "shaA=2cee4aa809d8 shaB=cf35c0559291 code=200 result=failed sha_equal=True err=候选内容在诊断后发生变化（诊断 sha=2cee4aa809d84462，当前 sha=cf35c0559291d45d），拒绝执行",
+      "data": {
+        "apply": {
+          "id": "cfg-20261212-173017-e89cc942e80e",
+          "phase": "FAILED",
+          "dry_run": false,
+          "started_at": "2026-12-12T17:30:17+08:00",
+          "source": "C:\\ProgramData\\SiphonGe\\candidates\\0a274f56d43b4fbe9f72c37696e887c5-race.yaml",
+          "active_path": "D:\\desktop\\代理组件\\SiphonGe\\SiphonGe-Windows\\dist\\SiphonGe\\bin\\config.yaml",
+          "proxies": 0,
+          "groups": 0,
+          "rules": 0,
+          "steps": [
+            {
+              "name": "准备:配置目录与权限",
+              "ok": true,
+              "detail": "C:\\ProgramData\\SiphonGe\\config",
+              "ms": 0
+            },
+            {
+              "name": "准备:读取新配置",
+              "ok": false,
+              "detail": "候选内容在诊断后发生变化（诊断 sha=2cee4aa809d84462，当前 sha=cf35c0559291d45d），拒绝执行",
+              "ms": 0
+            }
+          ],
+          "result": "failed",
+          "error": "候选内容在诊断后发生变化（诊断 sha=2cee4aa809d84462，当前 sha=cf35c0559291d45d），拒绝执行",
+          "verify_seconds": 10
+        },
+        "active_sha": "814f13338ca50763d7d5cfef286da790dc7d00aa7363e3e3d3473568cadc8b8b",
+        "sha_a": "2cee4aa809d844624dd64364d2debc200321e54706b5250922650de06667047f",
+        "sha_b": "cf35c0559291d45d2fcc5c04b0d30e5f57b362dd1561d91628c1501d5a34e392"
+      }
+    },
+    {
+      "case": "CFG10 事务后服务仍在线且状态可读",
+      "pass": true,
+      "detail": "status_len=1934",
+      "data": {
+        "status_tail": "rue,\r\n    \"level\": \"ready\",\r\n    \"state\": \"egress_verified\"\r\n  },\r\n  \"egress\": {\r\n    \"result\": \"ok\",\r\n    \"checking\": false,\r\n    \"last_check_at\": \"2026-12-12T17:29:36+08:00\",\r\n    \"last_ok_at\": \"2026-12-12T17:29:36+08:00\",\r\n    \"age_seconds\": 41,\r\n    \"latency_ms\": 1356,\r\n    \"http_status\": 204,\r\n    \"checks\": 20,\r\n    \"fails\": 3,\r\n    \"target\": \"https://www.gstatic.com/generate_204\"\r\n  }\r\n}\r\n\r\n"
+      }
+    }
+  ],
+  "pass": 12,
+  "total": 12
+}

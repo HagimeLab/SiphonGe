@@ -1,27 +1,27 @@
 package main
 
-// IPC 访问控制（A 方案的第一层）：套接字文件 + 目录的 NTFS ACL。
+// IPC 访问控制（A 方案的第一层）：套接字文件 + 目录的精确 DACL 白名单。
 //
-// 为什么必须改：Windows AF_UNIX 的套接字在 NTFS 上就是文件对象，继承
-// C:\ProgramData\SiphonGe 的 ACL 时会把 `BUILTIN\Users:(I)(M)` 带下来 ——
-// 效果是**本机任何登录用户**都能连 /status、/config/transaction、/sysproxy/*。
-// 实例令牌只保护 Host 的 HTTP 层，保护不了这一层。
+// 为什么不用 icacls：icacls 只能"摘继承 + 删掉指定主体"，删不掉别人历史上
+// 显式授予过的其它 SID（例如某个本地用户被单独加过 ACE）。要满足"精确白名单"，
+// 必须整份重建 DACL：SetNamedSecurityInfo 写入受保护（PROTECTED_DACL）的新 DACL，
+// 再用 GetNamedSecurityInfo 枚举每一条 ACE 校验主体与权限。
 //
-// 目标 ACL（与服务独立运行不冲突）：
-//   NT AUTHORITY\SYSTEM        F   —— 服务自己
-//   BUILTIN\Administrators     F   —— 管理员排障（CLI -ctl）
-//   <当前控制台交互用户 SID>    M   —— 桌面 Host（普通用户权限）用它连
-// 显式移除 Users / Everyone，回读 DACL 校验，不符合要求直接失败关闭。
+// 目标权限：
+//   目录：SYSTEM 全权、Administrators 全权、交互用户 只给"穿越/读属性"（不能删套接字）
+//   套接字：SYSTEM 全权、Administrators 全权、交互用户 读写（连接所需）
+//   快照目录/文件：只有 SYSTEM、Administrators（快照是候选原文，含订阅凭证）
 //
-// 会话生命周期：服务启动时解析控制台会话用户；SCM 的 SESSIONCHANGE 事件
-// （登录/注销/连接/断开）到来时重新解析并重授权——旧用户的 ACE 会被摘掉。
+// 会话生命周期：启动时解析控制台会话用户；SCM 的 SESSIONCHANGE 到来时有界重试
+// 重新解析（事件到达时会话状态可能还没稳定），SID 变化就整份重建 DACL，
+// 旧用户的 ACE 不会保留。
 
 import (
 	"fmt"
 	"log"
 	"os"
-	"os/exec"
 	"strings"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -69,68 +69,141 @@ func tokenUserSID(tok windows.Token) string {
 	return tu.User.Sid.String()
 }
 
-// aclReject: 出现任意一个就说明还有非授权主体能访问
-var aclReject = []string{`BUILTIN\Users`, `S-1-5-32-545`, `Everyone`, `S-1-1-0`,
-	`Authenticated Users`, `S-1-5-11`, `INTERACTIVE`, `S-1-5-4`}
-
-func aclRejects(acl string) string {
-	for _, bad := range aclReject {
-		if strings.Contains(acl, bad) {
-			return bad
-		}
-	}
-	return ""
+type aclEntry struct {
+	sid  string
+	mask uint32
 }
 
-// hardenIPC 把 dir 与 sock 的 ACL 收敛为 SYSTEM/Admins(/userSID)，并回读校验。
+const (
+	sidSystem = "S-1-5-18"
+	sidAdmins = "S-1-5-32-544"
+	// FILE_ALL_ACCESS（x/sys/windows 没有导出这个常量）：
+	// STANDARD_RIGHTS_REQUIRED | SYNCHRONIZE | 0x1FF。
+	// 不能用 GENERIC_ALL：ACLFromEntries 会把它映射成具体位，
+	// 回读时再和 GENERIC_ALL 比就会误判"权限超出预期"。
+	fileAllAccess = uint32(0x1F01FF)
+)
+
+// 目录给交互用户的最小权限：能穿越进去打开套接字、能读文件属性。
+// 刻意不给 FILE_ADD_FILE/FILE_DELETE_CHILD：普通用户不能删/换套接字文件。
+const dirUserMask = uint32(windows.FILE_TRAVERSE | windows.FILE_READ_ATTRIBUTES | windows.SYNCHRONIZE)
+
+// 套接字给交互用户的权限：连接并收发（AF_UNIX 走文件对象读写）。
+var sockUserMask = uint32(windows.FILE_GENERIC_READ | windows.FILE_GENERIC_WRITE)
+
+func setExactDACL(path string, entries []aclEntry) error {
+	ea := make([]windows.EXPLICIT_ACCESS, 0, len(entries))
+	for _, e := range entries {
+		sid, err := windows.StringToSid(e.sid)
+		if err != nil {
+			return fmt.Errorf("解析 SID %s 失败: %w", e.sid, err)
+		}
+		ea = append(ea, windows.EXPLICIT_ACCESS{
+			AccessPermissions: windows.ACCESS_MASK(e.mask),
+			AccessMode:        windows.GRANT_ACCESS,
+			Inheritance:       windows.NO_INHERITANCE,
+			Trustee: windows.TRUSTEE{
+				TrusteeForm:  windows.TRUSTEE_IS_SID,
+				TrusteeType:  windows.TRUSTEE_IS_USER,
+				TrusteeValue: windows.TrusteeValueFromSID(sid),
+			},
+		})
+	}
+	acl, err := windows.ACLFromEntries(ea, nil)
+	if err != nil {
+		return fmt.Errorf("构造 DACL 失败: %w", err)
+	}
+	// PROTECTED_DACL：整份替换且不允许继承回来——任何旧显式 ACE 都会被丢弃。
+	return windows.SetNamedSecurityInfo(
+		path, windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+		nil, nil, acl, nil)
+}
+
+func readDACL(path string) ([]aclEntry, error) {
+	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return nil, err
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		return nil, err
+	}
+	if dacl == nil {
+		return nil, fmt.Errorf("DACL 为空（NULL DACL = 所有人可访问）")
+	}
+	n := int(dacl.AceCount)
+	out := make([]aclEntry, 0, n)
+	for i := 0; i < n; i++ {
+		var ace *windows.ACCESS_ALLOWED_ACE
+		if err := windows.GetAce(dacl, uint32(i), &ace); err != nil {
+			return nil, err
+		}
+		if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
+			return nil, fmt.Errorf("DACL 含非允许类型 ACE（AceType=%d），拒绝", ace.Header.AceType)
+		}
+		sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
+		out = append(out, aclEntry{sid: sid.String(), mask: uint32(ace.Mask)})
+	}
+	return out, nil
+}
+
+// verifyExactDACL 枚举全部 ACE，只允许期望主体，且权限不得超出期望值。
+func verifyExactDACL(path string, want []aclEntry) error {
+	got, err := readDACL(path)
+	if err != nil {
+		return fmt.Errorf("回读 DACL 失败(%s): %w", path, err)
+	}
+	allowed := map[string]uint32{}
+	for _, w := range want {
+		allowed[w.sid] = w.mask
+	}
+	for _, g := range got {
+		mask, ok := allowed[g.sid]
+		if !ok {
+			return fmt.Errorf("DACL 含未授权主体 %s(%s)", g.sid, path)
+		}
+		if extra := g.mask &^ mask; extra != 0 {
+			return fmt.Errorf("DACL 主体 %s 权限超出预期（多出 0x%x）(%s)", g.sid, extra, path)
+		}
+	}
+	seen := map[string]bool{}
+	for _, g := range got {
+		seen[g.sid] = true
+	}
+	for _, w := range want {
+		if !seen[w.sid] {
+			return fmt.Errorf("DACL 缺少期望主体 %s(%s)", w.sid, path)
+		}
+	}
+	return nil
+}
+
+// hardenIPC 用精确 DACL 重建 dir 与 sock 的权限；userSID 为空表示只授 SYSTEM/Admins。
 func hardenIPC(dir, sock, userSID string) error {
 	if !runningElevated() {
-		// 前台调试（普通用户）动不了 ACL；服务模式下必然提权，走下面的严格路径。
+		// 前台调试（普通用户）动不了 ACL；服务模式下必然提权，走严格路径。
 		return nil
 	}
-	args := []string{"/inheritance:r",
-		"/remove:g", "*S-1-5-32-545", // Users
-		"/remove:g", "*S-1-1-0", // Everyone
-		"/grant:r", "*S-1-5-18:(OI)(CI)F",
-		"/grant:r", "*S-1-5-32-544:(OI)(CI)F",
-	}
+	full := fileAllAccess
+	dirWant := []aclEntry{{sidSystem, full}, {sidAdmins, full}}
+	sockWant := []aclEntry{{sidSystem, full}, {sidAdmins, full}}
 	if userSID != "" {
-		args = append(args, "/grant:r", "*"+userSID+":(OI)(CI)M")
+		dirWant = append(dirWant, aclEntry{userSID, dirUserMask})
+		sockWant = append(sockWant, aclEntry{userSID, sockUserMask})
 	}
-	if out, err := exec.Command("icacls", append([]string{dir}, args...)...).CombinedOutput(); err != nil {
-		return fmt.Errorf("IPC 目录授权失败: %v %s", err, strings.TrimSpace(string(out)))
+	if err := setExactDACL(dir, dirWant); err != nil {
+		return fmt.Errorf("设置 IPC 目录 DACL 失败: %w", err)
+	}
+	if err := verifyExactDACL(dir, dirWant); err != nil {
+		return err
 	}
 	if sock != "" && fileExists(sock) {
-		sargs := []string{"/inheritance:r",
-			"/remove:g", "*S-1-5-32-545",
-			"/remove:g", "*S-1-1-0",
-			"/grant:r", "*S-1-5-18:F",
-			"/grant:r", "*S-1-5-32-544:F",
+		if err := setExactDACL(sock, sockWant); err != nil {
+			return fmt.Errorf("设置 IPC 套接字 DACL 失败: %w", err)
 		}
-		if userSID != "" {
-			sargs = append(sargs, "/grant:r", "*"+userSID+":M")
-		}
-		if out, err := exec.Command("icacls", append([]string{sock}, sargs...)...).CombinedOutput(); err != nil {
-			return fmt.Errorf("IPC 套接字授权失败: %v %s", err, strings.TrimSpace(string(out)))
-		}
-	}
-	// 回读：退出码 0 不代表 ACL 真的不含 Users（继承/显式 ACE 都可能残留）
-	for _, target := range []string{dir, sock} {
-		if target == "" || !fileExists(target) {
-			continue
-		}
-		out, err := exec.Command("icacls", target).CombinedOutput()
-		if err != nil {
-			return fmt.Errorf("回读 IPC DACL 失败(%s): %v", target, err)
-		}
-		acl := string(out)
-		if bad := aclRejects(acl); bad != "" {
-			return fmt.Errorf("IPC DACL 仍含非授权主体 %s(%s)，拒绝启动 IPC", bad, target)
-		}
-		for _, must := range []string{"SYSTEM", "Administrators"} {
-			if !strings.Contains(acl, must) {
-				return fmt.Errorf("IPC DACL 缺少 %s(%s)，拒绝启动 IPC", must, target)
-			}
+		if err := verifyExactDACL(sock, sockWant); err != nil {
+			return err
 		}
 	}
 	lastIPCSID = userSID
@@ -148,17 +221,56 @@ func fileExists(p string) bool {
 	return err == nil
 }
 
-// refreshIPCAcl 在会话变化时按新的交互用户重授权；同一 SID 不重复执行 icacls。
+// refreshIPCAcl 在会话变化时按新的交互用户重建 DACL。
+//
+// SESSIONCHANGE 到达时会话状态可能还没稳定（注销过程中 WTSQueryUserToken 仍能
+// 拿到旧用户），所以有界重试：最多 5 次、每次 300ms，取"连续两次一致"的 SID。
 func refreshIPCAcl() {
 	if ipcDirPath == "" || !runningElevated() {
 		return
 	}
-	sid := activeConsoleUserSID()
+	sid := ""
+	for i := 0; i < 5; i++ {
+		first := activeConsoleUserSID()
+		time.Sleep(300 * time.Millisecond)
+		second := activeConsoleUserSID()
+		if first == second {
+			sid = first
+			break
+		}
+		sid = second
+	}
 	if sid == lastIPCSID {
 		return
 	}
 	if err := hardenIPC(ipcDirPath, ipcSockPath, sid); err != nil {
-		// 失败关闭：宁可让新会话连不上，也不留下"任意用户可写 IPC"的状态。
+		// 失败关闭：宁可让新会话连不上，也不留"任意用户可写 IPC"的状态。
 		log.Printf("IPC 重授权失败（会话切换）: %v", err)
 	}
 }
+
+// hardenSnapshot 给事务快照文件本身设置精确 DACL（只有 SYSTEM/Administrators）。
+// 只收紧父目录不够：文件可能带着创建时的继承 ACE 活到事务结束。
+func hardenSnapshot(path string) error {
+	if !runningElevated() {
+		return nil
+	}
+	full := fileAllAccess
+	want := []aclEntry{{sidSystem, full}, {sidAdmins, full}}
+	if err := setExactDACL(path, want); err != nil {
+		return fmt.Errorf("设置快照文件 DACL 失败: %w", err)
+	}
+	return verifyExactDACL(path, want)
+}
+
+// 保留 aclRejects 供旧日志/诊断引用，精确校验已改用 verifyExactDACL。
+func aclRejects(acl string) string {
+	for _, bad := range []string{`BUILTIN\Users`, `S-1-5-32-545`, `Everyone`, `S-1-1-0`,
+		`Authenticated Users`, `S-1-5-11`, `INTERACTIVE`, `S-1-5-4`} {
+		if strings.Contains(acl, bad) {
+			return bad
+		}
+	}
+	return ""
+}
+

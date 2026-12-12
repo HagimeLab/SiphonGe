@@ -360,3 +360,48 @@ DACL 回读不符合即失败关闭（IPC 不启动），宁可 GUI 连不上，
 - 同一用户下被入侵的进程仍可冒充 Host（这是普通用户权限模型的固有边界，需要提权才能突破）。
 - 无交互会话（开机未登录）时 IPC 只授 SYSTEM/Admins，桌面 Host 要等用户登录 + 会话变更重授权后才能连。
 - 注销/切换会话的实机演练尚未做（见 9.12.5）。
+
+
+### 8.11 IPC 信任边界（aclx2 收敛后）
+
+**套接字位置**：`%ProgramData%\SiphonGe\ipc\control.sock`。单独一个目录，只对它做精确 DACL；
+不放在共享根目录 `%ProgramData%\SiphonGe` 下，避免"收紧套接字顺带切断 candidates/logs 继承链"。
+
+**第一层（Service 侧，系统级）** DACL 整份重建，不用 icacls 打补丁：
+
+| 对象 | SYSTEM | Administrators | 当前控制台用户 |
+| --- | --- | --- | --- |
+| `ipc\` 目录 | F | F | Traverse + ReadAttributes + Synchronize |
+| `ipc\control.sock` | F | F | Read + Write + Synchronize（无 Delete） |
+
+- 继承关闭（`PROTECTED_DACL_SECURITY_INFORMATION`），历史显式 ACE 一律丢弃。
+- 写入后必须 `readDACL()` 回读逐条比对：主体在白名单内、权限不超预期、没有 Deny ACE；任一不满足就拒绝开放 IPC。
+- 授权主体由 `WTSQueryUserToken(WTSGetActiveConsoleSessionId())` 取控制台用户 SID；会话变化由 `SERVICE_CONTROL_SESSIONCHANGE` 驱动重授权。
+
+**第二层（Host 侧，调用者身份）** `/host/*` 的变更请求：
+
+1. `X-Siphon-UI` + 实例令牌：只挡"浏览器里随便一个网页"，**不是身份**。
+2. `GetExtendedTcpTable` 找**客户端那一行**（`LocalPort=客户端端口, RemotePort=Host 端口`）→ `dwOwningPID`；
+   查服务端那一行的属主永远是 Host 自己，等于放行所有人（这里踩过，已修）。
+3. 取该 PID 的 `TokenUser` SID 和 `ProcessIdToSessionId`：SID 必须是 Host 用户或 Administrators，**且会话号必须与 Host 相同**。
+4. 任一步拿不到身份（打不开进程、查不到连接）都按 403 处理，失败关闭。
+
+会话门的作用：Core 以 SYSTEM 跑在 session 0，本产品自己的 17890 混合端口随时能把"某个用户的请求"转发到
+127.0.0.1。没有会话门，这种转发会让 Host 看到一个 SYSTEM 连接而放行。
+
+**数据面（与授权无关的部分）**
+
+| 路径 | 主体 |
+| --- | --- |
+| `%ProgramData%\SiphonGe`（根） | SYSTEM/Admins F，Users R |
+| `candidates\` | SYSTEM/Admins F，Users M（GUI 要落候选文件） |
+| `logs\` | SYSTEM/Admins F，Users R |
+| `config\`、`state\` | SYSTEM/Admins F，Users R |
+| `tx-snapshots\`、`ipc\` | SYSTEM/Admins F（+ ipc 目录对用户最小遍历权） |
+
+**残余风险**
+
+- R-06：同一交互用户下被入侵的进程可以冒充 Host 调用变更接口（普通用户权限模型的固有边界）。
+- R-07：TCP 表查 PID 到取令牌之间存在 PID 复用窗口；用"四元组 + 会话号 + SID"三重收窄，未彻底消除。
+- R-08：无交互会话（开机未登录）时只授 SYSTEM/Admins，Host 必须等用户登录并收到 session change 后才能连。
+
