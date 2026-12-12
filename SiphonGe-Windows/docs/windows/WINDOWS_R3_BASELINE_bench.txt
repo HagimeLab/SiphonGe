@@ -1,0 +1,15 @@
+goos: windows
+goarch: amd64
+pkg: github.com/HagimeLab/SiphonGe/internal/tun
+cpu: AMD Ryzen 7 7840HS w/ Radeon 780M Graphics     
+BenchmarkTunReadLoop-16      	16770776	       213.7 ns/op	5746.84 MB/s	      48 B/op	       1 allocs/op
+BenchmarkTunReadLoop-16      	15960099	       221.1 ns/op	5553.92 MB/s	      48 B/op	       0 allocs/op
+BenchmarkTunReadLoop-16      	16524350	       227.5 ns/op	5397.16 MB/s	      48 B/op	       0 allocs/op
+BenchmarkUDPFrameParse-16    	780498633	         4.574 ns/op	268478.01 MB/s	       0 B/op	       0 allocs/op
+BenchmarkUDPFrameParse-16    	793819322	         4.708 ns/op	260839.92 MB/s	       0 B/op	       0 allocs/op
+BenchmarkUDPFrameParse-16    	764207410	         4.646 ns/op	264302.08 MB/s	       0 B/op	       0 allocs/op
+BenchmarkNATReplyBuild-16    	12636296	       378.3 ns/op	3245.79 MB/s	    1280 B/op	       1 allocs/op
+BenchmarkNATReplyBuild-16    	 9097881	       486.9 ns/op	2522.32 MB/s	    1280 B/op	       1 allocs/op
+BenchmarkNATReplyBuild-16    	10531322	       380.9 ns/op	3224.27 MB/s	    1280 B/op	       1 allocs/op
+PASS
+ok  	github.com/HagimeLab/SiphonGe/internal/tun	39.600s
