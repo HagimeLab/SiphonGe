@@ -330,3 +330,15 @@ icacls 'C:\ProgramData\SiphonGe\ipc\control.sock'
 Select-String 'C:\ProgramData\SiphonGe\logs\siphonge-core.log' -Pattern '启动耗时'
 & 'SiphonGe-Windows\dist\SiphonGe\bin\siphonge-svc.exe' -ctl status
 ```
+
+---
+
+## 9. R1 阶段补记（2026-12-12）
+
+### P2-8 单个测试对并发负载敏感（新增，未修复）
+
+- **真实位置**：`core/internal/outbound`（`TestWireGuardResetNetworkRebuildsTunnel`）
+- **现象**：`go test ./... -count=1` 全量并发时该用例 10.01s 超时失败；单独 `go test ./internal/outbound -run TestWireGuardResetNetworkRebuildsTunnel -count=1` 连跑 3 次全部 PASS（5.22s / 5.10s / 5.12s，exit=0）。
+- **影响**：CI 偶发红灯，容易被误判为回归；不影响产品运行时行为。
+- **建议**：把用例内部 10s 超时改为对负载不敏感的实现（或按 `testing.Short()` 调整），单独提交，不混入 R2/R3。
+- **状态**：未修复，登记待处理。
