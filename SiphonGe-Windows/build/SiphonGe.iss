@@ -56,9 +56,15 @@ Name: "startup"; Description: "随 Windows 启动（最小化到托盘）"; Grou
 Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Dirs]
-; ProgramData 让普通用户可写：宿主（非提权）要写候选配置、订阅记录、诊断包
-Name: "{commonappdata}\{#MyAppName}"; Permissions: users-modify
-Name: "{commonappdata}\{#MyAppName}\state"; Permissions: users-modify
+; 根目录与 state\、config\ 保持默认 ACL：SYSTEM / Administrators 全权，Users 只读。
+; 这几处一旦对 Users 放开写，任何低权限进程都能篡改 tun.state、sysproxy 快照、
+; last-good.yaml 与 config.yaml —— 等于把"服务以 LocalSystem 跑"的边界白送出去。
+Name: "{commonappdata}\{#MyAppName}"
+Name: "{commonappdata}\{#MyAppName}\state"
+Name: "{commonappdata}\{#MyAppName}\config"
+; 只有非提权宿主确实需要写的位置才放开：候选配置、订阅记录、日志
+Name: "{commonappdata}\{#MyAppName}\candidates"; Permissions: users-modify
+Name: "{commonappdata}\{#MyAppName}\subscriptions"; Permissions: users-modify
 Name: "{commonappdata}\{#MyAppName}\logs"; Permissions: users-modify
 
 [Icons]
@@ -129,9 +135,10 @@ procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
   begin
-    { 目录 ACL 用 Inno 的 Permissions 已经设过；这里只确保 state 子目录存在，
-      宿主首次启动就能写 ipc.txt / tun.lastfail.json }
-    ForceDirectories(ExpandConstant('{commonappdata}\SiphonGe\state'));
+    { 目录 ACL 用 Inno 的 Permissions 已经设过；这里只确保宿主首次启动就能写的子目录存在
+      （state\ 由 svc 以 LocalSystem 自己建，不在这里预建可写） }
+    ForceDirectories(ExpandConstant('{commonappdata}\SiphonGe\candidates'));
+    ForceDirectories(ExpandConstant('{commonappdata}\SiphonGe\subscriptions'));
     ForceDirectories(ExpandConstant('{commonappdata}\SiphonGe\logs'));
   end;
 end;

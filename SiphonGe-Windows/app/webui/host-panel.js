@@ -353,6 +353,52 @@
       });
     }
 
+    // 旧页面是 JS 按视图动态渲染的，初始化时那些容器还不存在，
+    // 所以每次渲染后按语义特征打标记（不重构旧 DOM、不加 id）。
+    function markAdvanced() {
+      // 规则表：表头里有「匹配规则」
+      Array.prototype.forEach.call(document.querySelectorAll('th'), function (th) {
+        if ((th.textContent || '').indexOf('匹配规则') >= 0) {
+          var t = th.closest('table');
+          if (t) t.classList.add('sg-adv-only');
+        }
+      });
+      // 「插入规则」入口卡片
+      Array.prototype.forEach.call(document.querySelectorAll('button, a'), function (b) {
+        if ((b.textContent || '').trim() !== '插入规则') return;
+        var card = b.closest('[class*="rounded"]') || b.parentElement;
+        if (card) card.classList.add('sg-adv-only');
+      });
+      // Fake-IP 网段输入 / 域名映射开关所在行
+      ['setTunFakeRange', 'setTunFakeIpBtn'].forEach(function (id) {
+        var n = document.getElementById(id);
+        if (!n || !n.parentElement) return;
+        var row = n.parentElement.parentElement || n.parentElement;
+        row.classList.add('sg-adv-only');
+      });
+      // RAW YAML 文本框
+      Array.prototype.forEach.call(document.querySelectorAll('textarea'), function (ta) {
+        var box = ta.parentElement;
+        if (box && /yaml/i.test(box.textContent || '')) box.classList.add('sg-adv-only');
+      });
+      applyMode();
+    }
+
+    var markTimer = null;
+    function scheduleMark() {
+      if (markTimer) return;
+      markTimer = setTimeout(function () {
+        markTimer = null;
+        try { markAdvanced(); } catch (e) {}
+      }, 200);
+    }
+    if (typeof MutationObserver !== 'undefined') {
+      try {
+        new MutationObserver(scheduleMark).observe(document.body, { childList: true, subtree: true });
+      } catch (e) {}
+    }
+    markAdvanced();
+
     function diagCheck(fallbackPath) {
       return api('/host/config/diagnostics', 'GET', undefined, 8000).then(function (r) {
         var items = (r && (r.items || r.findings)) || [];

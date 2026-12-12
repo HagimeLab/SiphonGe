@@ -613,11 +613,7 @@ fn host_route(
             }
         }
         ("GET", "/host/subscription") => {
-            let p = ctx
-                .config_path
-                .parent()
-                .map(|d| d.join("subscription.json"))
-                .unwrap_or_default();
+            let p = user_data_dir("subscriptions").join("subscription.json");
             match fs::read_to_string(&p)
                 .ok()
                 .and_then(|t| serde_json::from_str::<Value>(&t).ok())
@@ -847,11 +843,11 @@ fn import_subscription(s: &mut TcpStream, ctx: &HostCtx, body: &[u8]) -> std::io
         Err(_) => return json_resp(s, 502, &json!({"message": "订阅内容不是 UTF-8 文本"})),
     };
 
-    let dir = ctx
-        .config_path
-        .parent()
-        .map(|d| d.join("candidates"))
-        .unwrap_or_else(|| PathBuf::from("candidates"));
+    // 候选配置与订阅记录统一定 %ProgramData%\SiphonGe 下：
+    // 安装到 %ProgramFiles% 后程序目录对普通用户只读，宿主（非提权）不能往里写；
+    // 而 ProgramData 根允许 Users 建子目录，安装器预建并只给 candidates/subscriptions 写权限，
+    // state\ 与 config\ 仍是 SYSTEM/Administrators 全权 —— 低权限进程改不了 tun.state / last-good。
+    let dir = user_data_dir("candidates");
     let (cand, sha, nodes) = match host_ops::write_candidate(&dir, &text) {
         Ok(v) => v,
         Err(e) => return json_resp(s, 422, &json!({"message": e})),
@@ -875,9 +871,11 @@ fn import_subscription(s: &mut TcpStream, ctx: &HostCtx, body: &[u8]) -> std::io
                 "path": cand.display().to_string(),
                 "sha256": sha
             });
-            if let Some(p) = ctx.config_path.parent().map(|d| d.join("subscription.json")) {
-                let _ = fs::write(&p, serde_json::to_vec_pretty(&sub).unwrap_or_default());
-            }
+            let sub_dir = user_data_dir("subscriptions");
+            let _ = fs::write(
+                sub_dir.join("subscription.json"),
+                serde_json::to_vec_pretty(&sub).unwrap_or_default(),
+            );
             ctx.log(&format!("订阅导入成功：{nodes} 个节点，sha256={sha}"));
             json_ok(
                 s,
@@ -993,6 +991,22 @@ fn redact_url(u: &str) -> String {
         Ok(p) => format!("{}://{}/***", p.scheme(), p.host_str().unwrap_or("?")),
         Err(_) => "***".into(),
     }
+}
+
+/// 宿主自己的可写目录（候选配置 / 订阅记录）。
+///
+/// 为什么不是 config 同级：装到 %ProgramFiles% 后程序目录对普通用户只读，
+/// 宿主非提权写不进去。ProgramData 根允许 Users 建子目录，安装器再只把
+/// `candidates`、`subscriptions` 标成 users-modify，`state`、`config` 保持只读，
+/// 这样"能导入订阅"和"低权限进程改不了 tun.state/last-good"两件事同时成立。
+fn user_data_dir(sub: &str) -> PathBuf {
+    let root = std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let p = root.join("SiphonGe").join(sub);
+    let _ = fs::create_dir_all(&p);
+    p
 }
 
 // ---------------- 工具 ----------------
