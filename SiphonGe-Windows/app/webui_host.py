@@ -80,6 +80,123 @@ ERROR_ALREADY_EXISTS = 183
 TUN_STATE = BIN / "tun.state"
 
 
+# ---------------- 调用者身份：TCP 连接 → 进程 PID → 令牌 SID ----------------
+# 实例令牌只能证明"请求来自拿到 HTML 的那个 WebView"，证明不了"是谁在调"。
+# 本机其它用户（或提权后的其它会话）同样能读 HTML、拿到令牌，所以变更类接口
+# 再加一层：按真实 TCP 连接找到对端 PID，取该进程令牌的 SID，只允许
+#   当前交互用户 / SYSTEM / Administrators。
+# 这套判定不依赖请求头，任何伪造头都绕不过去。
+
+ALLOWED_SIDS_FALLBACK = ("S-1-5-18", "S-1-5-32-544")
+_TCP_TABLE_OWNER_PID_ALL = 5
+_ERROR_INSUFFICIENT_BUFFER = 122
+
+
+class _MIB_TCPROW_OWNER_PID(ctypes.Structure):
+    _fields_ = [
+        ("dwState", ctypes.c_ulong),
+        ("dwLocalAddr", ctypes.c_ulong),
+        ("dwLocalPort", ctypes.c_ulong),
+        ("dwRemoteAddr", ctypes.c_ulong),
+        ("dwRemotePort", ctypes.c_ulong),
+        ("dwOwningPid", ctypes.c_ulong),
+    ]
+
+
+def _tcp_owner_pid(local_port: int, remote_port: int) -> int:
+    """在系统 TCP 表里按 (本地端口, 对端端口) 找连接属主 PID。"""
+    if os.name != "nt":
+        return 0
+    try:
+        iphlpapi = ctypes.WinDLL("iphlpapi.dll")
+        size = ctypes.c_ulong(0)
+        iphlpapi.GetExtendedTcpTable(None, ctypes.byref(size), False, 2,
+                                     _TCP_TABLE_OWNER_PID_ALL, 0)
+        if size.value <= 0:
+            return 0
+        buf = ctypes.create_string_buffer(size.value)
+        rc = iphlpapi.GetExtendedTcpTable(buf, ctypes.byref(size), False, 2,
+                                          _TCP_TABLE_OWNER_PID_ALL, 0)
+        if rc != 0:
+            return 0
+        count = ctypes.cast(buf, ctypes.POINTER(ctypes.c_ulong)).contents.value
+        row_size = ctypes.sizeof(_MIB_TCPROW_OWNER_PID)
+        base = ctypes.addressof(buf) + ctypes.sizeof(ctypes.c_ulong)
+        rows = (_MIB_TCPROW_OWNER_PID * count).from_address(base)
+        for r in rows:
+            lp = ((r.dwLocalPort & 0xFF) << 8) | ((r.dwLocalPort >> 8) & 0xFF)
+            rp = ((r.dwRemotePort & 0xFF) << 8) | ((r.dwRemotePort >> 8) & 0xFF)
+            if lp == local_port and rp == remote_port:
+                return int(r.dwOwningPid)
+        return 0
+    except Exception:
+        return 0
+
+
+def _sid_of_pid(pid: int) -> str:
+    """取进程令牌的 TokenUser SID 字符串；失败返回空串（调用方按拒绝处理）。"""
+    if os.name != "nt" or pid <= 0:
+        return ""
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    TOKEN_QUERY = 0x8
+    TokenUser = 1
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle = kernel.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return ""
+    try:
+        tok = ctypes.c_void_p()
+        if not advapi.OpenProcessToken(ctypes.c_void_p(handle), TOKEN_QUERY, ctypes.byref(tok)):
+            return ""
+        try:
+            need = ctypes.c_ulong(0)
+            advapi.GetTokenInformation(tok, TokenUser, None, 0, ctypes.byref(need))
+            if need.value <= 0:
+                return ""
+            buf = ctypes.create_string_buffer(need.value)
+            if not advapi.GetTokenInformation(tok, TokenUser, buf, need.value, ctypes.byref(need)):
+                return ""
+            sid_ptr = ctypes.cast(buf, ctypes.POINTER(ctypes.c_void_p)).contents.value
+            str_ptr = ctypes.c_wchar_p()
+            if not advapi.ConvertSidToStringSidW(ctypes.c_void_p(sid_ptr), ctypes.byref(str_ptr)):
+                return ""
+            try:
+                return str_ptr.value or ""
+            finally:
+                kernel.LocalFree(ctypes.c_void_p(ctypes.cast(str_ptr, ctypes.c_void_p).value))
+        finally:
+            kernel.CloseHandle(ctypes.c_void_p(tok.value))
+    finally:
+        kernel.CloseHandle(ctypes.c_void_p(handle))
+
+
+def _own_sid() -> str:
+    return _sid_of_pid(os.getpid())
+
+
+# 环境变量只用于测试/诊断，正式运行不设置：设置后仅接受列出的 SID。
+_SID_OVERRIDE = (os.environ.get("SIPHONGE_HOST_ALLOW_SID") or "").strip()
+
+
+def caller_sid_allowed(local_port: int, remote_port: int) -> tuple[bool, str]:
+    pid = _tcp_owner_pid(local_port, remote_port)
+    sid = _sid_of_pid(pid) if pid else ""
+    detail = f"pid={pid or '-'} sid={sid or '-'}"
+    if not sid:
+        return False, detail + " (无法确定调用者身份)"
+    allowed = set(ALLOWED_SIDS_FALLBACK)
+    if _SID_OVERRIDE:
+        allowed = {x.strip() for x in _SID_OVERRIDE.split(",") if x.strip()}
+    else:
+        me = _own_sid()
+        if me:
+            allowed.add(me)
+    if sid in allowed:
+        return True, detail
+    return False, detail + " (不在允许列表)"
+
+
 # ---------------- 配置读取（与 app/main.py 同口径，只认两行） ----------------
 
 def read_api(cfg: Path) -> tuple[str, int, str]:
@@ -871,6 +988,14 @@ def config_apply(path: str, verify_seconds: int = 15, dry_run: bool = False, sha
         return 422, {"result": "rejected", "error": "候选配置存在 ERROR，禁止提交",
                      "diagnostics": diag}
 
+    # sha256 必填：它把"诊断时那份内容"和"事务实际执行的内容"绑在一起，不允许空值绕过。
+    sha = (sha256 or "").strip().lower()
+    if not sha:
+        return 400, {"result": "rejected",
+                     "error": "缺少候选 sha256：事务必须绑定诊断时的内容"}
+    if len(sha) != 64 or any(c not in "0123456789abcdef" for c in sha):
+        return 400, {"result": "rejected", "error": "候选 sha256 格式不合法"}
+
     if not _cfg_busy.acquire(blocking=False):
         return 409, {"result": "busy", "error": "已有一个配置事务在执行"}
     try:
@@ -971,6 +1096,12 @@ class Handler(BaseHTTPRequestHandler):
             # GET 是只读状态；任何会改系统/进程的请求都要实例令牌
             if method != "GET" and not self._authorized():
                 return self._json(403, {"message": "缺少实例令牌（只允许当前控制台窗口操作）"})
+            # 再按真实 TCP 连接校验调用者令牌 SID：令牌可被本机其他用户读到，SID 不会说谎。
+            if method != "GET":
+                ok, detail = caller_sid_allowed(self.server.server_address[1],
+                                                self.client_address[1])
+                if not ok:
+                    return self._json(403, {"message": "调用者身份不被允许", "detail": detail})
             return self._host(method, path)
         if method != "GET":
             return self._json(405, {"message": "method not allowed"})

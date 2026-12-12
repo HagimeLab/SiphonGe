@@ -234,13 +234,30 @@ func ensureTxSnapshotDir() error {
 	if !runningElevated() {
 		return nil
 	}
-	out, err := exec.Command("icacls", dir,
+	// 先摘继承，再显式删掉 Users 上可能已存在的显式 ACE，最后只授 SYSTEM/Administrators。
+	if out, err := exec.Command("icacls", dir,
 		"/inheritance:r",
+		"/remove:g", "*S-1-5-32-545", // 显式移除 Users（继承摘除不会清掉显式 ACE）
 		"/grant:r", "*S-1-5-18:(OI)(CI)F", // SYSTEM
 		"/grant:r", "*S-1-5-32-544:(OI)(CI)F", // Administrators
-	).CombinedOutput()
-	if err != nil {
+	).CombinedOutput(); err != nil {
 		return fmt.Errorf("事务快照目录授权失败: %v %s", err, strings.TrimSpace(string(out)))
+	}
+	// 回读 DACL 并校验：只看命令退出码不够，ACL 可能被继承/显式 ACE 弄回 Users。
+	out, err := exec.Command("icacls", dir).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("回读事务快照目录 DACL 失败: %v", err)
+	}
+	acl := string(out)
+	for _, bad := range []string{`BUILTIN\Users`, `S-1-5-32-545`, `Everyone`, `S-1-1-0`, `Authenticated Users`, `S-1-5-11`} {
+		if strings.Contains(acl, bad) {
+			return fmt.Errorf("事务快照目录 DACL 仍包含 %s，拒绝在不可信目录里写快照", bad)
+		}
+	}
+	for _, must := range []string{`SYSTEM`, `Administrators`} {
+		if !strings.Contains(acl, must) {
+			return fmt.Errorf("事务快照目录 DACL 缺少 %s，拒绝继续", must)
+		}
 	}
 	return nil
 }
