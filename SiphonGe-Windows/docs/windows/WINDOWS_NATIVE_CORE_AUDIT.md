@@ -342,3 +342,6 @@ Select-String 'C:\ProgramData\SiphonGe\logs\siphonge-core.log' -Pattern '启动�
 - **影响**：CI 偶发红灯，容易被误判为回归；不影响产品运行时行为。
 - **建议**：把用例内部 10s 超时改为对负载不敏感的实现（或按 `testing.Short()` 调整），单独提交，不混入 R2/R3。
 - **状态**：未修复，登记待处理。
+### 更正：`SetInterfaceDnsSettings` 的"崩溃"结论不作技术依据（R1.1）
+
+本报告 §3.2 与 §6 P2-2 引用的"`SetInterfaceDnsSettings` 在本机实测崩溃"，来源是 `native_windows.go:248-252` 的历史记录。R1.1 复核后确认：当时的复现参数不满足 API 契约（`Flags` 未声明要设置的字段、结构版本未与 SDK 头文件对齐、使用伪造 LUID），**不能据此推断根因，也不能据此排除"无效接口标识"**。R4 必须按 `WINDOWS_PLATFORM_ADAPTER_R1.md` §6.2 的六步重新验证。本报告的 P2-2 仍然成立（DNS 目前确实走 netsh），但"原生 API 不可用"这一判断待 R4 重新给出。
