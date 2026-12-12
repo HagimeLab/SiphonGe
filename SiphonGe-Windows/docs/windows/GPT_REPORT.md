@@ -157,3 +157,67 @@ DNS 自噬检测（`feat(config): detect tun dns bootstrap conflicts`）：
 2. 磁盘满或文件被占用导致的**持续**写失败：路径有单测，未在实机复现。
 3. `recovery_blocked` 只验证了单测与状态暴露，未在真实坏配置上启动验证（避免污染现网配置）。
 4. IPv6 TUN、fake-ip、DNS 接管后的崩溃恢复。
+
+## 9. 轮次 4 执行记录（提交持久化 / ACL / DNS 归因 / 生命周期）
+
+基线 `main @ 8feaf55`，按轮次 4 指令拆三笔提交：
+
+| 提交 | SHA | 内容 |
+| --- | --- | --- |
+| fix(service): finalize transaction persistence and dns checks | `8e2fb56` | COMMITTED 先持久化、ACL 递归、DNS 三字段归因 + 端口自指 |
+| feat(windows): harden service lifecycle and recovery | `6cc03a7` | 启动门禁、readiness/versions、安全卸载 |
+| test(windows): verify service install upgrade uninstall lifecycle | 本提交 | 生命周期脚本 + 证据 + 文档 |
+
+### 9.1 三个审核问题的真实修复
+
+1. **COMMITTED 未真正持久化**：`persistCommit` 现在进门就置 `Phase=COMMITTED/Result=committed`，
+   顺序固定为 last-good → 回读 sha256 → active.json → 落 journal → 清日志。单测
+   `TestPersistCommitJournalIsCommitted` 拦住 removeFile 让日志留下，回读确认落盘的是 COMMITTED，
+   随后 `recoverConfigTransactionAt` 只清理、不回退；`TestRecoverCrashBeforeCommittedJournal`
+   覆盖"COMMITTED 落盘前崩溃"（journal 仍 VERIFYING、last-good 已是新配置 → 幂等重放，不丢配置）。
+2. **backups 未单独收紧 ACL**：`ensureConfigDirs` 对 config 与 backups 分别 `tightenACL`。
+   这里发现并修掉一个更严重的问题：**上一版用 `icacls /T /grant:r "...(OI)(CI)F"` 会把文件写成空 DACL**
+   （`(OI)(CI)` 对文件是"仅继承"，叠加 `/inheritance:r` 后文件没有任何生效 ACE），
+   实机表现为普通用户连备份都读不了。现改为：目录设可继承 ACL，子项 `/reset /T` 重新继承。
+3. **DNS 诊断没用 direct-nameserver**：拆成 `default-nameserver` / `proxy-server-nameserver` /
+   `direct-nameserver` 三处独立判定，Finding 的 `affected_field` 就是真实字段；
+   自指判定改为主机 + 端口同时比较（listen 1053 对 nameserver :53 不再误报）；
+   私网 bootstrap 只有"TUN 开 + 劫持 any:53"才判 ERROR，TUN 开但只劫持内网网段判 WARNING。
+
+### 9.2 实机证据
+
+- Go 单测：`go test ./cmd/siphonge-svc/ -count=1` → **41 PASS**。
+- 真实配置事务（同配置重放）：`result=committed`，步骤里出现"提交:持久化 COMMITTED"。
+- ACL（普通用户实测，13 个文件：8 份备份 + last-good + active.json + 2 个状态文件）：
+  `read_ok=13, write_denied=13`；`icacls config` / `config\backups` 均为 `Users:(OI)(CI)(R)`、
+  `Administrators/SYSTEM:(OI)(CI)(F)`。
+- 运行态：`readiness.level=ready`、`egress_ready=true`、`proxy_ours=true`、`egress=204`；
+  `versions={service:1.2.0, build:458bc5d→重编译后为最终 HEAD, core:v1.19.0-SiphonGe, state_schema:1, ipc:1}`；
+  `sc qc` 为 `DEMAND_START`。
+
+### 9.3 生命周期脚本结果（3/3 PASS）
+
+`build\test-lifecycle.ps1`（管理员），证据 `docs\windows\lifecycle-20261212.json`：
+
+| 用例 | 步骤 | 结果 |
+| --- | --- | --- |
+| T1 GUI 关闭后服务独立运行 | 无宿主进程，直接读 status + 204 | PASS：service/core ready、204 |
+| T3 recovery_blocked 启动 | 删 last-good 与全部备份 + 写 APPLYING 日志 → 启服 | PASS：`blocked=true`、`readiness=blocked`、代理未指向本服务；测试后恢复现场 |
+| T4 卸载 → 重装 | `-uninstall` 核对服务删除/代理还原/状态保留 → 同参数 `-install` | PASS：代理已还原、状态目录保留、重装后 ready + 204 |
+
+### 9.4 StartType 建议（本轮不改）
+
+保持 **demand**。理由与证据：
+
+- 已部署环境就是 demand，SCM 恢复策略（3s/5s/10s）与"GUI 不在也能跑"都已验证；
+- `Automatic` 的收益是"开机即恢复代理"，代价是"无人登录时改系统网络"，且开机阶段网络栈可能未就绪；
+- 本轮无法验证真实重启后的开机行为（会中断当前会话），所以不给 Automatic 结论；
+- 安装器与代码统一为 demand（`installService` 原来硬编码 Automatic，已改为 StartManual）。
+
+### 9.5 本轮未验证（不声称通过）
+
+1. **真实 Windows 重启**（正常/异常）：需要在可重启的机器上跑，当前会话不能重启。
+2. **跨版本升级与升级中断**：仓库没有上一个可安装版本，只验证了"删除服务→重装"和状态目录保留。
+3. **MSI 安装器**：仓库仍无 WiX 工程，卸载流程目前是 `siphonge-svc.exe -uninstall`。
+4. **卸载失败分支**：只验证了正常卸载；TUN 关闭失败/代理还原失败的中止路径由代码回读核对保证，未实机注入。
+5. 旧状态格式不兼容：`stateStore` 对 `Version > stateVersion` 会报错拒绝解读，但没有旧格式样本可测。

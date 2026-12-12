@@ -155,3 +155,46 @@ pwsh -File SiphonGe-Windows\build\test-crash-recovery.ps1
 - 磁盘满/句柄占用导致的持续写失败（单测覆盖路径，未在实机复现）；
 - `recovery_blocked` 的真实坏配置启动（避免污染现网配置，仅有单测）；
 - IPv6 TUN / DNS 接管后的崩溃恢复。
+
+## 10. 轮次 4 用例（已执行）
+
+### 10.1 单测（41 PASS）
+
+新增 8 条，覆盖本轮三个审核问题：
+
+- `TestPersistCommitJournalIsCommitted`：提交成功但清日志失败 → journal 必须是 COMMITTED，重启只清理不回退；
+- `TestRecoverCrashBeforeCommittedJournal`：COMMITTED 落盘前崩溃 → 重放 last-good，配置不丢；
+- `TestDiagnoseSelfReferenceDifferentPort` / `...WildcardLoopback`：同主机不同端口不误报、通配+回环+同端口算自指；
+- `TestDiagnoseBootstrapFieldAttribution`：proxy-server 的问题不能标成 default；
+- `TestDiagnosePrivateBootstrapTunWithoutHijackIsWarning`：企业内网 + 只劫持内网网段 → WARNING；
+- `TestDiagnoseDirectNameserverRisk` / `TestDiagnoseDirectHostnameWithoutBootstrap`：direct 字段真正参与诊断。
+
+### 10.2 ACL 实机用例
+
+```powershell
+icacls C:\ProgramData\SiphonGe\config
+icacls C:\ProgramData\SiphonGe\config\backups
+# 普通用户（非管理员）逐个文件：可读、不可写
+```
+
+判定：13/13 文件 `read_ok` 且 `write_denied`。
+**反例已复现过**：`icacls /T /grant:r (OI)(CI)F` 会把文件写成空 DACL，普通用户连读都失败，
+所以这条用例必须保留，不能只检查目录。
+
+### 10.3 生命周期用例（`build\test-lifecycle.ps1`，3/3 PASS）
+
+证据 `docs\windows\lifecycle-20261212.json`，每个用例记录 before/after 的
+服务状态、core pid/端口、readiness、系统代理、tun.state、事务日志、204。
+
+| 用例 | 判定 |
+| --- | --- |
+| T1 GUI 不在时服务独立工作 | status ready + 204，且无宿主进程 |
+| T3 recovery_blocked 启动 | `blocked=true`、`level=blocked`、代理未被接管；恢复现场后回到 ready |
+| T4 卸载 → 重装 | 服务删除、代理还原、状态目录保留；重装后 ready + 204 |
+
+### 10.4 本轮未覆盖
+
+- 真实重启（正常/异常）与开机自恢复：需要在可重启机器上执行；
+- 跨版本升级/升级中断：无旧版本安装包可对照；
+- MSI 安装器与卸载失败的实机注入（TUN 关闭失败、代理还原失败）；
+- 旧 `state_schema_version` 样本兼容。

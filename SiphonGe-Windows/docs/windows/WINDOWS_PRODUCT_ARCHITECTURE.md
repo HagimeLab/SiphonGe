@@ -197,3 +197,43 @@
 | INFO | TUN 未开时的私网引导；TUN 开但无 dns-hijack；dns.enable=false | 仅提示 |
 
 不自动修改用户 DNS：内网 DNS 在企业环境是正常配置，只给 `suggested_action`。
+
+## 8. 轮次 4：生命周期与就绪语义
+
+### 8.1 三层状态必须分开
+
+`GET /status` 新增 `readiness`，不再让"SCM 显示 RUNNING"冒充"代理可用"：
+
+| 字段 | 含义 | 怎么来的 |
+| --- | --- | --- |
+| `service_up` | 服务进程在 | 自身状态 |
+| `core_ready` | 内核控制面可达且拿到 mixed 端口 | 实时 `GET /configs` |
+| `proxy_ours` | 系统代理确实指向本服务 | 注册表快照比对 |
+| `tun_on` | 内核报告 TUN 已开 | `GET /configs` |
+| `egress_ready` | 出口可用 = core_ready && 未被 blocked && (代理是我们 || TUN 开) | 组合判定 |
+| `level` | ready / degraded / blocked / stopped | 上述组合 |
+
+启动门禁：内核 10 秒内没给出真实端口，**不再用 `-mixed` 兜底设代理**，服务保持 degraded。
+"服务在跑、代理指着死端口、全网上不去"是上一版最难排查的假运行。
+
+### 8.2 版本与兼容
+
+`versions` 暴露 `service_version / build_version / core_version / state_schema_version / ipc_protocol_version`。
+宿主判断规则：`ipc_protocol_version` 不一致要报"不兼容"，不能把请求失败当成服务离线反复重试；
+`state_schema_version` 由服务自己校验（高于支持版本直接拒绝解读，不覆盖）。
+
+### 8.3 卸载 = 先恢复，再删除
+
+`siphonge-svc.exe -uninstall` 的顺序：
+
+1. 停服并轮询到 `STOPPED`（停不下来就中止，绝不删一个还在改网络的服务）；
+2. 还原系统代理（快照优先，无快照只关掉指向我们的那份）；
+3. 回读核对：代理不再指向本服务、`tun.state=false`、没有未完成配置事务；
+4. 全部通过才 `Delete()`；**状态目录一律保留**（配置、last-good、故障证据都在里面）；
+5. 任一项不通过 → 中止删除、报出具体项、保留恢复依据，让用户修完重试。
+
+### 8.4 升级边界
+
+程序目录（`dist\SiphonGe`）与用户数据（`%ProgramData%\SiphonGe`）彻底分离；
+卸载/重装不触碰 `config\`、`state\`、`logs\`；服务启动时先处理旧事务再起内核，
+所以"升级中断"等价于"一次带残留事务的启动"，由既有恢复逻辑兜底。
