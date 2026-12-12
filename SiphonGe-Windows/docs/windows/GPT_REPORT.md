@@ -411,3 +411,61 @@ T1 `gui_process_count=0 / build_version=p11fix / readiness=ready / egress_http=2
 - `test-lifecycle.ps1` 在 15:44 的一次运行于 T4 之后异常退出（exit 1、未写 JSON、无异常文本），
   紧接重跑 3/3 PASS；原因未定位，暂按"偶发、需观察"记录，不作为通过依据。
 - 未覆盖：睡眠/唤醒、断网开机、多用户切换、连续重启、跨版本升级与升级中断、MSI、卸载失败注入。
+---
+
+## 9.9 轮次 5 提交 1：出口状态语义与"代理路径就绪 ≠ 网络可用"
+
+### 9.9.1 问题
+
+旧 `/status` 的 `readiness.egress_ready` 实际等价于"代理路径已就绪"（内核可达、端口在位、TUN 或系统代理已接管），
+它被 UI 当成"网络正常"显示。真实情况是：路径通不代表出口通（节点挂、DNS 污染、订阅凭证过期都表现为路径 ready 但出网失败）。
+
+### 9.9.2 实现
+
+- 新增 `core/cmd/siphonge-svc/egress.go`：`egressMonitor` 持有 `egressReport{result, checking, last_check_at, last_ok_at,
+  age_seconds, latency_ms, http_status, error, checks, fails, target}`。
+- **只读快照与主动探测彻底分离**：`snapshot()` 只读缓存，`/status` 永不外呼；`check()` 才发请求，并用 busy 标志做防重入
+  （已在跑则返回 `already=true / checking=true`，不排队、不并发）。
+- 探测目标 `https://www.gstatic.com/generate_204`，5s 超时，只认 **204**（200 可能是劫持页），固定
+  `http.Transport{Proxy: 127.0.0.1:<mixed>, Dial/TLS/ResponseHeader 各 3s, DisableKeepAlives}`。
+- 后台 ticker 60s 一轮，**仅当代理路径就绪时**探测；失败只写日志与报告，绝不碰代理、TUN、配置——出口探测不允许任何副作用。
+- `verified()` 要求 `result=ok` 且年龄 ≤ 180s（3 个周期），过期即视为"待重新验证"，不把陈旧成功当现状。
+- IPC 新增 `POST /health/egress`（同步检测；已在进行返回 202+checking；失败仍 200 并带完整报告），`-ctl egress-check` 同源。
+- `/status.readiness` 新增 `proxy_path_ready / egress_verified / state`，`egress_ready` 降级为 `proxy_path_ready` 的别名
+  （旧 GUI/脚本零改动仍可读），`level` 保持 ready/degraded/blocked/stopped 四态兼容。
+- `readiness.state` 八态：`stopped / blocked / starting / degraded / proxy_path_ready / verifying / egress_verified / egress_failed`。
+- 宿主与前端：`webui_host.py` 透出 readiness/egress 并提供 `POST /host/egress`；`bridge.js` 增加出口徽标
+  （检测中/未验证/已验证·Nms/未通），`index.html` 仪表盘加"出口"卡片按钮。
+- 故障注入点 `egress-fail`：让探测返回"模拟出口不可达"，用于真机复现失败态而不打死节点。
+
+### 9.9.3 验证
+
+| 项 | 结果 | 证据 |
+| --- | --- | --- |
+| Go 单测（新增 8 条 egress 用例） | 65 PASS / 0 FAIL | `go test ./cmd/siphonge-svc/ -count=1 -v` |
+| 出口语义 E1–E5（实机） | 5/5 PASS | `egress-20261212-160932.json` |
+| 服务策略 T1–T5 | 6/6 PASS | `service-policy-20261212-160816.json` |
+| 残留代理 A/B | 2/2 PASS | `residual-proxy-20261212-160857.json` |
+| 生命周期 T1/T3/T4 | 3/3 PASS | `lifecycle-20261212-160722.json` |
+
+关键值：启动后 `state=proxy_path_ready / egress=unknown / checks=0`；`-ctl egress-check` → `ok / http=204 / 243ms`；
+连续两次 `status` 后 `checks` 仍为 1（证明 `/status` 不探测）；等 70s 后 `checks=2`；注入 `egress-fail` 后
+`result=failed / state=egress_failed`，同时系统代理仍 `1/127.0.0.1:17890`、TUN 仍 false（探测失败不产生副作用）。
+
+### 9.9.4 上一轮"lifecycle 偶发 exit=1"的根因（已定位，非产品问题）
+
+提权包装器 `sg-run-test.ps1` 里写的是 `$Extra = if (...) {...} else { @() }`。`if` 的空数组输出被赋成 `$null`，
+而 `& $Script @Extra` 对 `$null` 做 splat 会变成"传入一个 `$null` 参数"，正好绑到第一个位置参数 `-OutFile`，
+于是脚本以**空 OutFile** 运行：所有用例照常 PASS，收尾 `Set-Content -LiteralPath ''` 抛
+`ParameterBindingValidationException`，`$ErrorActionPreference='Stop'` 直接把脚本打断 → 只有一个 exit=1、没有汇总、没有 JSON。
+改成 `$Extra = @(); if (...) { $Extra = @(...) }` 后，同一脚本连续通过并正常落盘。
+
+教训已写进脚本：`Add-Case` 每完成一个用例就落一次"部分证据"，`finally` 再保底写一次，
+以后即使再出异常也不会只剩一个退出码。之前 15:44 与 16:03 的两次异常退出均由该包装器引起，
+`lifecycle-20261212-1546.json`（乱码）与 `1550` 保留不删。
+
+### 9.9.5 仍未验证 / 风险
+
+- 打包后的 WebView2 原生窗口里"出口"按钮只做了语法检查与 HTTP 层实测，**尚未人工点击**。
+- `p11fix / egress1` 的真实重启回归仍未做（发布前门槛）。
+- 出口探测依赖外网 204：企业网/强制门户环境下会长期处于 `egress_failed`，此时语义正确但需要在 UI 文案上说明"探测目标不可达 ≠ 代理坏"。

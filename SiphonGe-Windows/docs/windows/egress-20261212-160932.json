@@ -1,0 +1,89 @@
+{
+  "generated_at": "2026-12-12T16:09:32.1554128+08:00",
+  "host": "虚空终端",
+  "expect_build": "egress1",
+  "cases": [
+    {
+      "case": "E1 GET /status 只读缓存，不触发探测",
+      "pass": true,
+      "detail": {
+        "checks_before": 0,
+        "checks_after": 0,
+        "state": "proxy_path_ready",
+        "egress": "unknown"
+      }
+    },
+    {
+      "case": "E2 主动检测返回真实 204 并进入 egress_verified",
+      "pass": true,
+      "detail": {
+        "result": "ok",
+        "http": 204,
+        "latency_ms": 856,
+        "state": "egress_verified",
+        "verified": true,
+        "age": 1
+      }
+    },
+    {
+      "case": "E3 后台 70s 内自动探测（checks 自增）",
+      "pass": true,
+      "detail": {
+        "checks_before": 1,
+        "checks_after": 2,
+        "age_seconds": 37,
+        "state": "egress_verified"
+      }
+    },
+    {
+      "case": "E4 出口失败被如实记录，且不关闭代理/TUN",
+      "pass": true,
+      "detail": {
+        "result": "failed",
+        "error": "故障注入 egress-fail：模拟出口不可达",
+        "state": "egress_failed",
+        "proxy_before": {
+          "enable": 1,
+          "server": "127.0.0.1:17890",
+          "tun": false
+        },
+        "proxy_after": {
+          "enable": 1,
+          "server": "127.0.0.1:17890",
+          "tun": false
+        }
+      }
+    },
+    {
+      "case": "E5 清除故障后重新验证成功",
+      "pass": true,
+      "detail": {
+        "result": "ok",
+        "http": 204,
+        "state": "egress_verified"
+      }
+    }
+  ],
+  "pass": true,
+  "build_version": "egress1",
+  "final": {
+    "build_version": "egress1",
+    "state": "egress_verified",
+    "egress": {
+      "result": "ok",
+      "checking": false,
+      "last_check_at": "2026-12-12T16:10:45+08:00",
+      "last_ok_at": "2026-12-12T16:10:45+08:00",
+      "age_seconds": 1,
+      "latency_ms": 728,
+      "http_status": 204,
+      "checks": 4,
+      "fails": 1,
+      "target": "https://www.gstatic.com/generate_204"
+    },
+    "proxy": {
+      "enable": 1,
+      "server": "127.0.0.1:17890"
+    }
+  }
+}

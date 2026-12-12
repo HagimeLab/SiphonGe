@@ -256,3 +256,34 @@ icacls C:\ProgramData\SiphonGe\config\backups
 - 场景 A 增加"快照 `proxy_server` 为空"断言（运行态生效与否仍看 `ProxyEnable`）。
 
 仍未验证：p11fix 的真实重启回归、睡眠/唤醒、断网开机、多用户切换、跨版本升级中断、MSI、卸载失败注入。
+---
+
+### 10.8 出口验证（egress）实机用例
+
+脚本 `build\test-egress.ps1`（需管理员，默认 `-ExpectBuild egress1`、`-TickerWaitSeconds 70`），开头会先清理
+`state\fault.point` 以免上一轮注入残留把 E2/E3 误判成失败。
+
+| 用例 | 断言 | 结果 |
+| --- | --- | --- |
+| E1 | GET `/status` 两次后 `egress.checks` 不变（只读缓存，不触发探测） | PASS |
+| E2 | `-ctl egress-check` 返回 `result=ok / http_status=204`，`readiness.state=egress_verified` | PASS |
+| E3 | 等待 70s 后 `egress.checks` 自增（60s ticker 生效），`age_seconds` 回落到 < 60 | PASS |
+| E4 | 注入 `fault.point=egress-fail` 后检测 → `failed`，且系统代理 `ProxyEnable=1/127.0.0.1:17890`、TUN 仍关闭（无副作用） | PASS |
+| E5 | 清除故障后再次检测恢复 `ok`，`state` 回 `egress_verified` | PASS |
+
+证据：`egress-20261212-160031.json`（首轮 3/5，因上一轮手工注入的 `fault.point` 残留导致 E2/E3 误判，保留）、
+`egress-20261212-160932.json`（5/5 PASS）。
+
+同批次回归（包装器修复后）：`service-policy-20261212-160816.json` 6/6、`residual-proxy-20261212-160857.json` 2/2（build egress1）、
+`lifecycle-20261212-160722.json` 3/3；Go 单测 65 PASS（`egress` 新增 8 条：204-only、超时、不伪造成功、
+`/status` 不探测、失败如实记录、端口未知记 failed、防重入、八态映射）。
+
+### 10.9 跑测工具的三个坑（已在脚本里修掉，勿回退）
+
+1. 提权包装器不能写 `$Extra = if (...) {...} else { @() }`：空数组被赋成 `$null`，`@null` splat 会变成
+   "一个 `$null` 参数"绑到首个位置参数（`-OutFile`），脚本以空路径运行 → 全用例 PASS 但 `Set-Content ''` 抛错、exit=1、无证据。
+   正确写法：`$Extra = @(); if ($ExtraArgs.Trim()) { $Extra = @($ExtraArgs.Trim() -split '\s+') }`。
+2. 提权包装器不要接 `Out-Host`；`Out-String` 必须带 `-Width 8192`，否则长中文 reason 折行会把 JSON 折断。
+3. 带空格的参数（如 `-ExpectBuild egress1`）不要经 `Start-Process -ArgumentList` 透传，写成硬编码包装脚本。
+
+现在每个用例结束都会落一次"部分证据"，`finally` 再保底写一次，异常时也不会只剩退出码。

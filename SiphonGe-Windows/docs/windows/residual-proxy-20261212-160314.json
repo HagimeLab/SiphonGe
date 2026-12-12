@@ -1,0 +1,94 @@
+{
+  "generated_at": "2026-12-12T16:03:14.6655955+08:00",
+  "host": "虚空终端",
+  "expect_build": "egress1",
+  "scenarios": [
+    {
+      "scenario": "A 残留代理识别与还原",
+      "pass": true,
+      "detail": {
+        "residual_restored_log": true,
+        "snapshot_kept_old": false,
+        "snapshot_orig": {
+          "version": 1,
+          "saved_at": "2026-12-12T16:03:15+08:00",
+          "sha256": "bbff34b10b2acda600dbdeaef0512fb07b65cde0e97162693784a4bebb1bed3b",
+          "payload": {
+            "proxy_enable": 0,
+            "proxy_server": "",
+            "proxy_override": "<local>;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.2*;172.30.*;172.31.*;192.168.*",
+            "had_server": false,
+            "had_override": true
+          }
+        },
+        "snapshot_server_empty": true,
+        "proxy_while_running": {
+          "enable": 1,
+          "server": "127.0.0.1:17890"
+        },
+        "egress_while_running": 204,
+        "proxy_after_stop": {
+          "enable": 0,
+          "server": ""
+        },
+        "running_build_version": "egress1",
+        "log_window": "2026-12-12T16:03:15.1914339+08:00 → 2026-12-12T16:03:20.5026659+08:00"
+      },
+      "steps": [
+        "停服后注入残留: {\"enable\":1,\"server\":\"127.0.0.1:17890\"}",
+        "启动日志(本次 16:03:15 之后): 残留已还原=True / 保留旧快照=False",
+        "运行态: readiness=ready build=egress1 proxy=127.0.0.1:17890 egress=204",
+        "快照: enable=0 server=",
+        "停服后代理: enable=0 server="
+      ]
+    },
+    {
+      "scenario": "B 用户会话不可读时不覆盖快照",
+      "pass": true,
+      "detail": {
+        "warn_no_session": true,
+        "skip_save_log": true,
+        "snapshot_sha_before": "001A9084D34E321F621DC32ED207DB1F84BBADA480B3C03CFEEBBB013361DC1F",
+        "snapshot_sha_after": "001A9084D34E321F621DC32ED207DB1F84BBADA480B3C03CFEEBBB013361DC1F",
+        "snapshot_after_repair": {
+          "version": 1,
+          "saved_at": "2026-12-12T16:03:24+08:00",
+          "sha256": "bbff34b10b2acda600dbdeaef0512fb07b65cde0e97162693784a4bebb1bed3b",
+          "payload": {
+            "proxy_enable": 0,
+            "proxy_server": "",
+            "proxy_override": "<local>;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.2*;172.30.*;172.31.*;192.168.*",
+            "had_server": false,
+            "had_override": true
+          }
+        },
+        "proxy_while_running": {
+          "enable": 1,
+          "server": "127.0.0.1:17890"
+        },
+        "egress_while_running": 204,
+        "running_build_version": "egress1",
+        "log_window": "2026-12-12T16:03:20.5719870+08:00 → 2026-12-12T16:03:27.9494890+08:00"
+      },
+      "steps": [
+        "停服 → 注入残留 → fault.point=snapshot-unavailable（模拟无活动会话）",
+        "注入前快照 sha=001A9084D34E321F621DC32ED207DB1F84BBADA480B3C03CFEEBBB013361DC1F",
+        "启动日志: 读不到会话=True / 本次不保存新快照=True",
+        "快照 sha: before=001A9084D34E321F621DC32ED207DB1F84BBADA480B3C03CFEEBBB013361DC1F after=001A9084D34E321F621DC32ED207DB1F84BBADA480B3C03CFEEBBB013361DC1F",
+        "解除注入并重启: 残留已还原=True readiness=ready egress=204",
+        "快照: enable=0"
+      ]
+    }
+  ],
+  "pass": true,
+  "final": {
+    "svc_running": true,
+    "readiness": "ready",
+    "build_version": "egress1",
+    "egress": 204,
+    "proxy": {
+      "enable": 1,
+      "server": "127.0.0.1:17890"
+    }
+  }
+}

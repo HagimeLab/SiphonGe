@@ -1,0 +1,173 @@
+{
+  "generated_at": "2026-12-12T16:02:29.3324702+08:00",
+  "host": "虚空终端",
+  "cases": [
+    {
+      "case": "T1 全新安装即为 AUTO_START (DELAYED) 且恢复动作 3s/5s/10s 严格在位",
+      "pass": true,
+      "detail": {
+        "install_exit": 0,
+        "sc_qc": "[SC] QueryServiceConfig 成功\r\n\r\nSERVICE_NAME: SiphonGe\r\n        TYPE               : 10  WIN32_OWN_PROCESS \r\n        START_TYPE         : 2   AUTO_START  (DELAYED)\r\n        ERROR_CONTROL      : 0   IGNORE\r\n        BINARY_PATH_NAME   : D:\\desktop\\代理组件\\SiphonGe\\SiphonGe-Windows\\dist\\SiphonGe\\bin\\siphonge-svc.exe -f D:\\desktop\\代理组件\\SiphonGe\\SiphonGe-Windows\\dist\\SiphonGe\\bin\\config.yaml -mixed 17890 -api 127.0.0.1:19190 -tun-state C:\\ProgramData\\SiphonGe\\state\\tun.state -secret siphon -state-dir C:\\ProgramData\\SiphonGe\\state -ipc C:\\ProgramData\\SiphonGe\\control.sock\r\n        LOAD_ORDER_GROUP   : \r\n        TAG                : 0\r\n        DISPLAY_NAME       : SiphonGe Proxy Core\r\n        DEPENDENCIES       : \r\n        SERVICE_START_NAME : LocalSystem\r\n",
+        "qfailure": "[SC] QueryServiceConfig2 成功\r\n\r\nSERVICE_NAME: SiphonGe\r\n        RESET_PERIOD (以秒计)        : 60\r\n        REBOOT_MESSAGE               : \r\n        COMMAND_LINE                 : \r\n        FAILURE_ACTIONS              : 重启动 -- 延迟 = 3000 微秒。\r\n                                       重启动 -- 延迟 = 5000 微秒。\r\n                                       重启动 -- 延迟 = 10000 微秒。\r\n\r\n",
+        "recovery_delays": [
+          3000,
+          5000,
+          10000
+        ],
+        "recovery_reset": 60,
+        "recovery_restart_count": 3,
+        "recovery_strict_ok": true,
+        "binary_path": "D:\\desktop\\代理组件\\SiphonGe\\SiphonGe-Windows\\dist\\SiphonGe\\bin\\siphonge-svc.exe -f D:\\desktop\\代理组件\\SiphonGe\\SiphonGe-Windows\\dist\\SiphonGe\\bin\\config.yaml -mixed 17890 -api 127.0.0.1:19190 -tun-state C:\\ProgramData\\SiphonGe\\state\\tun.state -secret siphon -state-dir C:\\ProgramData\\SiphonGe\\state -ipc C:\\ProgramData\\SiphonGe\\control.sock"
+      },
+      "steps": [
+        "svc -uninstall（安全卸载）",
+        "svc -install 同部署参数",
+        "sc qc / sc qfailure 逐项核对延迟与重置窗口"
+      ]
+    },
+    {
+      "case": "T2 卸载重装后仍为 delayed-auto",
+      "pass": true,
+      "detail": {
+        "sc_qc": "[SC] QueryServiceConfig 成功\r\n\r\nSERVICE_NAME: SiphonGe\r\n        TYPE               : 10  WIN32_OWN_PROCESS \r\n        START_TYPE         : 2   AUTO_START  (DELAYED)\r\n        ERROR_CONTROL      : 0   IGNORE\r\n        BINARY_PATH_NAME   : D:\\desktop\\代理组件\\SiphonGe\\SiphonGe-Windows\\dist\\SiphonGe\\bin\\siphonge-svc.exe -f D:\\desktop\\代理组件\\SiphonGe\\SiphonGe-Windows\\dist\\SiphonGe\\bin\\config.yaml -mixed 17890 -api 127.0.0.1:19190 -tun-state C:\\ProgramData\\SiphonGe\\state\\tun.state -secret siphon -state-dir C:\\ProgramData\\SiphonGe\\state -ipc C:\\ProgramData\\SiphonGe\\control.sock\r\n        LOAD_ORDER_GROUP   : \r\n        TAG                : 0\r\n        DISPLAY_NAME       : SiphonGe Proxy Core\r\n        DEPENDENCIES       : \r\n        SERVICE_START_NAME : LocalSystem\r\n"
+      },
+      "steps": [
+        "svc -uninstall",
+        "svc -install",
+        "sc qc 核对"
+      ]
+    },
+    {
+      "case": "T3 demand 服务默认 repair 不改策略、显式 -start-type 才迁移并记账",
+      "pass": true,
+      "detail": {
+        "was_demand": true,
+        "after_default_repair_is_demand": true,
+        "default_repair_output": "服务 SiphonGe：当前 DEMAND_START（目标 保持 DEMAND_START），恢复动作 3 条/重置 60s\r\n服务 SiphonGe 启动策略 DEMAND_START（原 DEMAND_START），恢复动作 3s/5s/10s 已回读确认\r\n",
+        "default_repair_history": {
+          "at": "2026-12-12T16:02:32+08:00",
+          "action": "repair",
+          "target_policy": "",
+          "old_start_type": "DEMAND_START",
+          "old_delayed_auto_start": false,
+          "old_binary_path_name": "D:\\desktop\\代理组件\\SiphonGe\\SiphonGe-Windows\\dist\\SiphonGe\\bin\\siphonge-svc.exe -f D:\\desktop\\代理组件\\SiphonGe\\SiphonGe-Windows\\dist\\SiphonGe\\bin\\config.yaml -mixed 17890 -api 127.0.0.1:19190 -tun-state C:\\ProgramData\\SiphonGe\\state\\tun.state -secret siphon -state-dir C:\\ProgramData\\SiphonGe\\state -ipc C:\\ProgramData\\SiphonGe\\control.sock",
+          "new_start_type": "DEMAND_START",
+          "result": "ok"
+        },
+        "sc_qc_after": "[SC] QueryServiceConfig 成功\r\n\r\nSERVICE_NAME: SiphonGe\r\n        TYPE               : 10  WIN32_OWN_PROCESS \r\n        START_TYPE         : 2   AUTO_START  (DELAYED)\r\n        ERROR_CONTROL      : 0   IGNORE\r\n        BINARY_PATH_NAME   : D:\\desktop\\代理组件\\SiphonGe\\SiphonGe-Windows\\dist\\SiphonGe\\bin\\siphonge-svc.exe -f D:\\desktop\\代理组件\\SiphonGe\\SiphonGe-Windows\\dist\\SiphonGe\\bin\\config.yaml -mixed 17890 -api 127.0.0.1:19190 -tun-state C:\\ProgramData\\SiphonGe\\state\\tun.state -secret siphon -state-dir C:\\ProgramData\\SiphonGe\\state -ipc C:\\ProgramData\\SiphonGe\\control.sock\r\n        LOAD_ORDER_GROUP   : \r\n        TAG                : 0\r\n        DISPLAY_NAME       : SiphonGe Proxy Core\r\n        DEPENDENCIES       : \r\n        SERVICE_START_NAME : LocalSystem\r\n",
+        "repair_output": "服务 SiphonGe：当前 DEMAND_START（目标 AUTO_START (DELAYED)），恢复动作 3 条/重置 60s\r\n服务 SiphonGe 启动策略 AUTO_START (DELAYED)（原 DEMAND_START），恢复动作 3s/5s/10s 已回读确认\r\n",
+        "history_last": {
+          "at": "2026-12-12T16:02:32+08:00",
+          "action": "repair",
+          "target_policy": "delayed-auto",
+          "old_start_type": "DEMAND_START",
+          "old_delayed_auto_start": false,
+          "old_binary_path_name": "D:\\desktop\\代理组件\\SiphonGe\\SiphonGe-Windows\\dist\\SiphonGe\\bin\\siphonge-svc.exe -f D:\\desktop\\代理组件\\SiphonGe\\SiphonGe-Windows\\dist\\SiphonGe\\bin\\config.yaml -mixed 17890 -api 127.0.0.1:19190 -tun-state C:\\ProgramData\\SiphonGe\\state\\tun.state -secret siphon -state-dir C:\\ProgramData\\SiphonGe\\state -ipc C:\\ProgramData\\SiphonGe\\control.sock",
+          "new_start_type": "AUTO_START (DELAYED)",
+          "new_delayed_auto_start": true,
+          "new_binary_path_name": "D:\\desktop\\代理组件\\SiphonGe\\SiphonGe-Windows\\dist\\SiphonGe\\bin\\siphonge-svc.exe -f D:\\desktop\\代理组件\\SiphonGe\\SiphonGe-Windows\\dist\\SiphonGe\\bin\\config.yaml -mixed 17890 -api 127.0.0.1:19190 -tun-state C:\\ProgramData\\SiphonGe\\state\\tun.state -secret siphon -state-dir C:\\ProgramData\\SiphonGe\\state -ipc C:\\ProgramData\\SiphonGe\\control.sock",
+          "result": "ok"
+        },
+        "qfailure": "[SC] QueryServiceConfig2 成功\r\n\r\nSERVICE_NAME: SiphonGe\r\n        RESET_PERIOD (以秒计)        : 60\r\n        REBOOT_MESSAGE               : \r\n        COMMAND_LINE                 : \r\n        FAILURE_ACTIONS              : 重启动 -- 延迟 = 3000 微秒。\r\n                                       重启动 -- 延迟 = 5000 微秒。\r\n                                       重启动 -- 延迟 = 10000 微秒。\r\n\r\n",
+        "recovery_delays": [
+          3000,
+          5000,
+          10000
+        ],
+        "recovery_reset": 60
+      },
+      "steps": [
+        "sc config SiphonGe start= demand",
+        "svc -service-repair（不带 -start-type）→ 断言仍为 DEMAND_START，历史记录 target_policy 为空",
+        "svc -service-repair -start-type delayed-auto → 迁移并记账",
+        "sc qc / service-history.json / sc qfailure 核对"
+      ]
+    },
+    {
+      "case": "T3d 历史 JSON 损坏时拒绝迁移、SCM 保持原样、旧历史不被覆盖",
+      "pass": true,
+      "detail": {
+        "exit_code": 1,
+        "output": "服务 SiphonGe：当前 DEMAND_START（目标 AUTO_START (DELAYED)），恢复动作 3 条/重置 60s\r\n2026/12/12 16:02:32 修复服务启动策略失败: 记录原启动策略失败，已中止修复: 服务历史存在但 JSON 无效（C:\\ProgramData\\SiphonGe\\state\\service-history.json），拒绝覆盖：unexpected end of JSON input\r\n",
+        "sc_qc_after": "[SC] QueryServiceConfig 成功\r\n\r\nSERVICE_NAME: SiphonGe\r\n        TYPE               : 10  WIN32_OWN_PROCESS \r\n        START_TYPE         : 3   DEMAND_START\r\n        ERROR_CONTROL      : 0   IGNORE\r\n        BINARY_PATH_NAME   : D:\\desktop\\代理组件\\SiphonGe\\SiphonGe-Windows\\dist\\SiphonGe\\bin\\siphonge-svc.exe -f D:\\desktop\\代理组件\\SiphonGe\\SiphonGe-Windows\\dist\\SiphonGe\\bin\\config.yaml -mixed 17890 -api 127.0.0.1:19190 -tun-state C:\\ProgramData\\SiphonGe\\state\\tun.state -secret siphon -state-dir C:\\ProgramData\\SiphonGe\\state -ipc C:\\ProgramData\\SiphonGe\\control.sock\r\n        LOAD_ORDER_GROUP   : \r\n        TAG                : 0\r\n        DISPLAY_NAME       : SiphonGe Proxy Core\r\n        DEPENDENCIES       : \r\n        SERVICE_START_NAME : LocalSystem\r\n",
+        "still_demand": true,
+        "history_unchanged": true
+      },
+      "steps": [
+        "sc config start= demand",
+        "写入损坏的 service-history.json",
+        "svc -service-repair -start-type delayed-auto 断言 exit≠0 且仍 DEMAND_START，历史原文未变",
+        "恢复备份历史"
+      ]
+    },
+    {
+      "case": "T4 策略修复不改动启动参数/配置/状态目录",
+      "pass": true,
+      "detail": {
+        "hashes_before": {
+          "last_good": "814F13338CA50763D7D5CFEF286DA790DC7D00AA7363E3E3D3473568CADC8B8B",
+          "active_json": "BDD5F12959013B007627CA069D0830970C2B9DA10194863AEE655171F33C9EE5",
+          "config": "814F13338CA50763D7D5CFEF286DA790DC7D00AA7363E3E3D3473568CADC8B8B"
+        },
+        "hashes_after": {
+          "last_good": "814F13338CA50763D7D5CFEF286DA790DC7D00AA7363E3E3D3473568CADC8B8B",
+          "active_json": "BDD5F12959013B007627CA069D0830970C2B9DA10194863AEE655171F33C9EE5",
+          "config": "814F13338CA50763D7D5CFEF286DA790DC7D00AA7363E3E3D3473568CADC8B8B"
+        },
+        "binary_path_before": "D:\\desktop\\代理组件\\SiphonGe\\SiphonGe-Windows\\dist\\SiphonGe\\bin\\siphonge-svc.exe -f D:\\desktop\\代理组件\\SiphonGe\\SiphonGe-Windows\\dist\\SiphonGe\\bin\\config.yaml -mixed 17890 -api 127.0.0.1:19190 -tun-state C:\\ProgramData\\SiphonGe\\state\\tun.state -secret siphon -state-dir C:\\ProgramData\\SiphonGe\\state -ipc C:\\ProgramData\\SiphonGe\\control.sock",
+        "binary_path_after": "D:\\desktop\\代理组件\\SiphonGe\\SiphonGe-Windows\\dist\\SiphonGe\\bin\\siphonge-svc.exe -f D:\\desktop\\代理组件\\SiphonGe\\SiphonGe-Windows\\dist\\SiphonGe\\bin\\config.yaml -mixed 17890 -api 127.0.0.1:19190 -tun-state C:\\ProgramData\\SiphonGe\\state\\tun.state -secret siphon -state-dir C:\\ProgramData\\SiphonGe\\state -ipc C:\\ProgramData\\SiphonGe\\control.sock",
+        "binary_path_equal": true,
+        "restore_repair_output": "服务 SiphonGe：当前 DEMAND_START（目标 AUTO_START (DELAYED)），恢复动作 3 条/重置 60s\r\n服务 SiphonGe 启动策略 AUTO_START (DELAYED)（原 DEMAND_START），恢复动作 3s/5s/10s 已回读确认\r\n",
+        "restored_delayed": true,
+        "state_dir_exists": true
+      },
+      "steps": [
+        "对比 last-good / active.json / config.yaml 的 SHA256",
+        "repair 前后完整 BINARY_PATH_NAME 严格 -ceq 比较"
+      ]
+    },
+    {
+      "case": "T5 策略修复后服务可启动并真实出网",
+      "pass": true,
+      "detail": {
+        "readiness": "ready",
+        "build_version": "egress1",
+        "core_reachable": true,
+        "egress": 204,
+        "proxy": {
+          "enable": 1,
+          "server": "127.0.0.1:17890"
+        }
+      },
+      "steps": [
+        "sc start SiphonGe",
+        "svc -ctl status 读 readiness",
+        "curl -x 127.0.0.1:17890 generate_204"
+      ]
+    }
+  ],
+  "pass": true,
+  "baseline": {
+    "sc_qc": "[SC] QueryServiceConfig 成功\r\n\r\nSERVICE_NAME: SiphonGe\r\n        TYPE               : 10  WIN32_OWN_PROCESS \r\n        START_TYPE         : 2   AUTO_START  (DELAYED)\r\n        ERROR_CONTROL      : 0   IGNORE\r\n        BINARY_PATH_NAME   : D:\\desktop\\代理组件\\SiphonGe\\SiphonGe-Windows\\dist\\SiphonGe\\bin\\siphonge-svc.exe -f D:\\desktop\\代理组件\\SiphonGe\\SiphonGe-Windows\\dist\\SiphonGe\\bin\\config.yaml -mixed 17890 -api 127.0.0.1:19190 -tun-state C:\\ProgramData\\SiphonGe\\state\\tun.state -secret siphon -state-dir C:\\ProgramData\\SiphonGe\\state -ipc C:\\ProgramData\\SiphonGe\\control.sock\r\n        LOAD_ORDER_GROUP   : \r\n        TAG                : 0\r\n        DISPLAY_NAME       : SiphonGe Proxy Core\r\n        DEPENDENCIES       : \r\n        SERVICE_START_NAME : LocalSystem\r\n",
+    "proxy": {
+      "enable": 1,
+      "server": "127.0.0.1:17890"
+    },
+    "hashes": {
+      "last_good": "814F13338CA50763D7D5CFEF286DA790DC7D00AA7363E3E3D3473568CADC8B8B",
+      "active_json": "BDD5F12959013B007627CA069D0830970C2B9DA10194863AEE655171F33C9EE5",
+      "config": "814F13338CA50763D7D5CFEF286DA790DC7D00AA7363E3E3D3473568CADC8B8B"
+    }
+  },
+  "final": {
+    "sc_qc": "[SC] QueryServiceConfig 成功\r\n\r\nSERVICE_NAME: SiphonGe\r\n        TYPE               : 10  WIN32_OWN_PROCESS \r\n        START_TYPE         : 2   AUTO_START  (DELAYED)\r\n        ERROR_CONTROL      : 0   IGNORE\r\n        BINARY_PATH_NAME   : D:\\desktop\\代理组件\\SiphonGe\\SiphonGe-Windows\\dist\\SiphonGe\\bin\\siphonge-svc.exe -f D:\\desktop\\代理组件\\SiphonGe\\SiphonGe-Windows\\dist\\SiphonGe\\bin\\config.yaml -mixed 17890 -api 127.0.0.1:19190 -tun-state C:\\ProgramData\\SiphonGe\\state\\tun.state -secret siphon -state-dir C:\\ProgramData\\SiphonGe\\state -ipc C:\\ProgramData\\SiphonGe\\control.sock\r\n        LOAD_ORDER_GROUP   : \r\n        TAG                : 0\r\n        DISPLAY_NAME       : SiphonGe Proxy Core\r\n        DEPENDENCIES       : \r\n        SERVICE_START_NAME : LocalSystem\r\n",
+    "svc_running": true,
+    "readiness": "ready",
+    "build_version": "egress1",
+    "egress": 204,
+    "proxy": {
+      "enable": 1,
+      "server": "127.0.0.1:17890"
+    }
+  }
+}

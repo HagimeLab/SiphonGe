@@ -270,3 +270,24 @@ new_binary_path_name / result / error`，用于回答"这台机器原来是什�
 不一致，任一发生即视为安装失败；此时服务刚创建、尚无人依赖，直接 `Delete()` 回滚，
 删除也失败则明确报告"半安装状态 + `sc delete SiphonGe` 人工指引"，绝不打印安装成功。
 
+
+---
+
+### 8.7 就绪状态模型：代理路径与出口验证分离
+
+控制面对"能不能上网"的回答分两层，任何 UI 只允许按这两层分别表述，禁止用"已连接"一词把两者混起来：
+
+| 层 | 字段 | 含义 | 判定依据 | 副作用 |
+| --- | --- | --- | --- | --- |
+| 路径层 | `readiness.proxy_path_ready` | 流量**有可能**走本代理 | 服务未 stopped/blocked、内核 configs 可达且 mixed 端口在、TUN 已开或系统代理指向本端口 | 纯读取，不外呼 |
+| 出口层 | `readiness.egress_verified` / `egress.result` | 流量**确实**能出网 | 最近一次 204 探测 `ok` 且年龄 ≤ 180s | 只读缓存；探测仅由 `POST /health/egress` 或 60s ticker 触发 |
+
+`readiness.state` 八态（单一字符串，供 UI 直接映射）：`stopped / blocked / starting / degraded /
+proxy_path_ready / verifying / egress_verified / egress_failed`。`level`（ready/degraded/blocked/stopped）保留只为兼容旧脚本。
+
+约束：
+
+- `/status` 永不外呼。 出口探测只在显式请求或后台 ticker 中发生，避免 UI 轮询把探测变成压测。
+- 探测无副作用。 失败只更新报告与日志，不改系统代理、不关 TUN、不重启内核、不切节点。
+- 防重入优先于"保证拿到最新值"。 已有探测在飞时返回 202 + `checking=true`，不排队。
+- 失败不降级路径。 `egress_failed` 下 `proxy_path_ready` 仍为 true：路径还在，只是出口不通，两者要能分别呈现。
