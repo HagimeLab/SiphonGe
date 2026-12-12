@@ -73,6 +73,10 @@ Name: "{group}\卸载 {#MyAppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\bin\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
+; 0) 先卸旧注册：svc -install 遇到同名服务会直接报"服务已存在"（实机踩到过），
+;    覆盖安装必须先让它退出。没有旧服务时这一步返回非零，Inno 不检查退出码，继续往下。
+Filename: "{app}\bin\siphonge-svc.exe"; Parameters: "-uninstall"; \
+  Flags: runhidden waituntilterminated
 ; 1) 注册服务（不启动）：参数与 build\install-service.ps1 完全一致，避免两套口径
 Filename: "{app}\bin\siphonge-svc.exe"; \
   Parameters: "-install -f ""{app}\bin\config.yaml"" -mixed 17890 -api 127.0.0.1:19190 -exe ""{app}\bin\siphonge-core.exe"" -state-dir ""{commonappdata}\{#MyAppName}\state"" -tun-state ""{commonappdata}\{#MyAppName}\state\tun.state"" -ipc ""\\.\pipe\SiphonGe\Control"""; \

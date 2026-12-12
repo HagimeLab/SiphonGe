@@ -143,13 +143,16 @@ if (-not $Inno) {
     $iscc = @(
         "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
         "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
-        "${env:ProgramFiles(x86)}\Inno Setup 5\ISCC.exe"
+        "${env:ProgramFiles(x86)}\Inno Setup 5\ISCC.exe",
+        # winget --scope user 装的位置（本机就是这么装的）
+        (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe')
     ) | Where-Object { Test-Path $_ } | Select-Object -First 1
     if ($iscc) { $Inno = $true; Write-Host "检测到 ISCC：$iscc" }
 } else {
     $iscc = @(
         "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
-        "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+        "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+        (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe')
     ) | Where-Object { Test-Path $_ } | Select-Object -First 1
     if (-not $iscc) { Fail '-Inno 指定了编译安装包，但本机没有 Inno Setup 6（winget install JRSoftware.InnoSetup）' }
 }
