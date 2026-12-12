@@ -1012,3 +1012,50 @@ session-acl            10/10 PASS  → session-acl-20261212-185052.json
 ```
 
 **仍未验证**：真实注销 A→登录 B、快速 A↔B 的 SCM 序列（人工演练）；打包后人工点击、TUN 真机、IPv6 `::1`、开机未登录；checkptr 合规。
+
+---
+
+## 9.12.14 提交3：index.html 死代码清理（被遮蔽的假实现）
+
+**范围**：只删 `SiphonGe-Windows/app/webui/index.html` 内一段 255 行（12,710 字符）的死代码；`git diff --stat` 显示 `1 file changed, 255 deletions(-)`，无其它改动。
+
+**清理对象与引用检查**
+
+```
+$ grep -rn renderProfilesBody
+app/webui/index.html:1103  renderProfilesBody(container, tabHeader);     ← 调用点（保留）
+app/webui/index.html:1215  function renderProfilesBody(...) { ... }      ← 本次删除（旧内联实现）
+app/webui/bridge.js:595    window.renderProfilesBody = function (...) {}  ← 真实实现（Host Bridge 注入）
+```
+
+- 内联定义是**完整旧实现**：用 `Math.random()` 造 `nodeCount`、写死 `usedGB/totalGB`、`'p' + Date.now()` 造 id、`triggerHotReload` 只弹提示，不接 Service；即"假导入逻辑"。
+- 由于函数声明在当前作用域内优先于 `window` 属性，只要该声明存在，`renderProxies()` 里那个裸调用就永远走假实现，bridge.js 的真实实现（Service 候选/事务/热重载）被遮蔽。
+- 引用面检查：`renderProfilesBody` 在 index.html 只有 1 处定义 + 1 处调用；无字符串拼接调用、无 `window.xxx` 动态调用、无事件绑定、无模板内插值；全仓 `.html/.js/.py/.json` 扫过，只有 bridge.js 的 `window.renderProfilesBody` 赋值（未改动）。
+- 只删函数本体与其正上方三行注释；未触碰 `state.profileImportTab`、`state.profiles`、`triggerHotReload`、`syncChrome`、`showToast` 等公共状态与工具（均被其它路径使用）。
+- 未改 DOM ID、事件绑定、Host Bridge 契约，未改 bridge.js / Go Service / IPC / Core / TUN / 配置事务 / 订阅接口。
+
+**静态检查**
+
+```
+抽取内联 <script>（344..1920 行）→ node --check  → rc=0
+grep renderProfilesBody → 只剩 1103 行的调用（解析到 window 版本）
+```
+
+**人工页面验收（Host 17988 + 服务 aclx8 运行中）**
+
+| 项 | 结果 |
+| --- | --- |
+| 首页/概览加载 | 正常；系统代理 :17890、sg新加坡3 195ms、策略组 8 组、实时流量图 |
+| 系统代理开关 | 点击一次 → 注册表 `ProxyEnable=0, ProxyServer=`；再点一次 → `ProxyEnable=1, ProxyServer=127.0.0.1:17890`，UI 回到"系统代理 :17890" |
+| 节点列表 | 正常（70 节点、10 个策略组按钮、测速可用） |
+| 订阅与配置 tab | 渲染 bridge 真实实现：「导入并热重载 / 重新拉取 / 上次导入 2026-12-12 02:50:35 · 64 个节点」；不再出现旧实现文案「解析并导入」 |
+| 配置事务 UI | 粘贴非法 YAML → 候选卡 ERROR「配置无法解析，无法评估 DNS 依赖」+「应用候选配置」禁用 +「ERROR 禁止提交 · WARNING 需确认」；移除候选后恢复 |
+| Activity | 正常（实时连接 1、分流规则 9263、运行日志 59） |
+| Settings & WinTun | 正常（深浅主题、内核控制面 PID 15220、WinTun 参数、入站监听、External Controller & DNS） |
+| Console Error | 本次会话无新增（`dev.logs` 里仅剩清理前 17998 旧页面的 ERR_CONNECTION_REFUSED 历史记录） |
+
+截图（已入库）：`index-clean-overview.png`、`index-clean-activity.png`、`index-clean-settings.png`、`index-clean-candidate-error.png`。
+
+**说明（如实）**：截图中曾出现 main 区域短暂空白，原因是内置浏览器标签在后台时 CSS `viewFadeIn` 动画被节流（`main.view-enter` opacity 停在 0），并非本次删除导致；把标签激活或去掉动画类后渲染完整，已用概览/Activity/Settings 三页对照确认。
+
+**未验证**：打包版（PyQt6/PyInstaller）内的同一文件未重打包验收；真实订阅导入（网络下载 + 事务提交）本轮未执行（由 config-tx 12/12 覆盖服务端路径）。

@@ -518,3 +518,17 @@ $env:CGO_ENABLED='1'; C:\go\bin\go.exe test ./cmd/siphonge-svc/ -count=1 -race -
 ```
 
 环境前置：必须提权（`C:\Windows\Temp\pvipc` 的精确 DACL 会拒绝非提权 bind）；`-race` 需 cgo。
+
+### 10.21 提交3：index.html 死代码清理
+
+| 项 | 做法 | 判据 |
+| --- | --- | --- |
+| DC-1 引用面 | `grep -rn renderProfilesBody` | index.html 仅 1 定义 + 1 调用；无字符串/动态/事件/模板引用；bridge.js 未改 |
+| DC-2 语法 | 抽取内联 `<script>` → `node --check` | rc=0 |
+| DC-3 Diff 纯净 | `git diff --stat` | 只有 index.html 255 deletions，无其它文件改动 |
+| DC-4 真实实现生效 | 17988 打开「订阅与配置」 | 出现「导入并热重载 / 重新拉取 / 上次导入 … 64 个节点」，无「解析并导入」 |
+| DC-5 系统代理开关 | 点击两次 + 注册表核对 | `ProxyEnable` 1→0→1，`ProxyServer` 保持 `127.0.0.1:17890` |
+| DC-6 配置事务 UI | 粘贴非法 YAML → 暂存候选 | 候选卡 ERROR、应用按钮禁用、提示「ERROR 禁止提交」；移除后恢复 |
+| DC-7 其它页面 | 概览 / Activity / Settings | 内容与数据正常，本次会话无新增 console error |
+
+现象记录：内置浏览器标签在后台时 `main.view-enter` 的 `viewFadeIn` 动画被节流，截图会呈现空白；激活标签或移除动画类后渲染完整，与本轮删除无关。
