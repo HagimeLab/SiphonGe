@@ -325,3 +325,20 @@ Go 单测：72 项全 PASS，新增 `TestSnapshotCandidateRejectsChangedContent`
 实机补充：直接调用 `siphonge-svc.exe -apply-config <候选> -apply-config-sha <旧 sha>`，事务 `FAILED`，`detail=候选内容在诊断后发生变化…`。
 
 未覆盖：多用户 IPC 授权撤销（未实现）、恶意诊断文本的 DOM 级 XSS 样本、打包后原生窗口点击。
+
+### 10.12 A 方案授权用例（ipcacl1，2026-12-12 16:54）
+
+| 用例 | 手段 | 期望 | 实测 |
+| --- | --- | --- | --- |
+| IPC-ACL-1 | `icacls control.sock` | 无 `BUILTIN\Users`；含 SYSTEM/Administrators/当前用户 SID | PASS（`fan:(M)` + Admins F + SYSTEM F） |
+| IPC-ACL-2 | 普通用户 Host `service_client.status()` | 能连、能读状态 | PASS（up=True，12 项用例全过） |
+| IPC-ACL-3 | 快照目录 `icacls state\tx-snapshots`（非管理员读） | 拒绝 | PASS（`Access is denied`） |
+| HOST-SID-1 | 正常浏览器请求 stage | 200 | PASS（返回候选 path/sha） |
+| HOST-SID-2 | `SIPHONGE_HOST_ALLOW_SID=<不存在的 SID>` 后请求 stage | 403 + detail 带真实 pid/sid | PASS |
+| HOST-SHA-1 | 所有正常 apply 带 stage 返回的 sha256 | 200 committed / rolled_back | PASS |
+| HOST-SHA-2 | 暂存 A → 磁盘改 B → 用 shaA 提交（CFG11） | result=failed，活动配置 sha 不变 | PASS |
+| XSS-DOM-1 | 诊断回显 `<img src=x onerror=alert(1)>`，真实 UI 渲染 | 0 个 img 元素、文本可见、无弹窗 | PASS（截图 cfg-diag-xss-as-text.png） |
+
+回归口径：`test-config-ui.ps1` 12/12（`config-tx-20261212-164825/165040/165506.json`），Go 单测 72 项 ok。
+
+**未覆盖**：第二低权账户真实连接被拒、注销/切换会话后的重授权、管理员 `-ctl` 全量用例集。

@@ -550,3 +550,63 @@ detail=候选内容在诊断后发生变化（诊断 sha=cf35c0559291d45d，当�
 - 打包后 WebView2/PyQt 原生窗口里的候选卡/事务面板仍未人工点击（同 egress1）。
 - "诊断文本含 HTML 字符"的 DOM 级回归未做：当前 Service 诊断文案不回显 YAML 内容，候选文件名在 Host 已白名单化，转义按不可信输入处理但无对立样本证据。
 - 多用户/注销/快速切换的 IPC 授权撤销：**未实现、未测试**。
+
+### 9.12 P1-2 落地（A 方案：保留 HTTP IPC）+ 三轮补证（candfix2 / ipcacl1）
+
+#### 9.12.1 第一层：IPC 授权收敛到「SYSTEM + Administrators + 当前控制台用户」
+
+改动前实测：`C:\ProgramData\SiphonGe\control.sock` 是 `BUILTIN\Users:(I)(M)`——本机任意登录用户都能调 `/sysproxy/*`、`/config/transaction`，实例令牌拦不住这一层（它只保护 Host 的 HTTP）。
+
+现在（`core/cmd/siphonge-svc/ipc_acl.go`）：
+- `WTSGetActiveConsoleSessionId` + `WTSQueryUserToken` 取控制台会话用户 SID（无会话时留空，只授 SYSTEM/Admins，服务照常运行）；
+- 目录先 `icacls /inheritance:r /remove:g *S-1-5-32-545 /remove:g *S-1-1-0 /grant:r SYSTEM/Admins F [/grant 用户 M]`，套接字再从已收紧的目录继承，`net.Listen` 后再按文件 ACL 精确重设；
+- **回读 DACL 校验**：仍含 `BUILTIN\Users / S-1-5-32-545 / Everyone / Authenticated Users / INTERACTIVE` 或缺 SYSTEM/Administrators → 直接返回错误，IPC 不启动（失败关闭）。
+
+实机证据（ipcacl1，16:54:55）：
+```
+control.sock  虚空终端\fan:(M)  BUILTIN\Administrators:(F)  NT AUTHORITY\SYSTEM:(F)
+服务日志      IPC 就绪：C:\ProgramData\SiphonGe\control.sock（授权 SYSTEM/Administrators/S-1-5-21-2575678244-915807873-3316893827-1001）
+```
+普通用户 Host 连得上（`service_client.status()` 正常返回、12 项用例全过），Users 组已从 ACL 消失。
+
+会话生命周期：`svc.AcceptSessionChange` + `case svc.SessionChange: refreshIPCAcl()`，登录/注销/快速切换时按新控制台用户重授权（同一 SID 不重复跑 icacls）。
+
+#### 9.12.2 第二层：Host 变更接口按调用者令牌 SID 校验
+
+`webui_host.py` 不再把 `X-Siphon-UI: 1` / 实例令牌当身份：
+- `GetExtendedTcpTable` 按 (本地端口, 对端端口) 找到发起请求的 PID → `OpenProcessToken` → `TokenUser` SID；
+- 只允许「Host 自身进程 SID / SYSTEM / Administrators」，解析失败一律 403（fail closed）；
+- 环境变量 `SIPHONGE_HOST_ALLOW_SID` 仅用于测试/诊断，正式运行不设置。
+
+实测（同机同用户 / 故意把允许列表改成不存在的 SID）：
+```
+allow-owner  code=200  name=47907c14518d49a8...-sidprobe.yaml
+deny-bogus   code=403  {"message":"调用者身份不被允许","detail":"pid=26048 sid=S-1-5-21-...-1001 (不在允许列表)"}
+```
+
+#### 9.12.3 sha256 必填 + CFG11 改成真实竞态
+
+- Host `config_apply` 现在要求 `sha256`（64 位十六进制）必填，空值/格式不对直接 400；诊断 ERROR 仍先于 sha 检查返回 422，路径越界仍 400。
+- `test-config-ui.ps1` 的 CFG11 重写：暂存 A 记 shaA → **磁盘上把候选覆盖成 B** → 用 shaA 提交 → 断言 `result=failed`、文案含「发生变化」、活动配置 sha 不变。
+- 三轮实机回归均 **12/12 PASS**（`config-tx-20261212-164825/165040/165506.json`），CFG11 证据：
+  `shaA=2cee4aa809d8 shaB=cf35c0559291 code=200 result=failed sha_equal=True err=候选内容在诊断后发生变化（诊断 sha=2cee4aa809d84462，当前 sha=cf35c0559291d45d），拒绝执行`
+- 快照目录 `state\tx-snapshots` 同步加了「显式移除 Users + 回读 DACL」；实测非管理员读该目录已被拒绝（`Access is denied`）。
+
+#### 9.12.4 XSS：DOM 级证据（不是只改代码）
+
+构造能回显到诊断里的恶意值（DNS 加密解析器用域名形式触发 `dns_doh_hostname_without_bootstrap`）：
+```
+dns.nameserver: https://<img src=x onerror=alert(1)>.example/dns-query
+```
+真实 UI（17990 控制台，本地/剪贴板页签 → 暂存为候选）渲染结果：
+- `document.querySelectorAll('img[src="x"]').length = 0`（未生成元素）
+- `document.body.innerText` 含 `<img src=x onerror=alert(1)>.example`（作为文本显示）
+- 无弹窗（页面后续交互正常），WARNING 卡仍允许「应用候选配置」（WARNING 需确认，符合设计）
+- 截图：`docs/windows/cfg-diag-xss-as-text.png`、`cfg-candidate-warning.png`
+
+#### 9.12.5 仍未验证 / 风险（如实）
+
+- **多用户实机验证缺位**：本机只有 `虚空终端\fan` 一个交互账户，无法用第二个低权账户真实发起连接来验证「被拒绝」。目前证据是 ACL 回读 + 代码路径 + 故意错配允许列表的 403。
+- 会话切换只在代码层接了 `SERVICE_CONTROL_SESSIONCHANGE`，**没有做注销/切换的实机演练**（需要真实注销当前用户）。
+- 打包后的 WebView2/PyQt 原生窗口里候选卡/事务面板仍未人工点击（同 egress1、candfix1）。
+- `recovery_blocked` 真机强制复现仍未做；`-ctl`（管理员 CLI）走 IPC 时依赖 Administrators ACE，只做了 ACL 回读，未单独跑 CLI 用例集。

@@ -338,3 +338,25 @@ proxy_path_ready / verifying / egress_verified / egress_failed`。`level`（read
 - 诊断接口与事务走同一条 `readCandidateLocked`（同一把、拒写共享的句柄），不再有"诊断读 A、事务读 B"。
 
 **未收敛（P1-2，待决策）**：IPC 目录 DACL 仍是 Users Modify，Host 变更接口仍以 `X-Siphon-UI` + 页面令牌为准。真实收敛需要 WTS 交互会话 SID 授权 + 会话变更撤销，或把 Host 控制通道换 Named Pipe；这是产品形态决策，不在本轮擅自改动。
+
+### 8.10 双层授权：IPC 与 Host 变更接口（A 方案）
+
+选定 A 方案（保留 HTTP over AF_UNIX，不迁 Named Pipe）后，授权拆成两层，缺一层就等于没授权：
+
+**第一层（Service 侧，内核级）** `control.sock` 与 IPC 目录的 NTFS ACL：
+`SYSTEM:F`、`Administrators:F`、`<当前控制台用户 SID>:M`，显式移除 `Users/Everyone/Authenticated Users/INTERACTIVE`。
+DACL 回读不符合即失败关闭（IPC 不启动），宁可 GUI 连不上，也不留「任意登录用户可改系统代理」的口子。
+会话变化由 SCM `SERVICE_CONTROL_SESSIONCHANGE` 驱动重授权（登录/注销/快速切换）。
+
+**第二层（Host 侧，身份级）** `/host/*` 的变更请求：
+`X-Siphon-UI` 与实例令牌只用来挡「浏览器里随便一个网页」，不再当身份。真正判定用
+`GetExtendedTcpTable → PID → 进程令牌 TokenUser SID`，只认 Host 自身用户 / SYSTEM / Administrators；
+拿不到身份即 403。
+
+**为什么两层都要**：第一层挡住「别的 Windows 用户」，第二层挡住「同一个用户下的恶意本地进程」。
+两层都由系统事实（ACL、令牌）判定，不依赖请求头这种可伪造的东西。
+
+**已知边界**：
+- 同一用户下被入侵的进程仍可冒充 Host（这是普通用户权限模型的固有边界，需要提权才能突破）。
+- 无交互会话（开机未登录）时 IPC 只授 SYSTEM/Admins，桌面 Host 要等用户登录 + 会话变更重授权后才能连。
+- 注销/切换会话的实机演练尚未做（见 9.12.5）。
