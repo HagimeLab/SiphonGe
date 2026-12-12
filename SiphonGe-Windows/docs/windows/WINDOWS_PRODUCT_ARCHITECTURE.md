@@ -405,3 +405,36 @@ DACL 回读不符合即失败关闭（IPC 不启动），宁可 GUI 连不上，
 - R-07：TCP 表查 PID 到取令牌之间存在 PID 复用窗口；用"四元组 + 会话号 + SID"三重收窄，未彻底消除。
 - R-08：无交互会话（开机未登录）时只授 SYSTEM/Admins，Host 必须等用户登录并收到 session change 后才能连。
 
+
+
+### 8.12 调用者判定的失败关闭（修订 8.11）
+
+8.11 的判定链补充三条硬规则，任何一条不满足都返回 403：
+
+1. **四元组匹配**：只认 TCP 表里 `Local=客户端地址/端口, Remote=Host 地址/端口` 且 `ESTABLISHED` 的行；
+   去重后必须恰好一个 PID。0 条（查不到）或多条（端口/地址碰撞）都当"身份未知"，拒绝。
+2. **会话必须已知且相等**：调用者会话号与 Host 会话号都必须 ≥ 0 且相等。任一为 -1（取不到）即拒绝。
+   旧实现把 -1 当匹配，等于给"查不到身份"开了后门；已修正。
+3. **SID 必须已知且在名单内**：名单 = Host 自身用户 + Administrators（SYSTEM 不再默认放行，
+   因为 Core/Service 在 session 0，过不了第 2 条）。
+
+**Service 侧会话重授权的降级策略**
+
+| 状态 | DACL |
+| --- | --- |
+| 无交互会话（SID 为空且稳定） | SYSTEM + Administrators |
+| 当前控制台用户稳定 | SYSTEM + Administrators + 该用户（目录只遍历读属性，套接字读写） |
+| 5 轮读数都不一致（不稳定） | 立即收紧为 SYSTEM + Administrators，打 `session_acl_unstable` 日志，后台 2s×5 重新核对，稳定后再授权 |
+| ACL 重建/回读失败 | 保持收紧状态并记录错误，不退回宽松 ACL |
+
+**故障注入（只更严格，不放松）**
+
+`SIPHONGE_HOST_FAULT=peer-pid,peer-sid,peer-session,own-session` 让 Host 在取身份的各步"人为失败"，
+用来在真实 HTTP 层证明 403。它不能放宽任何判定，正式运行不设置。
+
+**残余风险（不变）**
+
+- R-06：同一交互用户下被入侵的进程可以冒充 Host。
+- R-07：TCP 表查 PID 与取令牌之间的 PID 复用窗口；四元组 + 会话 + SID 三重收窄，未彻底消除。
+- R-08：无交互会话时 Host 必须等用户登录 + session change 后才能连。
+

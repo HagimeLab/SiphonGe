@@ -717,3 +717,88 @@ Go 单测（TestExactDACLWhitelist / TestNormalizeTxSHA）→ PASS
 - 实例令牌不是安全身份：它只挡"浏览器里随便一个网页"，真正的身份判定靠套接字 DACL + 对端令牌 SID + 会话号。
 - PID 复用竞态：查表到取令牌之间理论上可能被复用；当前用"连接四元组 + 会话号 + SID"三层收窄，残余风险记为 R-07。
 
+
+
+### 9.12.8 两个 P1 的失败关闭修复（aclx3）
+
+**P1-A：Host 会话校验的"取不到就放行"已改为失败关闭。**
+
+原实现 `same_session = (sess < 0 or mine < 0 or sess == mine)` 把"会话号取不到(-1)"
+当成匹配。现在把判定抽成纯函数 `peer_decision(sid, peer_session, own_session, allowed)`：
+
+```
+sid 为空            → 拒绝（无法确定调用者 SID）
+peer_session < 0    → 拒绝（无法确定调用者会话）
+own_session  < 0    → 拒绝（无法确定 Host 会话）
+sid 不在允许列表    → 拒绝
+peer != own         → 拒绝
+其余                → 允许
+```
+
+`caller_sid_allowed()` 只负责取事实（四元组 → PID → TokenUser SID / 会话号），判定全部交给纯函数。
+`SIPHONGE_HOST_FAULT=peer-pid,peer-sid,peer-session,own-session` 是**只会更严格**的故障注入，
+用来在真实 HTTP 层证明"身份取不到时一定 403"。
+
+单测 `build/test_host_peer.py`：14/14 PASS（7 组纯判定 + 7 组打桩判定链）。
+
+真实 HTTP 层（Host 17988，fan 身份，同一进程不同故障开关）：
+
+```
+N0 无故障                        → 200（对照，staging 正常）
+F1 合法 SID + Host 会话取不到    → 403 pid=11456 sid=...-1001 session=1 own=-1 (无法确定 Host 会话)
+F2 合法 SID + 调用者会话取不到   → 403 pid=11456 sid=...-1001 session=-1 own=1 (无法确定调用者会话)
+F3 合法 SID + SID 取不到         → 403 pid=11456 sid=- session=1 own=1 (无法确定调用者 SID)
+F4 PID 取不到                    → 403 pid=- sid=- session=-1 own=1 (无法确定调用者 SID)
+```
+
+**P1-B：Service 会话 ACL 连续确认失败后不再使用不稳定的 SID。**
+
+`refreshIPCAcl()` 改为：
+
+```go
+sid, stable := stableSID(ipcSIDReader, 5, 300*time.Millisecond)
+if !stable {
+    log.Printf("session_acl_unstable：... 临时只保留 SYSTEM/Administrators")
+    sid = ""                       // 不使用"最后一次读到的值"
+}
+... hardenIPC(..., sid)
+if !stable { scheduleSessionRecheck() }   // 后台 2s×5 重新核对，稳定后恢复授权
+```
+
+- `stableSID(read, rounds, gap)` 是纯函数（5 轮、每轮读两次、两次一致才采用），
+  这样 A,A / A,B,B / A,B,C,D,E / A,空,空 这些时序都能确定性测，不依赖人工快速切换。
+- `ipcSIDReader` 是 `activeConsoleUserSID` 的间接引用，测试可替换。
+- 不稳定时 DACL 立即收紧为 SYSTEM+Administrators（`hardenIPC(dir, sock, "")`），
+  旧用户 ACE 被整份丢弃，不会因为重试失败留在 ACL 里。
+
+`TestStableSID`：5 组时序断言 + 一条真实 ACL 断言（空 SID 稳定 → 目录只有 SYSTEM/Admins 两条 ACE）。PASS。
+
+**任务三：TCP 连接映射加固。**
+
+`_tcp_owner_pid(client_addr, client_port, server_addr, server_port)` 现在要求：
+
+- 匹配 `LocalAddr/LocalPort` = 客户端、`RemoteAddr/RemotePort` = Host（IPv4 用 `inet_aton` 字节比 `struct.pack("<L", dwLocalAddr)`；IPv6 用 `inet_pton` 比 `ucLocalAddr`）；
+- `dwState == MIB_TCP_STATE_ESTABLISHED(5)`；
+- 匹配结果去重后必须**恰好一个 PID**，0 条或多条都返回 0（拒绝，不猜）。
+
+PID 复用竞态（R-07）保留为已知风险，不宣称"彻底解决"。
+
+**回归（aclx3，17:51–17:55）**
+
+```
+test_host_peer.py（unittest）    →  14/14 OK
+Go 单测                          →  TestExactDACLWhitelist / TestStableSID / TestNormalizeTxSHA PASS
+test-config-ui.ps1               →  12/12 PASS（config-tx-20261212-175229.json）
+test-crossaccount.ps1            →  10/10 PASS（crossaccount-20261212-175414.json）
+test-session-acl.ps1             →  10/10 PASS（session-acl-20261212-175447.json）
+故障注入 N0/F1–F4                →  200 / 403×4（上面原文）
+```
+
+**仍未验证（不写成 PASS）**
+
+- 真实注销 A → 登录 B、快速切换 A↔B 的会话事件演练：会中断当前交互会话，需人工配合；
+  `stableSID` 的时序已用纯函数覆盖，但"SCM 真的发出 SESSIONCHANGE 且 WTS 状态按预期演进"没有实机录像。
+- IPv6 `::1` 的调用者识别：Host 只监听 127.0.0.1，没有真实连接可测（代码路径已按四元组写）。
+- 无交互会话（开机未登录）时只授 SYSTEM/Admins：靠代码路径与 `hardenIPC(dir,sock,"")` 的 ACL 断言，
+  没有"真实开机未登录"场景的抓取。
+

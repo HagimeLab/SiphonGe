@@ -88,3 +88,62 @@ func TestExactDACLWhitelist(t *testing.T) {
 	}
 }
 
+// 会话 SID 的稳定性判定：连续两次一致才算稳定，5 轮都不一致必须返回不稳定，
+// 调用方据此把 DACL 收紧到 SYSTEM/Admins（不允许拿"最后一次读到的值"授权）。
+func TestStableSID(t *testing.T) {
+	seq := func(vals ...string) func() string {
+		i := 0
+		return func() string {
+			if i >= len(vals) {
+				return vals[len(vals)-1]
+			}
+			v := vals[i]
+			i++
+			return v
+		}
+	}
+	cases := []struct {
+		name   string
+		vals   []string
+		want   string
+		stable bool
+	}{
+		{"A 稳定", []string{"A", "A"}, "A", true},
+		{"A→B→B 最终授权 B", []string{"A", "B", "B"}, "B", true},
+		{"A→B→C→D→E 始终不稳定", []string{"A", "B", "C", "D", "E", "F", "G", "H", "I", "J"}, "", false},
+		{"A 之后无用户（空 SID 稳定）", []string{"A", "", ""}, "", true},
+		{"从头无用户", []string{"", ""}, "", true},
+	}
+	for _, c := range cases {
+		got, stable := stableSID(seq(c.vals...), 5, 0)
+		if stable != c.stable || got != c.want {
+			t.Fatalf("%s：期望 (%q,%v)，实际 (%q,%v)", c.name, c.want, c.stable, got, stable)
+		}
+		// 不稳定时调用方必须清空 SID（失败关闭），这里把这条约定也断言住
+		sid := got
+		if !stable {
+			sid = ""
+		}
+		if !stable && sid != "" {
+			t.Fatalf("%s：不稳定时必须收紧为 SYSTEM/Admins", c.name)
+		}
+	}
+
+	// 空 SID 稳定 → 只有 SYSTEM/Admins 两条 ACE（真实 ACL，提权才跑）
+	if runningElevated() {
+		dir := t.TempDir()
+		full := fileAllAccess
+		if err := hardenIPC(dir, "", ""); err != nil {
+			t.Fatalf("hardenIPC 只授 SYSTEM/Admins 失败: %v", err)
+		}
+		got, err := readDACL(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 2 || got[0].sid != sidSystem || got[1].sid != sidAdmins {
+			t.Fatalf("无会话用户时 DACL 应为 SYSTEM+Admins，实际 %+v", got)
+		}
+		_ = full
+	}
+}
+

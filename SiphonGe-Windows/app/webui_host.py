@@ -35,6 +35,8 @@ import os
 import re
 import secrets
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -122,20 +124,24 @@ class _MIB_TCP6ROW_OWNER_PID(ctypes.Structure):
     ]
 
 
-def _tcp_owner_pid(client_port: int, server_port: int) -> int:
-    """按"客户端本地端口 + 服务端端口"找这条连接的属主 PID。
+MIB_TCP_STATE_ESTABLISHED = 5
 
-    注意方向：TCP 表里同一条连接有两行（服务端一行、客户端一行）。服务端那行是
-    (LocalPort=17988, RemotePort=客户端端口)，属主是 Host 自己——按这个方向查永远
-    查到 python.exe，等于把任何调用者都当成自己。必须查客户端那行
-    (LocalPort=客户端端口, RemotePort=17988)。
+
+def _tcp_owner_pid(client_addr: str, client_port: int, server_addr: str, server_port: int) -> int:
+    """按完整四元组找这条连接的客户端属主 PID。
+
+    方向很关键：TCP 表里同一条连接有两行（服务端一行、客户端一行）。服务端那行是
+    (LocalPort=Host 端口, RemotePort=客户端端口)，属主是 Host 自己——按这个方向查
+    永远查到 python.exe，等于把任何调用者都当成自己（已踩过）。这里只认
+    (LocalAddr=客户端地址, LocalPort=客户端端口, RemoteAddr=Host 地址, RemotePort=Host 端口)
+    且状态为 ESTABLISHED 的那一行；匹配不到唯一 PID 就返回 0（调用方按拒绝处理）。
     """
     if os.name != "nt":
         return 0
     try:
         iphlpapi = ctypes.WinDLL("iphlpapi.dll")
         for family in (2, 23):
-            pid = _tcp_owner_pid_family(iphlpapi, family, client_port, server_port)
+            pid = _tcp_owner_pid_family(iphlpapi, family, client_addr, client_port, server_addr, server_port)
             if pid:
                 return pid
         return 0
@@ -143,7 +149,21 @@ def _tcp_owner_pid(client_port: int, server_port: int) -> int:
         return 0
 
 
-def _tcp_owner_pid_family(iphlpapi, family: int, client_port: int, server_port: int) -> int:
+def _addr_bytes(addr: str, family: int) -> bytes:
+    """把地址转成与 TCP 表可比对的原始字节；失败返回空 bytes。"""
+    a = (addr or "").split("%", 1)[0]
+    if not a:
+        return b""
+    try:
+        if family == 2:
+            return socket.inet_aton(a)
+        return socket.inet_pton(socket.AF_INET6, a)
+    except OSError:
+        return b""
+
+
+def _tcp_owner_pid_family(iphlpapi, family: int, client_addr: str, client_port: int,
+                          server_addr: str, server_port: int) -> int:
     size = ctypes.c_ulong(0)
     iphlpapi.GetExtendedTcpTable(None, ctypes.byref(size), False, family,
                                  _TCP_TABLE_OWNER_PID_ALL, 0)
@@ -156,17 +176,36 @@ def _tcp_owner_pid_family(iphlpapi, family: int, client_port: int, server_port: 
         return 0
     count = ctypes.cast(buf, ctypes.POINTER(ctypes.c_ulong)).contents.value
     base = ctypes.addressof(buf) + ctypes.sizeof(ctypes.c_ulong)
+    want_local = _addr_bytes(client_addr, family)
+    want_remote = _addr_bytes(server_addr, family)
+    if not want_local or not want_remote:
+        return 0
+    pids = set()
     if family == 2:
         rows = (_MIB_TCPROW_OWNER_PID * count).from_address(base)
         for r in rows:
-            if _port_host(r.dwLocalPort) == client_port and _port_host(r.dwRemotePort) == server_port:
-                return int(r.dwOwningPid)
+            if int(r.dwState) != MIB_TCP_STATE_ESTABLISHED:
+                continue
+            if struct.pack("<L", r.dwLocalAddr) != want_local or struct.pack("<L", r.dwRemoteAddr) != want_remote:
+                continue
+            if _port_host(r.dwLocalPort) != client_port or _port_host(r.dwRemotePort) != server_port:
+                continue
+            pids.add(int(r.dwOwningPid))
+    else:
+        rows6 = (_MIB_TCP6ROW_OWNER_PID * count).from_address(base)
+        for r in rows6:
+            if int(r.dwState) != MIB_TCP_STATE_ESTABLISHED:
+                continue
+            if bytes(r.ucLocalAddr) != want_local or bytes(r.ucRemoteAddr) != want_remote:
+                continue
+            if _port_host(r.dwLocalPort) != client_port or _port_host(r.dwRemotePort) != server_port:
+                continue
+            pids.add(int(r.dwOwningPid))
+    pids.discard(0)
+    if len(pids) != 1:
+        # 0 条 = 查不到；多条 = 端口/地址碰撞，宁可拒绝也不猜
         return 0
-    rows6 = (_MIB_TCP6ROW_OWNER_PID * count).from_address(base)
-    for r in rows6:
-        if _port_host(r.dwLocalPort) == client_port and _port_host(r.dwRemotePort) == server_port:
-            return int(r.dwOwningPid)
-    return 0
+    return pids.pop()
 
 
 def _session_of_pid(pid: int) -> int:
@@ -245,15 +284,42 @@ def _peer_debug(msg: str) -> None:
         pass
 
 
-def caller_sid_allowed(client_port: int, server_port: int) -> tuple[bool, str]:
-    pid = _tcp_owner_pid(client_port, server_port)
-    sid = _sid_of_pid(pid) if pid else ""
-    sess = _session_of_pid(pid) if pid else -1
-    mine = _session_of_pid(os.getpid())
-    detail = f"pid={pid or '-'} sid={sid or '-'} session={sess}"
+def _own_session() -> int:
+    return _session_of_pid(os.getpid())
+
+
+# 故障注入只用于测试"取不到身份时必须拒绝"，只会让判定更严格，不会放松：
+#   SIPHONGE_HOST_FAULT=peer-pid,peer-sid,peer-session,own-session（逗号分隔，可组合）
+_FAULTS = {x.strip() for x in (os.environ.get("SIPHONGE_HOST_FAULT") or "").split(",") if x.strip()}
+
+
+def _fault(name: str) -> bool:
+    return name in _FAULTS
+
+
+def peer_decision(sid: str, peer_session: int, own_session: int, allowed: set) -> tuple[bool, str]:
+    """纯判定：任何一项拿不到都必须拒绝（失败关闭）。"""
     if not sid:
-        _peer_debug(f"ports={client_port}/{server_port} {detail} deny=no-sid")
-        return False, detail + " (无法确定调用者身份)"
+        return False, "无法确定调用者 SID"
+    if peer_session < 0:
+        return False, "无法确定调用者会话"
+    if own_session < 0:
+        return False, "无法确定 Host 会话"
+    if sid not in allowed:
+        return False, "调用者 SID 不在允许列表"
+    if peer_session != own_session:
+        return False, f"会话 {peer_session} ≠ 当前会话 {own_session}"
+    return True, ""
+
+
+def caller_sid_allowed(client_addr: str, client_port: int, server_addr: str,
+                       server_port: int) -> tuple[bool, str]:
+    pid = 0 if _fault("peer-pid") else _tcp_owner_pid(client_addr, client_port, server_addr, server_port)
+    sid = "" if (not pid or _fault("peer-sid")) else _sid_of_pid(pid)
+    peer_sess = -1 if (not pid or _fault("peer-session")) else _session_of_pid(pid)
+    own_sess = -1 if _fault("own-session") else _own_session()
+    detail = f"pid={pid or '-'} sid={sid or '-'} session={peer_sess} own={own_sess}"
+
     allowed = set(ALLOWED_SIDS_FALLBACK)
     if _SID_OVERRIDE:
         allowed = {x.strip() for x in _SID_OVERRIDE.split(",") if x.strip()}
@@ -261,16 +327,13 @@ def caller_sid_allowed(client_port: int, server_port: int) -> tuple[bool, str]:
         me = _own_sid()
         if me:
             allowed.add(me)
-    ok = sid in allowed
-    # 会话必须一致：Service/Core 跑在 session 0，本地代理也能替人转发到 127.0.0.1，
-    # 只有同一交互会话里的进程才算"这台机器上正在用这个窗口的人"。
-    same_session = (sess < 0 or mine < 0 or sess == mine)
-    _peer_debug(f"ports={client_port}/{server_port} {detail} allow={ok} session_ok={same_session} allowset={sorted(allowed)}")
-    if ok and same_session:
+
+    ok, why = peer_decision(sid, peer_sess, own_sess, allowed)
+    _peer_debug(f"peer={client_addr}:{client_port}->{server_addr}:{server_port} {detail} allow={ok}"
+                + ("" if ok else f" reason={why}") + f" allowset={sorted(allowed)}")
+    if ok:
         return True, detail
-    if ok and not same_session:
-        return False, detail + f" (会话 {sess} ≠ 当前会话 {mine})"
-    return False, detail + " (不在允许列表)"
+    return False, detail + f" ({why})"
 
 
 # ---------------- 配置读取（与 app/main.py 同口径，只认两行） ----------------
@@ -1174,8 +1237,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(403, {"message": "缺少实例令牌（只允许当前控制台窗口操作）"})
             # 再按真实 TCP 连接校验调用者令牌 SID：令牌可被本机其他用户读到，SID 不会说谎。
             if method != "GET":
-                ok, detail = caller_sid_allowed(self.client_address[1],
-                                                self.server.server_address[1])
+                ok, detail = caller_sid_allowed(self.client_address[0], self.client_address[1],
+                                                self.server.server_address[0], self.server.server_address[1])
                 if not ok:
                     return self._json(403, {"message": "调用者身份不被允许", "detail": detail})
             return self._host(method, path)

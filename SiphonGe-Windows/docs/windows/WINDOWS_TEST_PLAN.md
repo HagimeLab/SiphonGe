@@ -394,3 +394,40 @@ C:\go\bin\go.exe test ./cmd/siphonge-svc/ -count=1 -run 'TestExactDACLWhitelist|
 
 **未覆盖**：真实注销/快速切换的会话事件（需人工中断当前会话）、IPv6 `::1` 调用者路径、同一用户下被入侵进程（权限模型固有边界）。
 
+
+
+### 10.15 失败关闭用例（aclx3）
+
+| 编号 | 场景 | 断言 | 结果 |
+| --- | --- | --- | --- |
+| H1 | 合法 SID + 相同会话 | 允许 | PASS（单测） |
+| H2 | Administrators + 相同会话 | 允许 | PASS |
+| H3 | 合法 SID + 不同会话 | 403 | PASS |
+| H4 | 合法 SID + 调用者会话未知(-1) | 403 | PASS |
+| H5 | 合法 SID + Host 会话未知(-1) | 403 | PASS |
+| H6 | PID 取不到 | 403 | PASS |
+| H7 | SID 取不到 | 403 | PASS |
+| H8 | 陌生 SID | 403 | PASS |
+| N0 | 关闭故障注入，原用户暂存 | 200（对照） | PASS |
+| F1 | SIPHONGE_HOST_FAULT=own-session | 403 "无法确定 Host 会话" | PASS |
+| F2 | peer-session | 403 "无法确定调用者会话" | PASS |
+| F3 | peer-sid | 403 "无法确定调用者 SID" | PASS |
+| F4 | peer-pid | 403 "无法确定调用者 SID" | PASS |
+| G1 | stableSID：A,A | 授权 A | PASS |
+| G2 | A,B,B | 授权 B | PASS |
+| G3 | A,B,C,D,E,F,G,H,I,J | 不稳定 → 只用 SYSTEM/Admins | PASS |
+| G4 | A,空,空 | 稳定为空 → 只用 SYSTEM/Admins | PASS |
+| G5 | 空 SID 稳定后的真实目录 ACL | 恰好 SYSTEM+Admins 两条 ACE | PASS（提权） |
+| T1 | TCP 表匹配 | 四元组 + ESTABLISHED + 唯一 PID，否则返回 0 | 代码路径 + 真实请求验证 |
+
+跑法：
+```
+python -m unittest discover -s SiphonGe-Windows\build -p "test_host_peer.py" -t SiphonGe-Windows\build -v
+C:\go\bin\go.exe test ./cmd/siphonge-svc/ -count=1 -run 'TestExactDACLWhitelist|TestStableSID|TestNormalizeTxSHA' -v
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\test-config-ui.ps1
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\test-crossaccount.ps1 -Port 17988   # 需管理员 + Host 已运行
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\test-session-acl.ps1                # 需管理员
+```
+
+**未覆盖**：真实注销/快速切换的 SCM 事件序列、IPv6 `::1` 真实连接、开机未登录场景。
+

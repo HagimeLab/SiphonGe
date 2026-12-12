@@ -21,6 +21,7 @@ import (
 	"log"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -224,29 +225,75 @@ func fileExists(p string) bool {
 // refreshIPCAcl 在会话变化时按新的交互用户重建 DACL。
 //
 // SESSIONCHANGE 到达时会话状态可能还没稳定（注销过程中 WTSQueryUserToken 仍能
-// 拿到旧用户），所以有界重试：最多 5 次、每次 300ms，取"连续两次一致"的 SID。
+// 拿到旧用户），所以有界重试：最多 5 轮、每轮间隔 300ms，**连续两次读数一致**才算稳定。
+// 5 轮都不稳定 → 不使用任何"最后一次读到的值"，直接把 DACL 收紧到 SYSTEM/Admins
+// （失败关闭），并安排后台重新核对，稳定后再授权当前控制台用户。
 func refreshIPCAcl() {
 	if ipcDirPath == "" || !runningElevated() {
 		return
 	}
-	sid := ""
-	for i := 0; i < 5; i++ {
-		first := activeConsoleUserSID()
-		time.Sleep(300 * time.Millisecond)
-		second := activeConsoleUserSID()
-		if first == second {
-			sid = first
-			break
-		}
-		sid = second
+	sid, stable := stableSID(ipcSIDReader, 5, 300*time.Millisecond)
+	if !stable {
+		log.Printf("session_acl_unstable：会话 SID 连续 %d 轮读数不一致，临时只保留 SYSTEM/Administrators", 5)
+		sid = ""
 	}
-	if sid == lastIPCSID {
+	if stable && sid == lastIPCSID {
 		return
 	}
 	if err := hardenIPC(ipcDirPath, ipcSockPath, sid); err != nil {
 		// 失败关闭：宁可让新会话连不上，也不留"任意用户可写 IPC"的状态。
 		log.Printf("IPC 重授权失败（会话切换）: %v", err)
+		return
 	}
+	if !stable {
+		scheduleSessionRecheck()
+	}
+}
+
+// stableSID 连续两次读数一致才认为稳定；rounds 轮都不一致返回 ("", false)。
+// 抽成纯函数是为了能确定性测试所有时序（A,A / A,B,B / A,B,C,D,E / A,空,空）。
+func stableSID(read func() string, rounds int, gap time.Duration) (string, bool) {
+	for i := 0; i < rounds; i++ {
+		first := read()
+		time.Sleep(gap)
+		second := read()
+		if first == second {
+			return first, true
+		}
+	}
+	return "", false
+}
+
+// ipcSIDReader 是 activeConsoleUserSID 的间接引用，测试里可替换成脚本化的序列。
+var ipcSIDReader = activeConsoleUserSID
+
+var rechecking int32
+
+// scheduleSessionRecheck 在"会话不稳定"之后后台重新核对；同一时间只允许一个在跑。
+func scheduleSessionRecheck() {
+	if !atomic.CompareAndSwapInt32(&rechecking, 0, 1) {
+		return
+	}
+	go func() {
+		defer atomic.StoreInt32(&rechecking, 0)
+		for i := 0; i < 5; i++ {
+			time.Sleep(2 * time.Second)
+			sid, stable := stableSID(ipcSIDReader, 3, 300*time.Millisecond)
+			if !stable {
+				continue
+			}
+			if sid == lastIPCSID {
+				return
+			}
+			if err := hardenIPC(ipcDirPath, ipcSockPath, sid); err != nil {
+				log.Printf("IPC 会话授权恢复失败: %v", err)
+				return
+			}
+			log.Printf("IPC 会话授权已恢复：%s", sid)
+			return
+		}
+		log.Printf("session_acl_unstable：后台重新核对 5 次仍未稳定，继续只保留 SYSTEM/Administrators")
+	}()
 }
 
 // hardenSnapshot 给事务快照文件本身设置精确 DACL（只有 SYSTEM/Administrators）。
