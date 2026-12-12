@@ -48,6 +48,25 @@ type ipcStatus struct {
 		Blocked bool   `json:"blocked"`
 		Reason  string `json:"reason,omitempty"`
 	} `json:"recovery"`
+	// Versions 让宿主判断兼容性：协议版本不一致要报"不兼容"，不能当成服务离线。
+	Versions struct {
+		Service     string `json:"service_version"`
+		Build       string `json:"build_version"`
+		Core        string `json:"core_version,omitempty"`
+		StateSchema int    `json:"state_schema_version"`
+		IPCProtocol int    `json:"ipc_protocol_version"`
+	} `json:"versions"`
+	// Readiness 明确区分三件事：服务起来了 / 内核起来了 / 网络出口真的可用。
+	// SCM 显示 RUNNING 只说明第一件，把这个当"代理正常"是上一版本最误导用户的地方。
+	Readiness struct {
+		ServiceUp   bool     `json:"service_up"`
+		CoreReady   bool     `json:"core_ready"`
+		ProxyOurs   bool     `json:"proxy_ours"`
+		TunOn       bool     `json:"tun_on"`
+		EgressReady bool     `json:"egress_ready"`
+		Level       string   `json:"level"` // ready / degraded / blocked / stopped
+		Reasons     []string `json:"reasons,omitempty"`
+	} `json:"readiness"`
 }
 
 func (h *handler) status() ipcStatus {
@@ -95,8 +114,47 @@ func (h *handler) status() ipcStatus {
 		st.State.Dir = store.dir
 		st.State.SysProxy = store.sysproxySnapshotInfo()
 	}
+
+	st.Versions.Service = serviceVersion
+	st.Versions.Build = buildVersion
+	st.Versions.Core = st.Core.Version
+	st.Versions.StateSchema = stateVersion
+	st.Versions.IPCProtocol = ipcProtocolVersion
+
+	st.Readiness.ServiceUp = st.Service.Running
+	st.Readiness.CoreReady = st.Core.Reachable && st.Core.MixedPort > 0
+	st.Readiness.ProxyOurs = st.SysProxy.Ours
+	st.Readiness.TunOn = st.Core.TUN
+	reasons := []string{}
+	if st.Recovery.Blocked {
+		reasons = append(reasons, "配置恢复受阻，未接管系统代理")
+	}
+	if !st.CoreReachableOK() {
+		reasons = append(reasons, "内核控制面不可达")
+	} else if st.Core.MixedPort == 0 {
+		reasons = append(reasons, "内核端口未知")
+	}
+	if st.Readiness.CoreReady && !st.Readiness.ProxyOurs && !st.Readiness.TunOn {
+		reasons = append(reasons, "系统代理未指向本服务且 TUN 未开启")
+	}
+	st.Readiness.Reasons = reasons
+	st.Readiness.EgressReady = st.Readiness.CoreReady && !st.Recovery.Blocked &&
+		(st.Readiness.ProxyOurs || st.Readiness.TunOn)
+	switch {
+	case !st.Service.Running:
+		st.Readiness.Level = "stopped"
+	case st.Recovery.Blocked:
+		st.Readiness.Level = "blocked"
+	case st.Readiness.EgressReady:
+		st.Readiness.Level = "ready"
+	default:
+		st.Readiness.Level = "degraded"
+	}
 	return st
 }
+
+// CoreReachableOK 只是把 Core.Reachable 读成一个短名字，避免上面那行太长。
+func (s *ipcStatus) CoreReachableOK() bool { return s.Core.Reachable }
 
 func proxyAddrOf(port int) string { return "127.0.0.1:" + strconv.Itoa(port) }
 

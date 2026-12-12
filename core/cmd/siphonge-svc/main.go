@@ -303,10 +303,12 @@ func (h *handler) start() error {
 
 	// 4. 等内核把端口监听起来再改系统代理，避免出现"代理已设、内核没起"的空窗。
 	//    端口不猜：问内核要 /configs 里的真实值（面板可能已经热改过）。
+	//    拿不到端口就**不设代理**：拿 -mixed 兜底等于把用户指向一个可能没人在听的端口，
+	//    服务在跑、代理在指、网络不通——这是最难排查的一种"假运行"。
 	port := h.waitCorePortLocked(10 * time.Second)
 	if port == 0 {
-		log.Printf("警告：10 秒内没拿到内核真实端口，回退用 -mixed=%d", opt.mixed)
-		port = opt.mixed
+		log.Printf("警告：10 秒内内核未就绪，跳过系统代理设置（服务保持 degraded，等 GUI/下次重启处理）")
+		return nil
 	}
 
 	if h.recoverBlocked {
@@ -530,26 +532,34 @@ func logDir() string { return filepath.Join(os.Getenv("ProgramData"), "SiphonGe"
 
 // cleanupResidue 供 -cleanup 使用：还原到快照；没有快照就关掉指向我们的代理。
 func cleanupResidue() {
+	if err := cleanupResidueErr(); err != nil {
+		log.Fatalf("%v", err)
+	}
+}
+
+// cleanupResidueErr 是 cleanupResidue 的可返回版本，卸载流程要据此决定能否删除服务。
+func cleanupResidueErr() error {
 	if st, err := store.loadSysproxy(); err == nil {
 		if err := sysproxy.Restore(st); err != nil {
-			log.Fatalf("还原失败: %v", err)
+			return fmt.Errorf("按快照还原系统代理失败: %w", err)
 		}
 		fmt.Println("已按快照还原系统代理")
-		return
+		return nil
 	}
 	cur, err := sysproxy.Snapshot()
 	if err != nil {
-		log.Fatalf("读取系统代理失败: %v", err)
+		return fmt.Errorf("读取系统代理失败: %w", err)
 	}
 	if cur.ProxyEnable == 1 && cur.ProxyServer != "" {
 		cur.ProxyEnable = 0
 		if err := sysproxy.Restore(cur); err != nil {
-			log.Fatalf("关闭系统代理失败: %v", err)
+			return fmt.Errorf("关闭系统代理失败: %w", err)
 		}
 		fmt.Println("已关闭系统代理（无快照，按残留处理）")
-		return
+		return nil
 	}
 	fmt.Println("没有残留，无需处理")
+	return nil
 }
 
 func installService(exe string) error {
@@ -578,7 +588,9 @@ func installService(exe string) error {
 	s, err := m.CreateService(serviceName, exe, mgr.Config{
 		DisplayName: "SiphonGe Proxy Core",
 		Description: "SiphonGe 代理内核守护进程：崩溃自愈、关机/停服自动还原系统代理",
-		StartType:   mgr.StartAutomatic,
+		// 保持 demand（手动）：开机自动启动意味着"没人登录也改系统网络"，
+		// 在真实验证开机网络恢复（Core 起不来时不自锁）之前不设 Automatic。
+		StartType: mgr.StartManual,
 	}, args...)
 	if err != nil {
 		return err
@@ -593,6 +605,12 @@ func installService(exe string) error {
 	return nil
 }
 
+// uninstallService 是"能安全卸载才卸载"的流程，而不是"删掉服务再说"。
+//
+// 卸载是唯一一个会永久带走控制面的操作：服务删了，TUN 还开着、代理还指着
+// 127.0.0.1:17890 的机器就只剩手动改注册表这一条路。所以这里先停服、再逐项
+// 回读确认（代理不再是我们的、tun.state=false、没有残留内核），有一项不成立
+// 就**中止删除**并把状态目录留在原地，让用户/安装器能修好再重来。
 func uninstallService() error {
 	m, err := mgr.Connect()
 	if err != nil {
@@ -604,9 +622,64 @@ func uninstallService() error {
 		return fmt.Errorf("服务不存在: %w", err)
 	}
 	defer s.Close()
-	// 卸载前先停服并还原代理
-	_, _ = s.Control(svc.Stop)
-	time.Sleep(1 * time.Second)
-	cleanupResidue()
-	return s.Delete()
+
+	// 1. 停服：等 SCM 真的到 STOPPED 再往下，避免"服务还在收尾时抢着清网络"。
+	if st, err := s.Query(); err == nil && st.State != svc.Stopped {
+		if _, err := s.Control(svc.Stop); err != nil {
+			return fmt.Errorf("停止服务失败（%v），中止卸载：服务仍在运行，现在删除会留下无人管理的系统代理", err)
+		}
+		if err := waitServiceStopped(s, 30*time.Second); err != nil {
+			return fmt.Errorf("%w，中止卸载（状态目录已保留）", err)
+		}
+	}
+
+	// 2. 还原系统代理（快照优先；无快照则只关掉指向我们的那份）。
+	if err := cleanupResidueErr(); err != nil {
+		return fmt.Errorf("系统代理恢复失败: %v；已中止卸载并保留状态目录 %s，修复后重新执行 -uninstall", err, store.dir)
+	}
+
+	// 3. 回读核对：代理不再指向本服务、TUN 状态文件确认关闭。
+	problems := []string{}
+	if cur, err := sysproxy.Snapshot(); err != nil {
+		problems = append(problems, "读取系统代理失败: "+err.Error())
+	} else if sysproxy.IsOurs(cur, proxyAddr()) || (cur.ProxyEnable == 1 && strings.Contains(cur.ProxyServer, "127.0.0.1:"+fmt.Sprint(opt.mixed))) {
+		problems = append(problems, fmt.Sprintf("系统代理仍指向本服务（%s）", cur.ProxyServer))
+	}
+	if err := verifyTunDisabled(opt.tunState); err != nil {
+		// tun.state 不存在等价于"从未开启过"，不算问题。
+		if _, statErr := os.Stat(opt.tunState); statErr == nil {
+			problems = append(problems, "TUN 未确认关闭: "+err.Error())
+		}
+	}
+	if _, err := os.Stat(store.configTxPath()); err == nil {
+		problems = append(problems, "存在未完成的配置事务（"+store.configTxPath()+"）")
+	}
+	if len(problems) > 0 {
+		return fmt.Errorf("卸载中止：%s；状态目录 %s 与恢复依据已保留，请先执行 -cleanup 或手工处理后重试",
+			strings.Join(problems, "；"), store.dir)
+	}
+
+	// 4. 只有全部核对通过才删服务。状态目录一律不删：
+	//    它是用户配置、last-good 和故障证据所在，卸载程序没有资格替用户清空。
+	if err := s.Delete(); err != nil {
+		return fmt.Errorf("删除服务失败: %w（状态目录 %s 已保留）", err, store.dir)
+	}
+	fmt.Printf("已卸载服务 %s；状态目录保留在 %s\n", serviceName, store.dir)
+	return nil
+}
+
+// waitServiceStopped 轮询 SCM 直到服务进入 STOPPED。
+func waitServiceStopped(s *mgr.Service, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		st, err := s.Query()
+		if err != nil {
+			return fmt.Errorf("查询服务状态失败: %w", err)
+		}
+		if st.State == svc.Stopped {
+			return nil
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	return fmt.Errorf("%v 内服务未停止", timeout)
 }
