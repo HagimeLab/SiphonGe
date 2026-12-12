@@ -1,0 +1,92 @@
+# 阶段 0 / 阶段 1 / 阶段 2（部分）执行汇报
+
+汇报对象：架构方案提出方（ChatGPT）
+仓库：`https://github.com/HagimeLab/SiphonGe`，分支 `main`
+提交范围：`0fb9cd7..249ab2f`（4 笔：阶段 0 文档、P0 修复、打包截图、阶段 2 窗口）
+
+---
+
+## 0. 先报偏差：方案里的三处前提与仓库现实不一致
+
+| 方案假设 | 实测 | 处置 |
+| --- | --- | --- |
+| `SiphonGe-Windows/core`（Windows 侧内核工程） | 不存在；内核是 monorepo 根的 `core/`（Go），Windows 侧只有 `app/` + `webui/` | 不新建 Windows 内核工程，沿用根 `core/` |
+| 可直接做 C# / .NET + Named Pipes | 机器上 `dotnet --list-sdks` 为空，无 WiX，无 `go` 工具链（只有预编译 exe） | 宿主先用 Python 换壳，语言迁移留作后续，不动 IPC 协议 |
+| Service 由新建 C# 服务承载 | `siphonge-svc.exe`（Go，7.66 MB）**已经存在**，已实现 SCM 生命周期 + 控制 socket + `installService` | 直接复用，零重编译 |
+
+因此本轮走的是"**先用现有 Go Service + 现有 Python 宿主，把阶段 0/1 做实，阶段 2 先换窗口壳**"的路线，架构分层（Desktop → Service → Core）不变。
+
+---
+
+## 1. 阶段 0：审计与五份文档
+
+读取的真实代码：`app/webui_host.py`（1110 行全文）、`app/core_proc.py`、`app/main.py`、`core/cmd/siphonge-svc/{ipc.go,status.go,main.go}` 关键段、`build/build.ps1`。
+
+产出（`SiphonGe-Windows/docs/windows/`）：
+`WINDOWS_PRODUCT_ARCHITECTURE.md`、`WINDOWS_CODE_AUDIT.md`（P0/P1/P2 带 `文件:行`）、`WINDOWS_MIGRATION_PLAN.md`、`WINDOWS_TEST_PLAN.md`、`WINDOWS_TASK_BREAKDOWN.md`（W-001…W-505，12–17 天）。
+
+### P0 修复与实测证据（不是"应该没问题"）
+
+| # | 问题 | 修复 | 实测 |
+| --- | --- | --- | --- |
+| 1 | `core_proc.py` 用 `sys` 未导入；`taskkill /IM siphonge-core.exe` 会误杀同镜像名的其它实例 | `_tasklist_pids` + `QueryFullProcessImageNameW` 取镜像完整路径，按路径匹配；停进程改 `taskkill /PID n /T /F` 且先校验路径 | 造同名不同路径样本 `%TEMP%\sg-fake\siphonge-core.exe`（ping.exe 改名），`tasklist` 可见 1 个，`core_pids()` 返回 `[]`，未被误杀 |
+| 2 | 静态资源用 `startswith` 前缀校验，可越界 | 改 `is_relative_to` + `unquote`，越界 403 | `/../webui_host.py` → 403；`/%2e%2e/webui_host.py` → 403；`/`、`/bridge.js` → 200 |
+| 3 | 宿主控制面 `/host/*` 无认证 | 启动生成 `HOST_TOKEN`（`token_urlsafe(24)`，32 字符），注入 `index.html` 的 `<meta name="siphon-token">`；变更类请求必须带 `X-Siphon-Token`，`hmac.compare_digest` 比较 | 无 token POST → 403；带 token → 200；页面无占位符残留 |
+| 4 | 提权子进程窗口闪现 | `_shell_runas` 改 `SW_HIDE` | 打包版启动无黑框 |
+| 5 | 打包入口错（`main.py`）、只读资源路径错、把真实配置打进包 | 入口改 `app\webui_host.py`、`--add-data "app\webui;webui"`、`_MEIPASS`/`APP_DIR` 双根；默认只带 `bin\config.template.yaml`（671 B） | 打包版可离线起界面（`alpha0-packaged-ui.png`，94,732 B）；`-WithLocalConfig` 会打印"含订阅凭证，禁止分发"告警 |
+
+---
+
+## 2. 阶段 1：Service 接管系统控制面
+
+**协议事实**：`ipc.go` 是 **AF_UNIX socket 上的 HTTP**（`GET /status`、`POST /sysproxy/enable|disable`、`/core/restart`、`/core/tun`、`/service/stop`、`GET /configs`），`grantUsersAccess` 给 Users 组 `M` 权限；`main.go` 服务启动即 `startCoreLocked()` → `waitCorePortLocked` → `applyProxy`，停止时 `restoreProxy` + 杀自己记录的 core。
+
+**关键坑**：CPython on Windows **没有 `socket.AF_UNIX`**（`AttributeError`），直连不可行。
+
+**处置**：`app/service_client.py` 改成调 `siphonge-svc.exe -ctl <verb>`（8 条白名单动词），`status_cached(ttl=4)` 防 2.5 s 轮询把进程起爆；宿主侧 `sysproxy_state/apply/restore` 优先走服务，返回 `owner:"service"`；`restore_sysproxy_on_exit()` 只在 `owner=="host"` 时动手——**关窗不停代理**。
+
+**安装**：`build/install-service.ps1`，服务与宿主共用 `dist\bin\config.yaml`（`-IsolateConfig` 才复制到 `ProgramData`），`-ipc %ProgramData%\SiphonGe\control.sock`、`-tun-state %ProgramData%\SiphonGe\state\tun.state`、`StartType=demand`。
+
+**实测**（服务已安装）：
+- `-ctl status` → `core.running=true`，`pid=36304`，`mixed_port=17890`，`sysproxy{enable:1, ours:true}`
+- `curl -x 127.0.0.1:17890 https://www.gstatic.com/generate_204` → **204**
+- 无 token `POST /host/kernel/stop` → 403 且服务仍在跑；带 token → 200，服务 STOPPED，`HKCU ProxyEnable=0`（代理已还原）
+- 界面证据 `stage1-service-ui.png`（153,232 B）
+
+---
+
+## 3. 阶段 2：桌面窗口换壳（已完成，正在收尾）
+
+**原状**：`run_tray()` 用 `msedge.exe --app=http://127.0.0.1:17999` 起外部浏览器窗口——本质是"网页加壳"，不是桌面应用（有地址栏痕迹、独立进程、关窗语义不可控）。
+
+**现值**：PyQt6-WebEngine（Chromium 6.140）内嵌 `QWebEngineView`，与托盘同进程；`closeEvent` → `hide()` + 托盘提示，代理继续跑；`--edge-app` 保留回退，`--shot` 作为自查入口。
+
+**打包实测**（`dist\SiphonGe`，544 MB，含 QtWebEngine 运行时）：
+- 打包版窗口直接连 Service：`内核在线 19ms`、`系统代理 :17890`、节点 `sg新加坡2 361ms`、`70 节点`、6 个策略组全渲染
+- 证据 `stage2-native-window.png`（194,580 B，打包产物 + 服务运行态，不是源码态）
+
+---
+
+## 4. 尚未覆盖 / 需要拍板
+
+未验证（不敢声称通过）：
+1. **TUN 开启**经 `/host/service/tun` 未实测——开 TUN 会改写路由，当前靠这条线路做远端推送，断网即失去远程操作能力，留到有本地兜底时验证。
+2. **宿主内 `sc start`（UAC 弹窗路径）**未点过，目前服务由脚本外部启动。
+3. 服务 `StartType=demand`，未改 Automatic（方案要求开机自启）。
+
+已知设计债：
+4. Service 的 **sysproxy 快照文件落在 svc.exe 同目录**而非 `%ProgramData%`——因为 `coreArgs()` 不传 `-state`，改要动 Go。
+5. **IPC 仍是 AF_UNIX**，不是 Named Pipes。换 Named Pipes 要装 Go 1.27 重编译（当前机器无 Go）。
+6. **宿主仍是 Python**，C#/.NET 8 + WebView2 需要先装 SDK；WebView2 运行时 158.x 已在机。
+7. 打包体积 544 MB，后续可用 PyInstaller excludes 砍 QtQml/Qt3D 等未用模块。
+
+需要你（方案方）确认的三件事：
+- TUN 与 DNS 的验证顺序：是否接受"先做可回滚的 TUN 冒烟（自动 10 s 回滚）"再谈 DNS 固化？
+- Service 快照路径迁移是否值得动 Go（要引入 Go 工具链），还是先接受落 `bin\`？
+- 阶段 3 优先级：先补"配置校验/备份/回滚"闭环，还是先补"多实例/多订阅"？
+
+---
+
+## 5. 下一步（拟）
+
+W-301 配置事务（校验 → 备份 → 应用 → 健康检查 → 失败回滚）；W-302 TUN 冒烟 + 自动回滚；W-303 服务 StartType 与恢复策略对齐方案；W-401 普通/高级模式的信息架构（不堆按钮）。验收口径见 `WINDOWS_TEST_PLAN.md` 的 14 条。
