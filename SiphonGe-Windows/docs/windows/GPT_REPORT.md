@@ -610,3 +610,35 @@ dns.nameserver: https://<img src=x onerror=alert(1)>.example/dns-query
 - 会话切换只在代码层接了 `SERVICE_CONTROL_SESSIONCHANGE`，**没有做注销/切换的实机演练**（需要真实注销当前用户）。
 - 打包后的 WebView2/PyQt 原生窗口里候选卡/事务面板仍未人工点击（同 egress1、candfix1）。
 - `recovery_blocked` 真机强制复现仍未做；`-ctl`（管理员 CLI）走 IPC 时依赖 Administrators ACE，只做了 ACL 回读，未单独跑 CLI 用例集。
+
+#### 9.12.6 补证过程中挖出三个真 bug（已修，均在 ipcacl5）
+
+这一轮不是"再加一道检查"，而是有三处代码在**假装防护**，实测才暴露：
+
+1. **`runningElevated()` 对 LocalSystem 返回 false。**
+   UAC 的 TokenElevation 只对交互式管理员有意义；服务以 SYSTEM 运行时该值是 0，
+   于是 `ensureTxSnapshotDir()` / `store.ensure()` 里"提权才收紧 ACL"的分支被静默跳过。
+   实测症状：服务是 SYSTEM，`state\tx-snapshots` 仍是 `BUILTIN\Users:(I)(OI)(CI)(R)`。
+   修法：`runningElevated()` 增加"令牌用户 == S-1-5-18 视为提权"。
+
+2. **`store.ensure()` 每次配置事务前执行 `icacls <state>\* /reset /T`，把子目录 ACL 打回继承。**
+   快照目录原先放在 `state\tx-snapshots`，前一次收紧过的 ACL 会被下一次事务的 reset 抹掉，
+   Users 又能读到失败事务留下的快照（里面是候选配置原文，可能含订阅凭证）。
+   修法：快照目录移出 state，改为 `C:\ProgramData\SiphonGe\tx-snapshots`（`txSnapshotDir()` 的父目录取
+   `filepath.Dir(store.dir)`），不再受 reset 影响；启动时与每次事务前都收紧并回读校验。
+   旧的 `state\tx-snapshots`（含本轮 7 个测试快照）已清理。
+
+3. **Service 侧 `/config/transaction` 之前允许空 sha256。**
+   Host 层堵住了，但直连 IPC（管理员 CLI）仍能"诊断 A、执行 B"。现在 Service 也强制要求，
+   由 `normalizeTxSHA()` 统一校验（空/长度≠64/非十六进制一律 400），并加了单测 7 组断言
+   （`TestNormalizeTxSHA`）。
+
+实机证据（ipcacl5，17:00）：
+```
+icacls C:\ProgramData\SiphonGe\tx-snapshots   →  Access is denied（非管理员）
+icacls C:\ProgramData\SiphonGe\control.sock   →  用户 SID:(M) + Administrators:(F) + SYSTEM:(F)
+test-config-ui.ps1                            →  12/12 PASS（config-tx-20261212-170036.json）
+Go 单测                                        →  ok（含 TestNormalizeTxSHA / TestSnapshotCandidate*）
+```
+未验证：IPv6 回环的调用者识别代码路径已写（先 IPv4 表再 AF_INET6 表），但 Host 只监听 127.0.0.1，
+没有真实的 ::1 连接可测，标为未验证而不是 PASS。

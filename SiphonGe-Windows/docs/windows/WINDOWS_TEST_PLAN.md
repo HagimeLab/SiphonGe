@@ -342,3 +342,16 @@ Go 单测：72 项全 PASS，新增 `TestSnapshotCandidateRejectsChangedContent`
 回归口径：`test-config-ui.ps1` 12/12（`config-tx-20261212-164825/165040/165506.json`），Go 单测 72 项 ok。
 
 **未覆盖**：第二低权账户真实连接被拒、注销/切换会话后的重授权、管理员 `-ctl` 全量用例集。
+
+### 10.13 五个真 bug 的回归锚点（ipcacl5）
+
+| 缺陷 | 触发条件 | 断言 |
+| --- | --- | --- |
+| SYSTEM 被判为非提权 | 服务以 LocalSystem 启动 | 启动日志无"非提权，跳过 ACL 收紧"；`tx-snapshots` 非管理员读被拒 |
+| state\* reset 打回继承 | 每次配置事务前 store.ensure() | 事务后 `icacls tx-snapshots` 仍无 `(I)`、无 Users |
+| Service 允许空 sha | 直连 IPC POST /config/transaction 传空/坏 sha | 400；`TestNormalizeTxSHA` 7 组 |
+| Host 允许空 sha | /host/config/apply 不带 sha256 | 400 |
+| 真实竞态 | 暂存 A→磁盘改 B→用 shaA 提交 | result=failed、活动配置 sha 不变（CFG11） |
+
+跑法：`pwsh -NoProfile -ExecutionPolicy Bypass -File .\test-config-ui.ps1`；
+`C:\go\bin\go.exe test ./cmd/siphonge-svc/ -count=1`。
