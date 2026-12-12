@@ -83,6 +83,10 @@ pub fn svc_exe(cfg: &Path) -> PathBuf {
 }
 
 /// 调 `-ctl <verb>`，解析 stdout JSON。失败返回中文原因（页面直接展示）。
+///
+/// stdout/stderr 必须由独立线程吃掉：`-ctl config-diagnostics` 这类命令会输出
+/// 几十 KB，管道缓冲区（约 4KB）写满后子进程就卡在 write 上，而主线程在
+/// `try_wait` 里等它退出 —— 双方互等，最终表现为"每次都超时"。
 pub fn ctl(exe: &Path, verb: &str, timeout: Duration) -> Result<Value, String> {
     if !exe.is_file() {
         return Err(format!("缺少服务二进制：{}", exe.display()));
@@ -96,7 +100,13 @@ pub fn ctl(exe: &Path, verb: &str, timeout: Duration) -> Result<Value, String> {
     cmd.creation_flags(CREATE_NO_WINDOW);
 
     let mut child = cmd.spawn().map_err(|e| format!("启动 -ctl 失败：{e}"))?;
+    let out_pipe = child.stdout.take();
+    let err_pipe = child.stderr.take();
+    let out_h = std::thread::spawn(move || drain(out_pipe));
+    let err_h = std::thread::spawn(move || drain(err_pipe));
+
     let deadline = Instant::now() + timeout;
+    let mut timed_out = false;
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
@@ -104,26 +114,48 @@ pub fn ctl(exe: &Path, verb: &str, timeout: Duration) -> Result<Value, String> {
                 if Instant::now() > deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(format!("-ctl {verb} 超时（{}s）", timeout.as_secs()));
+                    timed_out = true;
+                    break;
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
-            Err(e) => return Err(format!("-ctl {verb} 等待失败：{e}")),
+            Err(e) => {
+                let _ = child.kill();
+                return Err(format!("-ctl {verb} 等待失败：{e}"));
+            }
         }
     }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("-ctl {verb} 读取输出失败：{e}"))?;
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    // 子进程已退出/被杀，读取线程会读到 EOF 并返回；这里必须有界，避免残留句柄。
+    let stdout = out_h.join().unwrap_or_default();
+    let stderr = err_h.join().unwrap_or_default();
+    if timed_out {
+        return Err(format!("-ctl {verb} 超时（{}s）", timeout.as_secs()));
+    }
+
+    let text = String::from_utf8_lossy(&stdout).trim().to_string();
+    let status_ok = child
+        .try_wait()
+        .ok()
+        .flatten()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !status_ok {
+        let err = String::from_utf8_lossy(&stderr).trim().to_string();
         let msg = if err.is_empty() { text } else { err };
-        return Err(format!("-ctl {verb} 退出码 {}：{}", out.status.code().unwrap_or(-1), truncate(&msg, 400)));
+        return Err(format!("-ctl {verb} 失败：{}", truncate(&msg, 400)));
     }
     if text.is_empty() {
         return Ok(Value::Null);
     }
     serde_json::from_str(&text).map_err(|e| format!("-ctl {verb} 输出不是 JSON：{e}"))
+}
+
+fn drain<R: std::io::Read>(pipe: Option<R>) -> Vec<u8> {
+    let mut buf = Vec::new();
+    if let Some(mut p) = pipe {
+        let _ = std::io::Read::read_to_end(&mut p, &mut buf);
+    }
+    buf
 }
 
 /// 从 config.yaml 的 `tun:` 块取 device/mtu/stack（只按缩进认，够用）。

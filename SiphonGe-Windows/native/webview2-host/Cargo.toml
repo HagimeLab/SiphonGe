@@ -1,8 +1,8 @@
 [package]
 name = "siphonge-shell"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "SiphonGe WebView2 minimal native host prototype (verification only)"
+description = "SiphonGe Windows 原生宿主（WebView2 + 托盘 + 命名管道控制）"
 
 [[bin]]
 name = "siphonge-shell"
@@ -13,12 +13,28 @@ serde_json = "1"
 tao = "0.30"
 wry = "0.47"
 raw-window-handle = "0.6"
+# 导航白名单要真解析 URL（host/port/scheme 分开判），前缀比较会被
+# http://127.0.0.1:PORT@evil.com 这类写法绕过。
+url = "2"
+# 订阅/候选配置的事务绑定靠 sha256（与服务端 normalizeTxSHA 对齐）。
+sha2 = "0.10"
+tray-icon = "0.19"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",
   "Win32_Security",
+  "Win32_Security_Cryptography",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Registry",
+  "Win32_Networking_WinHttp",
+  "Win32_Graphics_Dwm",
+  "Win32_System_IO",
+  "Win32_System_Pipes",
   "Win32_System_Threading",
+  "Win32_System_LibraryLoader",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
 ] }
 

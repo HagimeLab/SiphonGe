@@ -1,0 +1,14 @@
+# 为什么要有这个文件：
+#   1) crate 源固定走 rsproxy 镜像——crates.io 直连在这台机器上会 "transfer too slow"，
+#      而 x11-dl 之类的大包在没有镜像时基本下不来。
+#   2) GNU 工具链必须静态链接：默认会依赖 libgcc_s_seh-1.dll / libstdc++-6.dll /
+#      libwinpthread-1.dll，双击 exe 直接 0xC0000135（STATUS_DLL_NOT_FOUND）。
+#      发布一个"还缺三个 DLL"的宿主等于发了个坏包。
+[source.crates-io]
+replace-with = "rsproxy"
+
+[source.rsproxy]
+registry = "sparse+https://rsproxy.cn/index/"
+
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -4,7 +4,8 @@
 //!   - 只监听 127.0.0.1（随机端口）
 //!   - /api/*     要求 X-Siphon-UI: 1，服务端注入 Bearer secret 后转发到内核控制面
 //!   - /host/*    GET 只读；写操作要求 X-Siphon-Token（index.html meta 里注入的实例令牌）
-//!   - 未实现的宿主写能力一律 501 失败关闭，不给"看起来成功"的假动作
+//!   - 系统级写操作（系统代理/网卡/进程）全部经命名管道交给 SYSTEM 服务，宿主不越权
+//!   - 未知路由一律 404 失败关闭，不给"看起来成功"的假动作
 
 use std::collections::HashMap;
 use std::fs;
@@ -17,14 +18,22 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 use crate::ctl::{self, ApiCfg};
+use crate::host_ops;
+use crate::pipe_client::PipeClient;
 
 const TOKEN_PLACEHOLDER: &[u8] = b"__SG_HOST_TOKEN__";
+
+/// 单请求体上限：配置导入最大 8 MiB、其余请求远小于此；超限直接 413，绝不截断后继续解析。
+const MAX_BODY: usize = 16 * 1024 * 1024;
+/// 固定工作线程数：WebUI 只有一个页面，32 路并发足够；超过就丢弃，避免被打成线程炸弹。
+const WORKERS: usize = 32;
 
 pub struct HostCtx {
     pub token: String,
     pub webui: PathBuf,
     pub api: ApiCfg,
     pub svc_exe: PathBuf,
+    pub pipe: PipeClient,
     pub config_path: PathBuf,
     pub log_path: PathBuf,
     status_cache: Mutex<Option<(Instant, Value)>>,
@@ -37,6 +46,7 @@ impl HostCtx {
         webui: PathBuf,
         api: ApiCfg,
         svc_exe: PathBuf,
+        pipe_path: String,
         config_path: PathBuf,
         log_path: PathBuf,
     ) -> Self {
@@ -45,6 +55,7 @@ impl HostCtx {
             webui,
             api,
             svc_exe,
+            pipe: PipeClient::new(pipe_path),
             config_path,
             log_path,
             status_cache: Mutex::new(None),
@@ -96,19 +107,43 @@ pub fn start(ctx: Arc<HostCtx>, fixed_port: Option<u16>) -> std::io::Result<u16>
     let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))?;
     let port = listener.local_addr()?.port();
     std::thread::spawn(move || {
-        for conn in listener.incoming() {
-            match conn {
-                Ok(s) => {
-                    let c = ctx.clone();
-                    std::thread::spawn(move || {
-                        let _ = handle(s, c);
-                    });
+        // 有界池：队列 128 + 固定 WORKERS 个线程。连接洪峰时宁可丢掉新连接，
+        // 也不能让 page 的轮询把进程堆成上千线程。
+        let (tx, rx) = std::sync::mpsc::sync_channel::<TcpStream>(128);
+        let rx = Arc::new(Mutex::new(rx));
+        for _ in 0..WORKERS {
+            let rx = rx.clone();
+            let c = ctx.clone();
+            std::thread::spawn(move || loop {
+                let job = {
+                    match rx.lock() {
+                        Ok(g) => g.recv(),
+                        Err(_) => return,
+                    }
+                };
+                match job {
+                    Ok(s) => {
+                        let _ = handle(s, c.clone());
+                    }
+                    Err(_) => return,
                 }
-                Err(_) => {}
+            });
+        }
+        for conn in listener.incoming() {
+            if let Ok(s) = conn {
+                if tx.try_send(s).is_err() {
+                    // 队列满：直接断开，静默失败比无限排队更可控
+                }
             }
         }
     });
     Ok(port)
+}
+
+/// 请求解析失败的两条出路：413（超限）或直接断开（网络/畸形请求）。
+enum ReadErr {
+    TooLarge,
+    Io,
 }
 
 fn handle(mut s: TcpStream, ctx: Arc<HostCtx>) -> std::io::Result<()> {
@@ -116,9 +151,14 @@ fn handle(mut s: TcpStream, ctx: Arc<HostCtx>) -> std::io::Result<()> {
     let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
     let (method, target, headers, body) = match read_request(&mut s) {
         Ok(v) => v,
-        Err(_) => return Ok(()),
+        Err(ReadErr::TooLarge) => {
+            ctx.log("请求体超过上限，回 413");
+            return json_resp(&mut s, 413, &json!({"message": "请求体超过 16 MiB 上限"}));
+        }
+        Err(ReadErr::Io) => return Ok(()),
     };
     let path = target.split('?').next().unwrap_or("/").to_string();
+    let query = target.split_once('?').map(|(_, q)| q.to_string()).unwrap_or_default();
     let ui_ok = headers
         .get("x-siphon-ui")
         .map(|v| v == "1")
@@ -128,6 +168,16 @@ fn handle(mut s: TcpStream, ctx: Arc<HostCtx>) -> std::io::Result<()> {
         if !ui_ok {
             return json_resp(&mut s, 403, &json!({"message": "缺少本地 UI 标头"}));
         }
+        // /api 会把 Bearer secret 转发给内核控制面：读接口泄露等于泄露控制权，
+        // 因此除 GET 之外，PATCH/PUT/DELETE 这些"能改状态"的方法同样必须带实例令牌。
+        if method != "GET" && !token_ok(&headers, &ctx) {
+            ctx.log(&format!("api DENY {} {}（令牌缺失/不匹配）", method, path));
+            return json_resp(
+                &mut s,
+                403,
+                &json!({"message": "缺少实例令牌（只允许当前控制台窗口操作）"}),
+            );
+        }
         ctx.log(&format!("api {} {}", method, target));
         return proxy(&mut s, &method, &target, &headers, &body, &ctx);
     }
@@ -136,19 +186,16 @@ fn handle(mut s: TcpStream, ctx: Arc<HostCtx>) -> std::io::Result<()> {
         if !ui_ok {
             return json_resp(&mut s, 403, &json!({"message": "缺少本地 UI 标头"}));
         }
-        if method != "GET" {
-            let got = headers.get("x-siphon-token").cloned().unwrap_or_default();
-            if got.is_empty() || !const_eq(got.as_bytes(), ctx.token.as_bytes()) {
-                ctx.log(&format!("host DENY {} {}（令牌缺失/不匹配）", method, path));
-                return json_resp(
-                    &mut s,
-                    403,
-                    &json!({"message": "缺少实例令牌（只允许当前控制台窗口操作）"}),
-                );
-            }
+        if !host_readonly(&method, &path) && !token_ok(&headers, &ctx) {
+            ctx.log(&format!("host DENY {} {}（令牌缺失/不匹配）", method, path));
+            return json_resp(
+                &mut s,
+                403,
+                &json!({"message": "缺少实例令牌（只允许当前控制台窗口操作）"}),
+            );
         }
         ctx.log(&format!("host {} {}", method, path));
-        return host_route(&mut s, &method, &path, &body, &ctx);
+        return host_route(&mut s, &method, &path, &query, &body, &ctx);
     }
 
     if method != "GET" {
@@ -157,15 +204,29 @@ fn handle(mut s: TcpStream, ctx: Arc<HostCtx>) -> std::io::Result<()> {
     serve_static(&mut s, &path, &ctx)
 }
 
+fn token_ok(headers: &Headers, ctx: &HostCtx) -> bool {
+    let got = headers.get("x-siphon-token").cloned().unwrap_or_default();
+    !got.is_empty() && const_eq(got.as_bytes(), ctx.token.as_bytes())
+}
+
+/// 只读白名单：仅这些 /host 读接口允许不带令牌（页面首屏渲染前就要用）。
+fn host_readonly(method: &str, path: &str) -> bool {
+    method == "GET"
+        && matches!(
+            path,
+            "/host/ping" | "/host/info" | "/host/status" | "/host/metrics" | "/host/sysproxy"
+        )
+}
+
 // ---------------- 请求解析 ----------------
 
 type Headers = HashMap<String, String>;
 
-fn read_request(s: &mut TcpStream) -> std::io::Result<(String, String, Headers, Vec<u8>)> {
+fn read_request(s: &mut TcpStream) -> Result<(String, String, Headers, Vec<u8>), ReadErr> {
     let mut buf = Vec::with_capacity(2048);
     let mut one = [0u8; 1];
     loop {
-        let n = s.read(&mut one)?;
+        let n = s.read(&mut one).map_err(|_| ReadErr::Io)?;
         if n == 0 {
             break;
         }
@@ -174,10 +235,7 @@ fn read_request(s: &mut TcpStream) -> std::io::Result<(String, String, Headers, 
             break;
         }
         if buf.len() > 64 * 1024 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "header too large",
-            ));
+            return Err(ReadErr::Io);
         }
     }
     let head = String::from_utf8_lossy(&buf).to_string();
@@ -196,9 +254,13 @@ fn read_request(s: &mut TcpStream) -> std::io::Result<(String, String, Headers, 
         .get("content-length")
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
-    let mut body = vec![0u8; n.min(16 * 1024 * 1024)];
+    // 超限直接 413：截断后继续解析会把半截 YAML/JSON 当合法输入，比拒绝更危险。
+    if n > MAX_BODY {
+        return Err(ReadErr::TooLarge);
+    }
+    let mut body = vec![0u8; n];
     if !body.is_empty() {
-        s.read_exact(&mut body)?;
+        s.read_exact(&mut body).map_err(|_| ReadErr::Io)?;
     }
     Ok((method, target, headers, body))
 }
@@ -432,6 +494,7 @@ fn host_route(
     s: &mut TcpStream,
     method: &str,
     path: &str,
+    query: &str,
     body: &[u8],
     ctx: &HostCtx,
 ) -> std::io::Result<()> {
@@ -465,7 +528,7 @@ fn host_route(
                     "service": {
                         "installed": !ctx.svc_exe.as_os_str().is_empty(),
                         "reachable": svc["running"].as_bool().unwrap_or(false),
-                        "socket": "C:\\ProgramData\\SiphonGe\\ipc\\control.sock",
+                        "socket": ctx.pipe.describe(),
                         "mode": svc["mode"].clone(),
                     },
                     "shell": {"name": "siphon-shell", "kind": "webview2-rust", "version": env!("CARGO_PKG_VERSION")}
@@ -605,17 +668,327 @@ fn host_route(
                 }),
             )
         }
+        // ---- 系统级写操作：全部交给 SYSTEM 服务（宿主不直接碰系统代理/网卡/进程） ----
+        ("POST", "/host/kernel/start") => pipe_json(s, ctx, "POST", "/core/start", Some(json!({}))),
+        ("POST", "/host/kernel/stop") => pipe_json(s, ctx, "POST", "/core/stop", Some(json!({}))),
+        ("POST", "/host/kernel/restart") => {
+            pipe_json(s, ctx, "POST", "/core/restart", Some(json!({})))
+        }
+        ("POST", "/host/kernel/tun") => {
+            let v = body_json(body);
+            if v["enable"].is_null() {
+                return json_resp(s, 400, &json!({"message": "缺少 enable 字段"}));
+            }
+            pipe_json(s, ctx, "POST", "/core/tun", Some(v))
+        }
+        ("POST", "/host/tun/safe") => {
+            let v = body_json(body);
+            if v["enable"].as_bool() != Some(true) {
+                return json_resp(s, 400, &json!({"message": "安全开启只接受 enable=true"}));
+            }
+            pipe_json(s, ctx, "POST", "/core/tun/safe", Some(v))
+        }
+        ("POST", "/host/sysproxy") => {
+            let v = body_json(body);
+            match v["enable"].as_bool() {
+                Some(true) => pipe_json(s, ctx, "POST", "/sysproxy/enable", Some(json!({}))),
+                Some(false) => pipe_json(s, ctx, "POST", "/sysproxy/disable", Some(json!({}))),
+                None => json_resp(s, 400, &json!({"message": "缺少 enable 字段"})),
+            }
+        }
+        ("POST", "/host/config/apply") => {
+            let v = body_json(body);
+            let sha = v["sha256"].as_str().unwrap_or("");
+            if v["path"].as_str().unwrap_or("").is_empty() || sha.len() != 64 {
+                return json_resp(
+                    s,
+                    400,
+                    &json!({"message": "config/apply 需要 path 与 64 位 sha256"}),
+                );
+            }
+            let mut req = v.clone();
+            if req["verify_seconds"].is_null() {
+                req["verify_seconds"] = json!(10);
+            }
+            if req["dry_run"].is_null() {
+                req["dry_run"] = json!(false);
+            }
+            pipe_json(s, ctx, "POST", "/config/transaction", Some(req))
+        }
+        ("POST", "/host/config/rollback") => {
+            pipe_json(s, ctx, "POST", "/config/rollback", Some(body_json(body)))
+        }
+        ("GET", "/host/config/diagnostics") => {
+            let p = query_param(query, "path").unwrap_or_default();
+            let q = if p.is_empty() {
+                "/config/diagnostics".to_string()
+            } else {
+                format!("/config/diagnostics?path={}", pct(&p))
+            };
+            pipe_json(s, ctx, "GET", &q, None)
+        }
+        ("POST", "/host/subscription/import") => import_subscription(s, ctx, body),
+        ("GET", "/host/autostart") => json_ok(
+            s,
+            json!({"enabled": host_ops::autostart_get(), "shell": "webview2-rust"}),
+        ),
+        ("POST", "/host/autostart") => {
+            let v = body_json(body);
+            let enable = match v["enable"].as_bool() {
+                Some(b) => b,
+                None => return json_resp(s, 400, &json!({"message": "缺少 enable 字段"})),
+            };
+            let minimized = v["minimized"].as_bool().unwrap_or(true);
+            match host_ops::autostart_set(enable, minimized) {
+                Ok(()) => {
+                    ctx.log(&format!("autostart set enable={enable} minimized={minimized}"));
+                    json_ok(
+                        s,
+                        json!({"ok": true, "enabled": host_ops::autostart_get(), "minimized": minimized}),
+                    )
+                }
+                Err(e) => json_resp(s, 500, &json!({"message": e})),
+            }
+        }
+        ("POST", "/host/diagnostics/export") => export_diagnostics(s, ctx),
         _ => json_resp(
             s,
-            501,
+            404,
             &json!({
-                "message": format!(
-                    "WebView2 最小壳（验证阶段）未实现 {} {}：系统代理写入、订阅导入、配置提交等写操作仍由 PyQt6 主机承担",
-                    method, path
-                ),
+                "message": format!("未知宿主接口 {method} {path}"),
                 "shell": "webview2-rust"
             }),
         ),
+    }
+}
+
+// ---------------- /host 写操作实现 ----------------
+
+fn body_json(body: &[u8]) -> Value {
+    if body.is_empty() {
+        return json!({});
+    }
+    serde_json::from_slice(body).unwrap_or(Value::Null)
+}
+
+/// 转发到 SYSTEM 服务的命名管道：服务侧的状态码原样回传，宿主不"猜测成功"。
+fn pipe_json(
+    s: &mut TcpStream,
+    ctx: &HostCtx,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> std::io::Result<()> {
+    match ctx.pipe.call(method, path, body.as_ref()) {
+        Ok((code, v)) => {
+            ctx.invalidate_status();
+            if (200..300).contains(&code) {
+                json_ok(s, v)
+            } else {
+                json_resp(s, code.clamp(400, 599) as u16, &v)
+            }
+        }
+        Err(e) => {
+            ctx.log(&format!("pipe {method} {path} 失败：{e}"));
+            json_resp(
+                s,
+                503,
+                &json!({"message": format!("SiphonGe 服务不可达：{e}"), "shell": "webview2-rust"}),
+            )
+        }
+    }
+}
+
+/// 订阅导入：下载 → 落候选 → 事务验证 → 记订阅。
+///
+/// 下载期间把内核切到 direct：订阅服务器往往就在"被规则代理"的域名里，
+/// 不切的话会出现 core 通过自己的代理去下载自己的配置这种套娃。
+fn import_subscription(s: &mut TcpStream, ctx: &HostCtx, body: &[u8]) -> std::io::Result<()> {
+    let v = body_json(body);
+    let raw = v["url"].as_str().unwrap_or("").trim().to_string();
+    if raw.is_empty() {
+        return json_resp(s, 400, &json!({"message": "缺少订阅 URL"}));
+    }
+    let parsed = match url::Url::parse(&raw) {
+        Ok(u) => u,
+        Err(e) => return json_resp(s, 400, &json!({"message": format!("订阅 URL 无效：{e}")})),
+    };
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return json_resp(s, 400, &json!({"message": "订阅只支持 http/https 绝对地址"}));
+    }
+
+    const LIMIT: usize = 8 * 1024 * 1024;
+    let old_mode = ctx
+        .pipe
+        .call("GET", "/configs", None)
+        .ok()
+        .and_then(|(_, cfg)| cfg["mode"].as_str().map(|m| m.to_string()));
+    let mut switched = false;
+    if old_mode.as_deref() != Some("direct") {
+        switched = ctx
+            .pipe
+            .call("PATCH", "/configs", Some(&json!({"mode": "direct"})))
+            .is_ok();
+    }
+    ctx.log(&format!("订阅下载开始（direct 切换={switched}）：{}", redact_url(&raw)));
+    let got = host_ops::http_get(&raw, LIMIT, 25);
+    if let Some(m) = old_mode {
+        let _ = ctx.pipe.call("PATCH", "/configs", Some(&json!({"mode": m})));
+    }
+    let data = match got {
+        Ok(d) => d,
+        Err(e) => {
+            ctx.log(&format!("订阅下载失败：{e}"));
+            return json_resp(s, 502, &json!({"message": e}));
+        }
+    };
+    let text = match String::from_utf8(data) {
+        Ok(t) => t,
+        Err(_) => return json_resp(s, 502, &json!({"message": "订阅内容不是 UTF-8 文本"})),
+    };
+
+    let dir = ctx
+        .config_path
+        .parent()
+        .map(|d| d.join("candidates"))
+        .unwrap_or_else(|| PathBuf::from("candidates"));
+    let (cand, sha, nodes) = match host_ops::write_candidate(&dir, &text) {
+        Ok(v) => v,
+        Err(e) => return json_resp(s, 422, &json!({"message": e})),
+    };
+    let req = json!({
+        "path": cand.display().to_string(),
+        "sha256": sha,
+        "verify_seconds": 10,
+        "dry_run": false
+    });
+    match ctx.pipe.call("POST", "/config/transaction", Some(&req)) {
+        Ok((code, resp)) if (200..300).contains(&code) => {
+            ctx.invalidate_status();
+            let sub = json!({
+                "url": redact_url(&raw),
+                "importedAt": iso_now(),
+                "nodes": nodes,
+                "path": cand.display().to_string(),
+                "sha256": sha
+            });
+            if let Some(p) = ctx.config_path.parent().map(|d| d.join("subscription.json")) {
+                let _ = fs::write(&p, serde_json::to_vec_pretty(&sub).unwrap_or_default());
+            }
+            ctx.log(&format!("订阅导入成功：{nodes} 个节点，sha256={sha}"));
+            json_ok(
+                s,
+                json!({
+                    "ok": true,
+                    "nodes": nodes,
+                    "reloaded": true,
+                    "path": cand.display().to_string(),
+                    "sha256": sha,
+                    "transaction": resp,
+                    "shell": "webview2-rust"
+                }),
+            )
+        }
+        Ok((code, resp)) => {
+            ctx.log(&format!("订阅配置事务未通过：{code} {resp}"));
+            json_resp(
+                s,
+                502,
+                &json!({"message": "订阅配置未通过事务验证，已丢弃", "detail": resp, "nodes": nodes}),
+            )
+        }
+        Err(e) => json_resp(
+            s,
+            503,
+            &json!({"message": format!("提交配置事务失败：{e}"), "nodes": nodes}),
+        ),
+    }
+}
+
+/// 导出诊断包：日志 + 脱敏配置 + 状态快照，打包成 zip 返回路径。
+fn export_diagnostics(s: &mut TcpStream, ctx: &HostCtx) -> std::io::Result<()> {
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    if let Ok(txt) = fs::read_to_string(&ctx.config_path) {
+        entries.push(("config.yaml（已脱敏）".into(), host_ops::redact_config(&txt).into_bytes()));
+    }
+    if let Ok(txt) = fs::read_to_string(&ctx.log_path) {
+        entries.push(("shell.log".into(), txt.into_bytes()));
+    }
+    if let Ok((_, st)) = ctx.pipe.call("GET", "/status", None) {
+        entries.push(("status.json".into(), serde_json::to_vec_pretty(&st).unwrap_or_default()));
+    }
+    if let Some(base) = ctx.config_path.parent().and_then(|d| d.parent()) {
+        for sub in ["logs", "state"] {
+            let dir = base.join(sub);
+            if let Ok(rd) = fs::read_dir(&dir) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.is_file() {
+                        if let Ok(md) = e.metadata() {
+                            if md.len() > 8 * 1024 * 1024 {
+                                continue;
+                            }
+                        }
+                        if let Ok(data) = fs::read(&p) {
+                            let name = p
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_default();
+                            entries.push((format!("{sub}/{name}"), data));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if entries.is_empty() {
+        return json_resp(s, 404, &json!({"message": "没有可导出的诊断材料（路径可能不存在）"}));
+    }
+    let out_dir = ctx
+        .config_path
+        .parent()
+        .map(|d| d.join("diag"))
+        .unwrap_or_else(std::env::temp_dir);
+    match host_ops::export_diagnostics(&entries, &out_dir) {
+        Ok(p) => {
+            ctx.log(&format!("诊断包已导出：{}", p.display()));
+            json_ok(
+                s,
+                json!({"ok": true, "path": p.display().to_string(), "files": entries.len()}),
+            )
+        }
+        Err(e) => json_resp(s, 500, &json!({"message": e})),
+    }
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    for kv in query.split('&') {
+        let (k, v) = kv.split_once('=')?;
+        if k == key {
+            return Some(percent_decode(v));
+        }
+    }
+    None
+}
+
+fn pct(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 3);
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b':' | b'/' | b'\\' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// 日志里出现订阅地址时只留主机名：链接本身常常就是凭据。
+fn redact_url(u: &str) -> String {
+    match url::Url::parse(u) {
+        Ok(p) => format!("{}://{}/***", p.scheme(), p.host_str().unwrap_or("?")),
+        Err(_) => "***".into(),
     }
 }
 
