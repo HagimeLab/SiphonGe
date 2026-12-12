@@ -59,6 +59,8 @@ func newIPCServer(h *handler, sockPath string) (*ipcServer, error) {
 	mux.HandleFunc("POST /sysproxy/disable", s.proxyDisable)
 	mux.HandleFunc("POST /core/restart", s.coreRestart)
 	mux.HandleFunc("POST /core/tun", s.coreTUN)
+	mux.HandleFunc("POST /core/tun/safe", s.coreTunSafe)
+	mux.HandleFunc("GET /tun/transaction", s.tunTransaction)
 	mux.HandleFunc("POST /service/stop", s.serviceStop)
 	mux.HandleFunc("GET /configs", s.configs)
 	s.srv = &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
@@ -140,8 +142,48 @@ func (s *ipcServer) coreTUN(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// serviceStop 让服务自己停下来（GUI 的"退出"按钮）。
+// coreTunSafe 是 TUN 安全事务入口：{"enable":true,"confirm_seconds":10,"dry_run":false}。
 //
+// 与 /core/tun 的区别是"结果的可信度"：/core/tun 只回 204 表示内核接受了开关，
+// /core/tun/safe 会一路验证到"经代理真的能出网"，失败则回滚并返回完整报告。
+func (s *ipcServer) coreTunSafe(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Enable         *bool `json:"enable"`
+		ConfirmSeconds int   `json:"confirm_seconds"`
+		DryRun         bool  `json:"dry_run"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("请求体应为 {\"enable\":true,\"confirm_seconds\":10}"))
+		return
+	}
+	if body.Enable == nil || !*body.Enable {
+		writeErr(w, http.StatusBadRequest, fmt.Errorf("该接口只用于开启 TUN 的安全验证；关闭请用 POST /core/tun"))
+		return
+	}
+	if !tunTxMu.TryLock() {
+		writeErr(w, http.StatusConflict, fmt.Errorf("已有 TUN 事务在执行"))
+		return
+	}
+	defer tunTxMu.Unlock()
+
+	rep, err := s.h.runTunTransaction(time.Duration(body.ConfirmSeconds)*time.Second, body.DryRun)
+	code := http.StatusOK
+	if err != nil {
+		code = http.StatusBadGateway
+	}
+	writeJSON(w, code, rep)
+}
+
+// tunTransaction 返回最近一次 TUN 安全事务报告（没有则 null）。
+func (s *ipcServer) tunTransaction(w http.ResponseWriter, r *http.Request) {
+	if rep := tunLastReport(); rep != nil {
+		writeJSON(w, http.StatusOK, rep)
+		return
+	}
+	writeJSON(w, http.StatusOK, nil)
+}
+
+// serviceStop 让服务自己停下来（GUI 的"退出"按钮）。//
 // 先回 202 再动手：如果在响应写出之前就 shutdown，GUI 拿到的是"连接被重置"而不是"好的，正在退出"。
 // 延迟 200ms 是给响应留出落地时间；真正的收尾（还原代理、杀内核、被 SCM 接走）都在退出的那条路上。
 func (s *ipcServer) serviceStop(w http.ResponseWriter, r *http.Request) {
@@ -183,6 +225,11 @@ func ctlCommand(cmd, sockPath string) error {
 			},
 		},
 	}
+	// TUN 事务本身要跑基线探测 + 开设备 + 确认窗口，15s 的通用超时会先于事务结束就断开，
+	// 让 GUI 看到"失败"而服务其实还在跑——这类"客户端先跑掉"的假失败必须避免。
+	if strings.HasPrefix(strings.ToLower(cmd), "tun-smoke") {
+		cli.Timeout = 3 * time.Minute
+	}
 	method, path, body := http.MethodGet, "/status", ""
 	switch strings.ToLower(cmd) {
 	case "status":
@@ -196,12 +243,18 @@ func ctlCommand(cmd, sockPath string) error {
 		method, path, body = http.MethodPost, "/core/tun", `{"enable":true}`
 	case "tun-off":
 		method, path, body = http.MethodPost, "/core/tun", `{"enable":false}`
+	case "tun-smoke":
+		method, path, body = http.MethodPost, "/core/tun/safe", `{"enable":true,"confirm_seconds":10}`
+	case "tun-smoke-dry":
+		method, path, body = http.MethodPost, "/core/tun/safe", `{"enable":true,"confirm_seconds":10,"dry_run":true}`
+	case "tun-report":
+		path = "/tun/transaction"
 	case "stop":
 		method, path = http.MethodPost, "/service/stop"
 	case "configs":
 		path = "/configs"
 	default:
-		return fmt.Errorf("unknown command %q (want: status|proxy-on|proxy-off|restart|tun-on|tun-off|stop|configs)", cmd)
+		return fmt.Errorf("unknown command %q (want: status|proxy-on|proxy-off|restart|tun-on|tun-off|tun-smoke|tun-smoke-dry|tun-report|stop|configs)", cmd)
 	}
 
 	req, err := http.NewRequest(method, "http://pv"+path, bytes.NewReader([]byte(body)))

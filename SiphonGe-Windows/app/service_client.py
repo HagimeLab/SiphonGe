@@ -7,6 +7,7 @@ AttributeError），而服务端的 IPC 正是 AF_UNIX 上的 HTTP。服务本�
 
 白名单（与服务端 ipc.go 一致）：
     status | proxy-on | proxy-off | restart | tun-on | tun-off | stop | configs
+    tun-smoke | tun-smoke-dry | tun-report
 """
 
 from __future__ import annotations
@@ -104,6 +105,29 @@ def core_restart() -> None:
 
 def core_tun(enable: bool) -> None:
     _post("tun-on" if enable else "tun-off", 20)
+
+
+def tun_smoke(dry_run: bool = False, timeout: float = 150.0) -> dict | None:
+    """跑一次 TUN 安全事务，返回事务报告（含逐步耗时与回滚结果）。
+
+    服务端会在确认窗口内做真实出网探测，失败自动回滚；
+    超时必须放宽到 150s，否则客户端先跑掉、服务端还在跑，会看到假失败。
+    """
+    rc, text = _run("tun-smoke-dry" if dry_run else "tun-smoke", timeout)
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None if rc == 0 else {"result": "failed", "error": text[:400]}
+
+
+def tun_report() -> dict | None:
+    rc, text = _run("tun-report", 12)
+    if rc != 0:
+        return None
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None
 
 
 def service_stop() -> None:

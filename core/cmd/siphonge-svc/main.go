@@ -238,6 +238,10 @@ func (h *handler) start() error {
 	}
 	_ = os.MkdirAll(logDir(), 0o755)
 
+	// 0.05 上次的 TUN 事务没走完，必须在内核启动之前收尾：
+	//      内核会按 tun.state 自动恢复 TUN，直接放它起来等于把用户塞回一张可能已坏掉的网络。
+	recoverTunTransaction()
+
 	// 0.1 先起 IPC 再起内核：GUI 不用等内核就绪就能连上，启动期也能看到进度和错误。
 	//    反过来说，内核起不来时服务会 return err，但 IPC 已经在了——GUI 至少能报"内核不可达"。
 	h.startIPCLocked()

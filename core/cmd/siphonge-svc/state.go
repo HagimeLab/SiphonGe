@@ -52,6 +52,12 @@ func (s *stateStore) recoveryStatePath() string {
 }
 func (s *stateStore) journalPath() string { return filepath.Join(s.dir, "transaction.journal") }
 
+// tunTxPath 是 TUN 安全事务的日志：存在即代表"上次事务没走完"，服务重启时据此回滚。
+func (s *stateStore) tunTxPath() string { return filepath.Join(s.dir, "tun.transaction") }
+
+// tunLastPath 保存最近一次 TUN 事务报告，给 GUI/诊断用（不参与恢复判断）。
+func (s *stateStore) tunLastPath() string { return filepath.Join(s.dir, "tun.last.json") }
+
 // ensure 建目录并收紧 ACL。
 //
 // SYSTEM 与 Administrators 全权，Users 只读：普通用户（GUI）能看状态，
