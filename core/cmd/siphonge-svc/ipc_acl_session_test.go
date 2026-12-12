@@ -500,7 +500,7 @@ func TestSessionSwitchRotatesConnections(t *testing.T) {
 	oldSrv, oldHandler, oldSock, oldDir := ipcSrvRef, ipcHandler, ipcSockPath, ipcDirPath
 	oldGen := atomic.LoadUint64(&sessionGen)
 	oldStopped := atomic.LoadInt32(&ipcStopped)
-	oldLast := lastIPCSID
+	oldLast := getLastIPCSID()
 	t.Cleanup(func() {
 		if ipcSrvRef != nil && ipcSrvRef.srv != nil {
 			_ = ipcSrvRef.srv.Close()
@@ -508,7 +508,7 @@ func TestSessionSwitchRotatesConnections(t *testing.T) {
 		ipcSrvRef, ipcHandler, ipcSockPath, ipcDirPath = oldSrv, oldHandler, oldSock, oldDir
 		atomic.StoreUint64(&sessionGen, oldGen)
 		atomic.StoreInt32(&ipcStopped, oldStopped)
-		lastIPCSID = oldLast
+		setLastIPCSID(oldLast)
 	})
 
 	p := shortSock(t, "rt")
@@ -805,6 +805,97 @@ func TestShutdownDuringReopenNoOrphan(t *testing.T) {
 	if c, derr := net.Dial("unix", p); derr == nil {
 		_ = c.Close()
 		t.Fatal("停止后不得再接受连接")
+	}
+}
+
+// TestSessionStateConcurrentAccess（P1-L）：SESSIONCHANGE 主路径（refreshIPCAcl）
+// 与后台恢复（recheckOnce）并发访问会话状态时不得有数据竞争，且最终状态自洽。
+// 必须在 -race 下运行才有完整意义。
+func TestSessionStateConcurrentAccess(t *testing.T) {
+	if !runningElevated() {
+		t.Skip("需要提权才能写入 DACL")
+	}
+	me := sidForSessionTest()
+	if me == "" {
+		t.Skip("取不到会话 SID")
+	}
+
+	oldSrv, oldHandler, oldSock, oldDir := ipcSrvRef, ipcHandler, ipcSockPath, ipcDirPath
+	oldGen := atomic.LoadUint64(&sessionGen)
+	oldStopped := atomic.LoadInt32(&ipcStopped)
+	oldReader, oldPause, oldAttempts := ipcSIDReader, recheckPause, recheckAttempts
+	oldLast := getLastIPCSID()
+	t.Cleanup(func() {
+		waitRecheckIdle(5 * time.Second)
+		ipcSIDReader, recheckPause, recheckAttempts = oldReader, oldPause, oldAttempts
+		atomic.StoreUint64(&sessionGen, oldGen)
+		atomic.StoreInt32(&ipcStopped, oldStopped)
+		setLastIPCSID(oldLast)
+		if ipcSrvRef != nil && ipcSrvRef.srv != nil {
+			_ = ipcSrvRef.srv.Close()
+		}
+		ipcSrvRef, ipcHandler, ipcSockPath, ipcDirPath = oldSrv, oldHandler, oldSock, oldDir
+		recheckMu.Lock()
+		recheckGen, recheckRun = 0, false
+		recheckMu.Unlock()
+	})
+
+	p := shortSock(t, "cc")
+	h := &handler{}
+	atomic.AddUint64(&sessionGen, 3000)
+	for i := 0; i < 30; i++ {
+		recheckMu.Lock()
+		running := recheckRun
+		recheckMu.Unlock()
+		if !running {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	s, err := newIPCServer(h, p, me)
+	if err != nil {
+		t.Fatalf("启动 IPC 失败: %v", err)
+	}
+	ipcHandler, ipcSrvRef = h, s
+	if !h.setIPCServer(s) {
+		t.Fatal("启动阶段注册 IPC 失败")
+	}
+	go s.Run()
+
+	// 主路径与后台路径同时读写会话状态：SID 保持同一真实值，
+	// 让并发集中在"是否轮换实例 + 写/读 lastIPCSID"这条路径上。
+	ipcSIDReader = func() string { return me }
+	recheckPause = func() {}
+	recheckAttempts = 1
+
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			refreshIPCAcl()
+		}()
+		go func() {
+			defer wg.Done()
+			recheckOnce(bumpSessionGen())
+		}()
+	}
+	wg.Wait()
+	waitRecheckIdle(5 * time.Second)
+
+	// 状态自洽：实例在跑就必须有套接字、且授权就是本轮 SID
+	if ipcSrvRef != nil {
+		if !fileExists(p) {
+			t.Fatal("实例存在但套接字缺失")
+		}
+		if got := getLastIPCSID(); got != me {
+			t.Fatalf("实例在跑时授权必须为本轮 SID，实际 %q", got)
+		}
+		if c, derr := net.Dial("unix", p); derr != nil {
+			t.Fatalf("实例在跑但不可连接: %v", derr)
+		} else {
+			_ = c.Close()
+		}
 	}
 }
 

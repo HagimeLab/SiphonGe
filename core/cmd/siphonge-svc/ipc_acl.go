@@ -222,15 +222,31 @@ func hardenIPC(dir, sock, userSID string) error {
 			return err
 		}
 	}
-	lastIPCSID = userSID
+	if userSID != "" {
+		setLastIPCSID(userSID)
+	}
 	return nil
 }
 
 var (
 	ipcDirPath  string
 	ipcSockPath string
-	lastIPCSID  string
+	// lastIPCSID 记录最近一次**成功**写入的授权 SID（空串 = 只有 SYSTEM/Administrators）。
+	//
+	// aclx8（P1-L）：它会被 hardenIPC（在 ipcACLMu 内、也可能在启动阶段）写，
+	// 同时被事务判断读。原来的普通变量在"锁外快速判断 + 锁内写"之间存在真实竞争，
+	// 改为 atomic.Value 后任意路径读写都安全；会话判断本身只在事务内（持 ipcACLMu）做。
+	lastIPCSID atomic.Value // string
 )
+
+func getLastIPCSID() string {
+	if v := lastIPCSID.Load(); v != nil {
+		return v.(string)
+	}
+	return ""
+}
+
+func setLastIPCSID(sid string) { lastIPCSID.Store(sid) }
 
 func fileExists(p string) bool {
 	_, err := os.Lstat(p)
@@ -297,9 +313,10 @@ func refreshIPCAcl() {
 		log.Printf("session_acl_unstable：会话 SID 连续 %d 轮读数不一致，临时只保留 SYSTEM/Administrators", 5)
 		sid = ""
 	}
-	if stable && sid == lastIPCSID && ipcListenerAlive() {
-		return
-	}
+	// aclx8（P1-L）：删除原来的"锁外快速判断"（sid == lastIPCSID && ipcListenerAlive()）。
+	// 它在 ipcACLMu 之外读会话状态，与 hardenIPC 的写入构成真实数据竞争；
+	// 而"同 SID 不轮换"已由 commitSessionAuthorization 在锁内依据可信实例状态完成，
+	// 省这一次幂等写入没有收益。
 	if err := commitSessionAuthorization(gen, sid); err == nil {
 		if !stable {
 			scheduleSessionRecheck(gen)
@@ -403,7 +420,7 @@ func commitSessionAuthorization(gen uint64, sid string) error {
 	if atomic.LoadUint64(&sessionGen) != gen {
 		return errStaleSessionGen
 	}
-	if ipcSrvRef != nil && sid != lastIPCSID {
+	if ipcSrvRef != nil && getLastIPCSID() != sid {
 		// P1-J：撤权/变更时旧连接也必须失效，不能只改 ACL
 		closeIPCForUsersLocked("会话 SID 变更，轮换 IPC 实例")
 	}

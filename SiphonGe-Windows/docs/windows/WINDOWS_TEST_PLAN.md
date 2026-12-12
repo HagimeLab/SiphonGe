@@ -501,3 +501,20 @@ $env:CGO_ENABLED='1'; C:\go\bin\go.exe test ./cmd/siphonge-svc/ -count=1 -race -
 ```
 
 已知限制：`-race` 默认开启 `checkptr`，全包会在既有 `tun_safe.go:129` 的 unsafe 转换上 `fatal error: checkptr`（非本阶段引入）；全包 race 证据使用 `-d=checkptr=0`，checkptr 合规修复另立任务。
+
+### 10.20 aclx8：会话状态读取并发安全
+
+| 用例 | 做法 | 通过判据 |
+| --- | --- | --- |
+| ACL-E1 主路径与后台并发 | `TestSessionStateConcurrentAccess`（提权，-race） | 4 组 refreshIPCAcl + recheckOnce 并发，`DATA RACE=0`；结束后实例在跑则套接字存在、授权为本轮 SID、可连接 |
+| ACL-E2 锁外读已删除 | 代码审查 `refreshIPCAcl()` | 不再出现 `sid == lastIPCSID` 的锁外判断 |
+| ACL-E3 状态字段无裸读写 | `grep lastIPCSID` | 生产代码只经 `getLastIPCSID/setLastIPCSID`（atomic.Value） |
+| ACL-E4 失败不落值 | `TestSessionSwitchFaultRealIPC` | ACL 写/回读失败时不更新授权值、不报 recovered |
+| ACL-E5 同 SID 不轮换 | `TestSessionSwitchRotatesConnections` | 实例指针不变，且不依赖锁外快速判断 |
+
+跑法：
+```
+$env:CGO_ENABLED='1'; C:\go\bin\go.exe test ./cmd/siphonge-svc/ -count=1 -race -run 'TestSessionStateConcurrentAccess' -v
+```
+
+环境前置：必须提权（`C:\Windows\Temp\pvipc` 的精确 DACL 会拒绝非提权 bind）；`-race` 需 cgo。

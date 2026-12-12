@@ -1,0 +1,58 @@
+{
+  "at": "2026-12-12T18:50:51.2414162+08:00",
+  "port": 17988,
+  "pass": 10,
+  "total": 10,
+  "cases": [
+    {
+      "id": "X1 临时账户是标准用户",
+      "ok": true,
+      "detail": "sid=S-1-5-21-2575678244-915807873-3316893827-1026 groups=[] in_admin=False"
+    },
+    {
+      "id": "X2 临时用户连 IPC 被拒",
+      "ok": true,
+      "detail": "exit=1 err=2026/12/12 18:50:04 cannot reach service at C:\\ProgramData\\SiphonGe\\ipc\\control.sock: Get \"http://pv/status\": dial unix C:\\ProgramData\\SiphonGe\\ipc\\control.sock: connect: An attempt was made to access a socket in a way forbidden by its access permissions."
+    },
+    {
+      "id": "X3 临时用户能打开 Host 首页并拿到令牌",
+      "ok": true,
+      "detail": "index=200 token_len=32 whoami=虚空终端\\sgtmp01"
+    },
+    {
+      "id": "X4 临时用户带真实令牌变更 → 403",
+      "ok": true,
+      "detail": "code=403 detail={\"message\": \"调用者身份不被允许\", \"detail\": \"pid=13896 sid=S-1-5-21-2575678244-915807873-3316893827-1026 session=1 own=1 (调用者 SID 不在允许列表)\"}"
+    },
+    {
+      "id": "X5 临时用户伪造令牌 → 403",
+      "ok": true,
+      "detail": "code=403"
+    },
+    {
+      "id": "X6 临时用户经本机代理转发 → 403",
+      "ok": true,
+      "detail": "code=403 detail={\"message\": \"调用者身份不被允许\", \"detail\": \"pid=15220 sid=- session=-1 own=1 (无法确定调用者 SID)\"}"
+    },
+    {
+      "id": "X7 原用户同刻状态读取正常",
+      "ok": true,
+      "detail": "status_len=1884"
+    },
+    {
+      "id": "X8 临时账户已删除",
+      "ok": true,
+      "detail": "exists=False"
+    },
+    {
+      "id": "X9 无 profile/注册表残留",
+      "ok": true,
+      "detail": "profile_exists=False"
+    },
+    {
+      "id": "X10 套接字 DACL 无临时 SID",
+      "ok": true,
+      "detail": "sid=S-1-5-21-2575678244-915807873-3316893827-1026"
+    }
+  ]
+}

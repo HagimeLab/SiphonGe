@@ -953,3 +953,62 @@ session-acl            10/10 PASS  → session-acl-20261212-184249.json
 
 - 真实注销 A→登录 B、快速 A↔B 的 SCM 事件序列（会中断当前交互会话，需人工演练）。
 - 打包后人工点击验收、TUN 真机、IPv6 `::1`、开机未登录场景。
+
+---
+
+## 9.12.13 aclx8：lastIPCSID 并发安全（P1-L）
+
+**构建**：`build_version=aclx8`，exe 8,476,160 B，SHA256 `9B2BE063D6C63D501E0C50DAAC51D6892E7DDA0E7341A0CC60EF484CC6F34879`。
+
+**问题（GPT 审核 aclx7 指出）**：`refreshIPCAcl()` 里有一处锁外快速判断
+
+```go
+if stable && sid == lastIPCSID && ipcListenerAlive() { return }
+```
+
+而 `lastIPCSID` 会在 `hardenIPC()` 末尾被写（`lastIPCSID = userSID`）。主路径（SESSIONCHANGE）与后台 `recheckOnce()` 可能同时读写该字段，`ipcACLMu` 并不覆盖这次读取，属于真实数据竞争；aclx7 的 `-race DATA RACE=0` 之所以没暴露，是因为没有用例让两条路径同时触碰该字段。
+
+**修复**
+
+1. **删除锁外快速判断**（采纳 GPT 建议）：省一次幂等 ACL 写入没有收益，"同 SID 不轮换"已由 `commitSessionAuthorization()` 在 `ipcACLMu` 内依据可信实例状态完成；快速判断反而在事务外引入了一个无同步的状态读。
+2. **`lastIPCSID` 改为 `atomic.Value`**：新增 `getLastIPCSID()` / `setLastIPCSID()`，`hardenIPC()` 的写入与事务内判断的读取都经这对函数，任意调用顺序都无竞争；会话判断仍只在事务内（持 `ipcACLMu`）进行，不与实例状态分开读。
+3. 逐点核对 GPT 列出的 6 个位置：
+   - `hardenIPC()`：只在**全部 DACL 写/回读成功后**才 `setLastIPCSID(userSID)`（失败不更新，保持原值），且用户 SID 为空时不写；
+   - `refreshIPCAcl()`：不再读 `lastIPCSID`，直接进事务；
+   - `commitSessionAuthorization()`：锁内用 `getLastIPCSID()` 判断是否需要轮换实例；
+   - `reopenIPCIfClosedLocked()`：不读写 `lastIPCSID`（由 `newIPCServer → hardenIPC` 在授权成功后落值）；
+   - `newIPCServer()`：同上，先授权再 listen；
+   - 测试：`TestSessionSwitchRotatesConnections` 的 old/new 值改用 getter/setter 保存恢复。
+
+**新增测试**
+
+```
+TestSessionStateConcurrentAccess（提权，真实 DACL + 真实 AF_UNIX）
+  4 组并发：refreshIPCAcl() 与 recheckOnce(bumpSessionGen()) 同时跑，SID 固定为当前控制台用户
+  断言：结束后若实例仍在跑 → 套接字存在、授权等于本轮 SID、且可连接（状态自洽）
+  该用例必须在 -race 下运行才有完整意义
+```
+
+**证据（提权）**
+
+```
+go test ./cmd/siphonge-svc/ -race -run '<15 项 IPC/ACL 用例>'  → ok 4.624s，DATA RACE=0，15/15 PASS
+go test ./cmd/siphonge-svc/ -race -gcflags=all=-d=checkptr=0    → ok 6.244s，DATA RACE=0，全包无 FAIL
+```
+
+**Windows 实际可运行范围（重要）**
+
+- IPC/ACL 用例必须**提权**运行：`C:\Windows\Temp\pvipc` 被上一轮设成精确 DACL，非提权进程 `bind` 会报 `access permissions forbidden`（本轮实测 3 项失败：TestServiceStopAcksThenStops / TestServiceStopWithoutHook / TestStatusReportsMode），这不是回归，是权限前置条件。
+- `-race` 需要 cgo（本机 MinGW gcc 13.2.0）；`-race` 默认开 `checkptr`，全包会在既有 `tun_safe.go:129 adapterExists` 的 unsafe 转换上 `fatal error: checkptr`（非本阶段引入），故全包 race 用 `-gcflags=all=-d=checkptr=0`，checkptr 合规另立任务。
+
+**回归（aclx8 已部署，服务 RUNNING）**
+
+```
+Go 单测（提权）        15/15 PASS
+Host 单测              22/22 OK
+config-tx  UI          12/12 PASS  → config-tx-20261212-185101.json
+crossaccount           10/10 PASS  → crossaccount-20261212-185051.json
+session-acl            10/10 PASS  → session-acl-20261212-185052.json
+```
+
+**仍未验证**：真实注销 A→登录 B、快速 A↔B 的 SCM 序列（人工演练）；打包后人工点击、TUN 真机、IPv6 `::1`、开机未登录；checkptr 合规。
