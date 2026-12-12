@@ -188,9 +188,18 @@ try {
     $ok9 = ($rb.code -eq 200) -and ($rbRes -eq 'rolled_back_to_last_good') -and (Test-Path $lastGood) -and ($afterRbSha -eq $lgSha)
     Add-Case 'CFG9 last-good 回退走完整事务' $ok9 ("code={0} result={1} sha_match_lg={2}" -f $rb.code, $rbRes, ($afterRbSha -eq $lgSha)) ([pscustomobject]@{ rollback = $rb.body; active_sha = $afterRbSha; last_good_sha = $lgSha })
 
+    # ---------- CFG11 候选在诊断后被替换：sha 不符必须拒绝 ----------
+    $race = StageText 'race.yaml' $deadCfg
+    $raceApply = Call 'POST' '/host/config/apply' @{ path = $race.body.path; sha256 = ('0' * 64); verify_seconds = 10 }
+    $afterRaceSha = HashOf $cfgPath
+    $raceRes = [string]$raceApply.body.result
+    $raceErr = [string]$raceApply.body.error
+    $ok11 = ($raceApply.code -eq 200) -and ($raceRes -eq 'failed') -and ($raceErr -match '发生变化') -and ($afterRaceSha -eq $beforeCfgSha)
+    Add-Case 'CFG11 候选被替换（sha 不符）被拒绝且活动配置不变' $ok11 ("apply_code={0} result={1} sha_equal={2} err={3}" -f $raceApply.code, $raceRes, ($afterRaceSha -eq $beforeCfgSha), $raceErr) ([pscustomobject]@{ apply = $raceApply.body; active_sha = $afterRaceSha })
+
     # ---------- CFG10 服务状态未被打坏 ----------
     $after = CtlStatus
-    $ok10 = $after -match '"build_version": "cfgui1"' -and $after -match '"recovery"'
+    $ok10 = ($after -match '"build_version": "([a-z0-9]+)"') -and $after -match '"recovery"' -and $after -match '"candidates"'
     Add-Case 'CFG10 事务后服务仍在线且状态可读' $ok10 ("status_len={0}" -f $after.Length) ([pscustomobject]@{ status_tail = $after.Substring([Math]::Max(0, $after.Length - 400)) })
 }
 catch {
