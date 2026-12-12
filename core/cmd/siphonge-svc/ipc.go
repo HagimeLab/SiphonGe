@@ -39,14 +39,19 @@ type ipcServer struct {
 	srv *http.Server
 }
 
-func newIPCServer(h *handler, sockPath string) (*ipcServer, error) {
+// newIPCServer 按"先授权、后开放"的顺序建立 IPC：
+//  1. 建目录并按传入的 userSID 收紧目录 DACL（调用方负责确认 SID 是否稳定；
+//     这里**不**自己读控制台用户，避免恢复路径用到与已确认 SID 不同的值）；
+//  2. 监听套接字；
+//  3. 给套接字本身写 DACL 并回读校验；任何失败都关闭监听、删除套接字、把目录收回到
+//     SYSTEM/Admins，绝不留一个"已开放但 ACL 未验证"的窗口。
+func newIPCServer(h *handler, sockPath, userSID string) (*ipcServer, error) {
 	dir := filepath.Dir(sockPath)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("建 IPC 目录失败: %w", err)
 	}
 	// A 方案第一层：目录先收紧（套接字随后从目录继承），只留 SYSTEM/Admins/交互用户。
 	// 不做 Users 泛授权 —— 那等于把系统代理/TUN/配置写入权交给本机任何登录用户。
-	userSID := activeConsoleUserSID()
 	ipcDirPath = dir
 	if err := hardenIPC(dir, "", userSID); err != nil {
 		return nil, err
@@ -60,6 +65,8 @@ func newIPCServer(h *handler, sockPath string) (*ipcServer, error) {
 	if err := hardenIPC(dir, sockPath, userSID); err != nil {
 		_ = ln.Close()
 		_ = os.Remove(sockPath)
+		// 目录也收回只读管理通道：否则下一个进程可能从"目录已放行"的窗口里接手
+		_ = hardenIPC(dir, "", "")
 		return nil, err
 	}
 	ipcSockPath = sockPath

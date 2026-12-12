@@ -831,3 +831,33 @@ test-session-acl.ps1       →  10/10 PASS（session-acl-20261212-180543.json）
 - 真实注销 A → 登录 B / 快速 A↔B 的 SCM 事件序列：会中断当前交互会话，仍需人工演练；A→B 旧任务覆盖、A→B→C 等时序由 `TestCommitSessionACLGeneration` 用可注入 ACL 桩确定性覆盖。
 - "收紧失败 → closeIPC"分支：单测覆盖状态位与套接字删除，真实 SCM 触发路径无实机录像（启动路径的 `ipc-acl-dir-fail` 注入只证明注入点生效）。
 - IPv6 `::1` 真实连接、开机未登录场景：同前，未变。
+
+### 9.12.10 aclx5（基线 28fe149）：P1-E 恢复授权窗口 + P1-F 重试丢失
+
+**改动**
+
+1. **P1-E 先授权、后开放**：`newIPCServer(h, sockPath, userSID)` 改为接收显式 SID，不再自己调 `activeConsoleUserSID()`；`reopenIPCIfClosedLocked(sid)` 只用本轮已确认的 SID。顺序固定为：建目录 → 写并回读目录 DACL → listen → 写并回读套接字 DACL；套接字阶段失败会关监听、删套接字、把目录收回 SYSTEM/Admins。
+2. **P1-E 统一入口**：`commitCloseOrReopen` 不再"先开监听再补 ACL"；监听不存在时一律走 `newIPCServer`（已确认 SID），监听已存在时只重写 DACL；全过程持 `ipcACLMu` + generation 校验。
+3. **P1-F generation-aware 调度器**：去掉全局 `rechecking` 布尔，改成 `recheckGen` + `recheckRun` 的单一调度器；新代次只更新"最新待处理"，旧任务退出不会吞掉新请求；每轮重试前核对 `sessionGen`，过期立即让位。
+4. 新增进程内故障注入开关 `setFaultOverride`（仅测试用），让四种 ACL 故障可以在"会话切换路径"触发，而不只是启动路径。
+
+**证据**
+
+```
+Go（提权）→ 全绿：
+  TestExactDACLWhitelist / TestStableSID / TestNormalizeTxSHA
+  TestCommitSessionACLGeneration / TestACLGenerationMonotonic / TestCloseIPCForUsersState
+  TestRecheckOnceRespectsGeneration（A→B→C 只有 C 能写）
+  TestRecheckSchedulerKeepsNewestRequest（A 在跑时 B 不丢）
+  TestIPCCloseAndReopenRealListener（真实监听：关闭后不可连、重开后立即可连）
+  TestSessionSwitchFaultRealIPC（会话切换注入 sock-read：收紧也失败 → 监听关闭、
+    套接字被删、目录只剩 SYSTEM/Admins；解除注入后只恢复当前确认 SID，无其它 SID 残留）
+Host：test_host_peer.py 22/22
+回归：config-tx 12/12（181412）、crossaccount 10/10（181556）、session-acl 10/10（181557）
+部署：build_version=aclx5，service RUNNING，IPC 就绪
+```
+
+**仍未验证**
+
+- 真实注销 A → 登录 B / 快速 A↔B 的 SCM 事件序列：仍需人工演练（会中断当前会话）。
+- IPv6 `::1` 真实调用者、开机未登录场景：同前。

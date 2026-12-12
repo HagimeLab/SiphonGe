@@ -44,7 +44,7 @@ func sockClient(p string) *http.Client {
 func newTestIPC(t *testing.T, h *handler) (string, *ipcServer) {
 	t.Helper()
 	p := shortSock(t, "t")
-	s, err := newIPCServer(h, p)
+	s, err := newIPCServer(h, p, "")
 	if err != nil {
 		t.Fatalf("newIPCServer: %v", err)
 	}

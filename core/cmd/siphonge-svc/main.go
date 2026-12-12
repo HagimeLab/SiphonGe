@@ -400,7 +400,7 @@ func (h *handler) startIPCLocked() {
 	if opt.ipcPath == "" || h.ipc != nil {
 		return
 	}
-	s, err := newIPCServer(h, opt.ipcPath)
+	s, err := newIPCServer(h, opt.ipcPath, activeConsoleUserSID())
 	if err != nil {
 		log.Printf("IPC 启动失败（GUI 将无法控制服务）: %v", err)
 		return

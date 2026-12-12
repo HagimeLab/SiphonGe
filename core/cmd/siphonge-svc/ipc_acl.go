@@ -249,7 +249,6 @@ var (
 	// ipcSrvRef / ipcHandler 用于"收紧失败 → 关闭 IPC → 后台恢复"这条路径。
 	ipcSrvRef  *ipcServer
 	ipcHandler *handler
-	rechecking int32
 )
 
 var errStaleSessionGen = errors.New("会话代次已过期，放弃写入")
@@ -336,15 +335,19 @@ func closeIPCForUsers(reason string) {
 	log.Printf("session_acl_closed：%s", reason)
 }
 
-// reopenIPCIfClosed 在后台重试成功后重建监听（调用方必须已持有 ipcACLMu）。
-func reopenIPCIfClosedLocked() error {
+// reopenIPCIfClosedLocked 在后台重试成功后重建监听（调用方必须已持有 ipcACLMu）。
+//
+// P1-E：一律使用本轮**已确认**的 sid；newIPCServer 先写并回读校验目录/套接字 DACL，
+// 之后才 listen；任何一步失败它自己关监听、删套接字、把目录收回 SYSTEM/Admins。
+// 不存在"监听已开、ACL 还没写"的窗口。
+func reopenIPCIfClosedLocked(sid string) error {
 	if ipcSrvRef != nil {
 		return nil
 	}
 	if ipcHandler == nil || ipcSockPath == "" {
 		return fmt.Errorf("IPC 句柄缺失，无法重开")
 	}
-	s, err := newIPCServer(ipcHandler, ipcSockPath)
+	s, err := newIPCServer(ipcHandler, ipcSockPath, sid)
 	if err != nil {
 		return err
 	}
@@ -370,58 +373,110 @@ func stableSID(read func() string, rounds int, gap time.Duration) (string, bool)
 // ipcSIDReader 是 activeConsoleUserSID 的间接引用，测试里可替换成脚本化的序列。
 var ipcSIDReader = activeConsoleUserSID
 
-// scheduleSessionRecheck 在 ACL 收紧/不稳定之后后台重新核对；同一时间只允许一个在跑。
-// 后台任务只认自己启动时的代次 gen：更晚的 SESSIONCHANGE 已接管时立即退出，
-// 绝不把旧会话的 SID 写回 DACL。
+var (
+	// recheckMu 保护调度状态；它不参与 DACL 写入，只是"任务队列"的锁。
+	recheckMu  sync.Mutex
+	recheckGen uint64 // 最新待处理代次；0 = 队列空
+	recheckRun bool   // 是否已有调度器在跑
+
+	// 以下三个可注入，供确定性单测替换（真实路径依次阻塞 2s、探测 300ms×3）。
+	recheckPause    = func() { time.Sleep(2 * time.Second) }
+	recheckProbe    = func() (string, bool) { return stableSID(ipcSIDReader, 3, 300*time.Millisecond) }
+	recheckAttempts = 5
+)
+
+// scheduleSessionRecheck 是 generation-aware 的单一后台调度器（P1-F）：
+// 只维护一个"最新代次"，新请求只更新它、不新起 goroutine；调度器每轮都取最新代次，
+// 旧任务退出不会吞掉新代次的重试请求。
 func scheduleSessionRecheck(gen uint64) {
-	if !atomic.CompareAndSwapInt32(&rechecking, 0, 1) {
-		return
+	recheckMu.Lock()
+	if gen > recheckGen {
+		recheckGen = gen
 	}
-	go func() {
-		defer atomic.StoreInt32(&rechecking, 0)
-		for i := 0; i < 5; i++ {
-			time.Sleep(2 * time.Second)
-			if atomic.LoadUint64(&sessionGen) != gen {
-				return // 更新的会话事件接管，旧任务直接放弃
-			}
-			sid, stable := stableSID(ipcSIDReader, 3, 300*time.Millisecond)
-			if !stable {
-				continue
-			}
-			err := commitSessionACL(gen, sid)
-			if errors.Is(err, errStaleSessionGen) {
-				return
-			}
-			if err != nil {
-				log.Printf("session_acl_update_failed（后台重试）: %v", err)
-				continue
-			}
-			if err := commitCloseOrReopen(gen, sid); err != nil {
-				if errors.Is(err, errStaleSessionGen) {
-					return
-				}
-				log.Printf("session_acl_update_failed（重建 IPC）: %v", err)
-				continue
-			}
-			log.Printf("session_acl_recovered：%s", sid)
-			return
-		}
-		log.Printf("session_acl_unstable：后台重新核对 5 次仍未恢复，继续保持收紧状态")
-	}()
+	if recheckRun {
+		recheckMu.Unlock()
+		return // 已有调度器在跑，它下一轮会读到最新代次
+	}
+	recheckRun = true
+	recheckMu.Unlock()
+	go recheckLoop()
 }
 
-// commitCloseOrReopen 在锁内重建监听，并用本轮已验证的 sid 再写一次 DACL
-// （newIPCServer 自己会按 activeConsoleUserSID 收紧，这里以调用方确认的 sid 为准）。
+func recheckLoop() {
+	for {
+		recheckMu.Lock()
+		gen := recheckGen
+		recheckMu.Unlock()
+		if gen == 0 {
+			recheckMu.Lock()
+			if recheckGen == 0 {
+				recheckRun = false
+				recheckMu.Unlock()
+				return
+			}
+			recheckMu.Unlock()
+			continue
+		}
+		recheckOnce(gen)
+		recheckMu.Lock()
+		if recheckGen == gen {
+			// 本轮就是最新请求：处理完就收工（含"5 次都失败"）
+			recheckGen = 0
+			recheckRun = false
+			recheckMu.Unlock()
+			return
+		}
+		// 期间来了更新的代次：接着处理它，旧结果不允许覆盖
+		recheckMu.Unlock()
+	}
+}
+
+// recheckOnce 对单个代次做最多 recheckAttempts 轮重试；返回是否已处理完该代次。
+func recheckOnce(gen uint64) bool {
+	for i := 0; i < recheckAttempts; i++ {
+		recheckPause()
+		if atomic.LoadUint64(&sessionGen) != gen {
+			return true // 更新的会话事件接管，旧任务立即让位
+		}
+		sid, stable := recheckProbe()
+		if !stable {
+			continue
+		}
+		err := commitSessionACL(gen, sid)
+		if errors.Is(err, errStaleSessionGen) {
+			return true
+		}
+		if err != nil {
+			log.Printf("session_acl_update_failed（后台重试）: %v", err)
+			continue
+		}
+		if err := commitCloseOrReopen(gen, sid); err != nil {
+			if errors.Is(err, errStaleSessionGen) {
+				return true
+			}
+			log.Printf("session_acl_update_failed（重建 IPC）: %v", err)
+			continue
+		}
+		log.Printf("session_acl_recovered：%s", sid)
+		return true
+	}
+	log.Printf("session_acl_unstable：后台重新核对 %d 次仍未恢复，继续保持收紧状态", recheckAttempts)
+	return true
+}
+
+// commitCloseOrReopen 在锁内重建监听，全程受 generation 校验保护（P1-E）。
+// 监听不存在时由 newIPCServer 用已确认的 sid 先授权、回读通过后才 listen；
+// 监听已存在则只重写 DACL（已有监听，不存在"先开放"问题）。
 func commitCloseOrReopen(gen uint64, sid string) error {
 	ipcACLMu.Lock()
 	defer ipcACLMu.Unlock()
 	if atomic.LoadUint64(&sessionGen) != gen {
 		return errStaleSessionGen
 	}
-	if err := reopenIPCIfClosedLocked(); err != nil {
-		return err
+	if ipcSrvRef != nil {
+		return hardenIPCFn(ipcDirPath, ipcSockPath, sid)
 	}
-	return hardenIPCFn(ipcDirPath, ipcSockPath, sid)
+	return reopenIPCIfClosedLocked(sid)
 }
 
 // hardenSnapshot 给事务快照文件本身设置精确 DACL（只有 SYSTEM/Administrators）。

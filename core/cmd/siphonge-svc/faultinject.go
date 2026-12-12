@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -22,12 +23,35 @@ import (
 // %ProgramData%\SiphonGe\state\fault.point，内容形如 "config-apply-hold 8"。
 // 没有这个文件时函数只做一次 os.ReadFile（失败即返回），不影响正常路径。
 
+// faultOverride 允许测试在进程内直接激活注入点（不依赖 state 目录里的 fault.point）。
+// 生产路径永远为空；读多写少，用互斥保护即可。
+var (
+	faultOverrideMu sync.RWMutex
+	faultOverride   = map[string]bool{}
+)
+
+func setFaultOverride(point string, on bool) {
+	faultOverrideMu.Lock()
+	defer faultOverrideMu.Unlock()
+	if on {
+		faultOverride[point] = true
+	} else {
+		delete(faultOverride, point)
+	}
+}
+
 // faultActive 报告某个注入点是否激活（只读文件，不挂起）。
 //
 // 给"必须失败但不能等"的场景用：模拟开机早期没有活动控制台会话，让 Snapshot
 // 立刻失败。有了它，正常机器也能复现"读不到用户代理"这条分支，不必真的等到
 // 开机那一刻。
 func faultActive(point string) bool {
+	faultOverrideMu.RLock()
+	on := faultOverride[point]
+	faultOverrideMu.RUnlock()
+	if on {
+		return true
+	}
 	if store == nil {
 		return false
 	}

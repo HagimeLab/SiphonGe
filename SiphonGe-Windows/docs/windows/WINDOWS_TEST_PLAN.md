@@ -450,3 +450,19 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\test-session-acl.ps1            
 C:\go\bin\go.exe test ./cmd/siphonge-svc/ -count=1 -run 'TestCommitSessionACLGeneration|TestACLGenerationMonotonic|TestCloseIPCForUsersState' -v
 ```
 （Go 单测需管理员身份，`TestExactDACLWhitelist` 会 skip 否则。）
+
+### 10.17 aclx5：IPC 恢复路径（先授权后开放 / 重试不丢）
+
+| 用例 | 做法 | 通过判据 |
+| --- | --- | --- |
+| ACL-B1 真实监听关闭/重开 | `TestIPCCloseAndReopenRealListener`（提权） | 关闭后文件删除且不可连接；重开后立即可连接 |
+| ACL-B2 会话切换注入 | `TestSessionSwitchFaultRealIPC`（`setFaultOverride("ipc-acl-sock-read")`） | 授权失败 → 收紧也失败 → 监听关闭、文件删除、目录只剩 SYSTEM/Admins |
+| ACL-B3 恢复只授确认 SID | 同上，解除注入后 `reopenIPCIfClosedLocked(me)` | 套接字 ACL 只含 SYSTEM/Admins/当前 SID，无其它残留 |
+| ACL-B4 旧代次不写 | `TestRecheckOnceRespectsGeneration` | A/B 过期后不尝试写入，只有 C 落盘 |
+| ACL-B5 新代次不丢 | `TestRecheckSchedulerKeepsNewestRequest` | A 在跑时 B 的请求最终被执行；失败时不落盘 |
+
+跑法：
+```
+C:\go\bin\go.exe test ./cmd/siphonge-svc/ -count=1 -run 'TestCommitSessionACLGeneration|TestRecheckOnceRespectsGeneration|TestRecheckSchedulerKeepsNewestRequest|TestIPCCloseAndReopenRealListener|TestSessionSwitchFaultRealIPC' -v
+```
+（ACL-B1/B2 需管理员，普通权限会 skip。）
