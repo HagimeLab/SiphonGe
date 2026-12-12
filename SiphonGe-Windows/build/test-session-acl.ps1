@@ -1,4 +1,4 @@
-# 会话切换后的 IPC 授权核对（人工会话边界测试用）
+﻿# 会话切换后的 IPC 授权核对（人工会话边界测试用）
 #
 # 场景：服务以 LocalSystem 运行，IPC 套接字只授权给「当前控制台用户 + Administrators + SYSTEM」，
 # 并订阅 SERVICE_CONTROL_SESSIONCHANGE，在登录/注销后重新收紧 ACL。这个脚本用来核对

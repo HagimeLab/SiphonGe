@@ -1,4 +1,4 @@
-# 出口（egress）语义实机验收（需管理员：要写 fault.point 注入故障）
+﻿# 出口（egress）语义实机验收（需管理员：要写 fault.point 注入故障）
 #
 # 验证 GPT 轮次 5 提交 1 的验收点：
 #   E1 /status 不探测：连续两次读 status，checks 不增长

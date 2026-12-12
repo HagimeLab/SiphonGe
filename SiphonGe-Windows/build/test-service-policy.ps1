@@ -1,4 +1,4 @@
-# 服务启动策略（delayed-auto）实机验收（需管理员）
+﻿# 服务启动策略（delayed-auto）实机验收（需管理员）
 #
 # 覆盖 GPT 补充指令的验收项：
 #   T1 全新安装后 sc qc 显示 AUTO_START (DELAYED)，失败恢复动作 3s/5s/10s 在位

@@ -1,4 +1,4 @@
-# SiphonGe 配置事务桌面接入 — 实机验收（需 Service 已安装运行；不需要管理员）
+﻿# SiphonGe 配置事务桌面接入 — 实机验收（需 Service 已安装运行；不需要管理员）
 #
 # 打的是 Host 的 HTTP 面（Host 以普通用户运行，Service 以 SYSTEM 运行），
 # 覆盖：状态快照 / 候选暂存 / 非法 YAML 拒绝 / 失败自动回滚 / 成功提交 /

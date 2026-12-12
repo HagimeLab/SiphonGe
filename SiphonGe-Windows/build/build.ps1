@@ -1,4 +1,4 @@
-# SiphonGe Windows 桌面端构建
+﻿# SiphonGe Windows 桌面端构建
 #
 #   .\build.ps1                    打包 + 复制内核 + 复制模板配置（可分发）
 #   .\build.ps1 -SkipDeps          只打包（依赖已在 .pylibs）
@@ -59,9 +59,9 @@ New-Item -ItemType Directory -Force -Path (Join-Path $dist 'bin') | Out-Null
 Copy-Item $coreExe                                (Join-Path $dist 'bin') -Force
 Copy-Item (Join-Path $root 'bin\wintun.dll')      (Join-Path $dist 'bin') -Force
 # 服务二进制（Go，预编译）：与内核同目录，install-service.ps1 直接调用
-$svcExe = Join-Path (Split-Path $root -Parent) 'core\bin\siphonge-svc.exe'
+$svcExe = Join-Path $root 'Windows-core\bin\siphonge-svc.exe'
 if (Test-Path $svcExe) { Copy-Item $svcExe (Join-Path $dist 'bin') -Force }
-else { Write-Host '  !! 未找到 core\bin\siphonge-svc.exe，产物不含服务能力' -ForegroundColor Yellow }
+else { Write-Host '  !! 未找到 Windows-core\bin\siphonge-svc.exe，产物不含服务能力（先跑 build\build-core.ps1）' -ForegroundColor Yellow }
 if ($WithLocalConfig) {
     Copy-Item $local (Join-Path $dist 'bin\config.yaml') -Force
     Write-Host '  !! 已复制本机 config.yaml：产物含订阅凭证，禁止分发' -ForegroundColor Yellow

@@ -1,4 +1,4 @@
-# 构建 Go 侧产物（siphonge-core.exe + siphonge-svc.exe）
+﻿# 构建 Go 侧产物（siphonge-core.exe + siphonge-svc.exe）
 #
 # 为什么单独一个脚本：Windows 桌面端的打包（build.ps1）只负责 Python 产物，
 # 而这两个 exe 是 Go 编译出来的二进制。把两者分开，改 UI 的人不必装 Go，

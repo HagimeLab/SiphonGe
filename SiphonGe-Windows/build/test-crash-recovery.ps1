@@ -1,4 +1,4 @@
-# SiphonGe Windows 崩溃恢复故障注入测试
+﻿# SiphonGe Windows 崩溃恢复故障注入测试
 #
 # 目的：验证"进程被强杀/服务被强杀"之后，网络能回到可用状态，且不覆盖用户自己改过的代理设置。
 # 必须用管理员运行（要写 ProgramData\SiphonGe\state 下的故障注入文件、要停/起服务）。

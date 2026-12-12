@@ -1,4 +1,4 @@
-# SiphonGe Windows 生命周期实机测试（需管理员）
+﻿# SiphonGe Windows 生命周期实机测试（需管理员）
 #
 # 覆盖：服务脱离 GUI 独立运行 / recovery_blocked 启动不接管代理 /
 #       卸载时安全还原并保留状态目录 / 卸载后重装可回到 ready。

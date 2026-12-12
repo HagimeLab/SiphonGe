@@ -36,7 +36,10 @@ if (-not $AppDir) { $AppDir = Split-Path $PSScriptRoot -Parent }
 $svcExe  = Join-Path $AppDir 'bin\siphonge-svc.exe'
 $coreExe = Join-Path $AppDir 'bin\siphonge-core.exe'
 $srcCfg  = Join-Path $AppDir 'bin\config.yaml'
-$sock    = Join-Path $dataDir 'ipc\control.sock'
+# IPC 用命名管道：这里的取值必须是管道名本身。
+# 传文件路径虽然仍能启动（服务会把路径哈希成 \\.\pipe\SiphonGe\<hex>），
+# 但宿主、脚本、Clash 类客户端都只认 \\.\pipe\SiphonGe\Control —— 名字对不上就是"服务在跑但谁连不上"。
+$sock    = '\\.\pipe\SiphonGe\Control'
 $stateDir = Join-Path $dataDir 'state'
 $tunSt   = Join-Path $stateDir 'tun.state'
 
